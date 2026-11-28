@@ -252,3 +252,84 @@ test("the migration discard would take out of the journal is known while the cha
       removed: false,
     });
   }));
+
+test("confirm is asked with the directory locked and before anything changes, and its refusal keeps the migration", () =>
+  withMigrationDirectory(async (directory) => {
+    await generateMigration({
+      directory,
+      name: "initial",
+      snapshot: version(1),
+    });
+    await generateMigration({ directory, name: "reply", snapshot: version(2) });
+    const before = await journal(directory);
+    const asked: unknown[] = [];
+
+    await expect(
+      discardMigration({
+        directory,
+        confirm: async (target) => {
+          asked.push(target);
+          // A run that takes the migration lock now reads the directory
+          // again, and is refused by its lock.
+          await expect(loadMigrationState(directory)).rejects.toThrow(
+            "migration generation is already locked",
+          );
+          expect(await journal(directory)).toEqual(before);
+
+          throw new Error("applied elsewhere");
+        },
+      }),
+    ).rejects.toThrow("applied elsewhere");
+    expect(asked).toEqual([{ id: "000002_reply", removed: false }]);
+    // Nothing left the directory, and its lock is gone.
+    expect(await journal(directory)).toEqual(before);
+    expect((await readdir(directory)).sort()).toEqual([
+      "000001_initial",
+      "000002_reply",
+      "meta",
+    ]);
+
+    // A directory deleted by hand: the journal entry is what would leave.
+    await rm(join(directory, "000002_reply"), { recursive: true });
+    await expect(
+      discardMigration({
+        directory,
+        confirm: async (target) => {
+          asked.push(target);
+
+          throw new Error("applied elsewhere");
+        },
+      }),
+    ).rejects.toThrow("applied elsewhere");
+    expect(asked.at(-1)).toEqual({ id: "000002_reply", removed: true });
+    expect(await journal(directory)).toEqual(before);
+
+    expect(
+      await discardMigration({
+        directory,
+        confirm: async (target) => {
+          asked.push(target);
+        },
+      }),
+    ).toMatchObject({ id: "000002_reply" });
+    expect(asked).toHaveLength(3);
+
+    // Only the snapshot is put back: no migration leaves, nothing is asked.
+    await generateMigration({ directory, name: "reply", snapshot: version(2) });
+    await rm(join(directory, "000002_reply"), { recursive: true });
+    const journalOnly = await journal(directory);
+    journalOnly.migrations.pop();
+    await writeFile(
+      join(directory, "meta", "migration.json"),
+      JSON.stringify(journalOnly, null, 2),
+    );
+    expect(
+      await discardMigration({
+        directory,
+        confirm: async (target) => {
+          asked.push(target);
+        },
+      }),
+    ).toEqual({ source: "journal" });
+    expect(asked).toHaveLength(3);
+  }));

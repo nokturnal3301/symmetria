@@ -7,6 +7,13 @@
  */
 import { normalizeSqlType } from "../migrations/drift";
 import { readExpression, type SqlExpression } from "../migrations/expressions";
+import { parseExpression } from "../migrations/expression-parser";
+import {
+  FLIPPED_COMPARISON,
+  isLiteral,
+  simplifyExpression,
+} from "../migrations/expression-simplify";
+import { UnsupportedExpression } from "../migrations/expression-tree";
 import { quoteString } from "./names";
 
 /**
@@ -283,11 +290,16 @@ const renderer = (scope: ConditionScope) => {
     }
 
     // plus() casts a non-decimal operand to numeric when the other one is
-    // decimal, the cast PostgreSQL prints, so it is left to plus() again.
+    // decimal, the cast PostgreSQL prints, so it is left to plus() again. A
+    // cast written on a value that is decimal already (`amount::numeric / n`)
+    // is one plus() would not write: PostgreSQL stores it, the rebuilt
+    // constraint would lack it, and drift would report that, so it stays
+    // `sql`.
     const decimal = (side: SqlExpression, other: SqlExpression) =>
       side.kind === "cast" &&
       side.type === "numeric" &&
-      value(other)?.kind.kind === "decimal"
+      value(other)?.kind.kind === "decimal" &&
+      value(side.value)?.kind.kind !== "decimal"
         ? side.value
         : side;
     const left = value(decimal(node.left, node.right));
@@ -501,6 +513,50 @@ const columnTypes = (scope: ConditionScope): Map<string, string> =>
   new Map([...scope].map(([name, column]) => [name, column.sqlType]));
 
 /**
+ * Whether a comparison of the stored text has its literal on the left
+ * (`7 > a`). The DSL writes the column first and PostgreSQL stores what it is
+ * given: a predicate would rebuild the constraint as `a < 7`, the same rows
+ * in another text, which drift reports right after the pull. Such a condition
+ * stays `sql`.
+ */
+const literalFirst = (
+  sql: string,
+  columns: ReadonlyMap<string, string>,
+): boolean => {
+  const literal = (node: SqlExpression) =>
+    isLiteral(simplifyExpression(node, columns));
+  const visit = (node: unknown): boolean => {
+    if (Array.isArray(node)) {
+      return node.some(visit);
+    }
+
+    if (typeof node !== "object" || node === null) {
+      return false;
+    }
+
+    const expression = node as SqlExpression;
+
+    return (
+      (expression.kind === "binary" &&
+        FLIPPED_COMPARISON[expression.operator] !== undefined &&
+        literal(expression.left) &&
+        !literal(expression.right)) ||
+      Object.values(node).some(visit)
+    );
+  };
+
+  try {
+    return visit(parseExpression(sql));
+  } catch (error) {
+    if (error instanceof UnsupportedExpression) {
+      return true;
+    }
+
+    throw error;
+  }
+};
+
+/**
  * A CHECK or WHERE condition, as PostgreSQL prints it, declared in the DSL; a
  * boolean column stands alone. Undefined when only `sql` can declare it.
  */
@@ -508,9 +564,10 @@ export const declaredCondition = (
   sql: string,
   scope: ConditionScope,
 ): DeclaredCondition | undefined => {
-  const node = readExpression(sql, columnTypes(scope));
+  const columns = columnTypes(scope);
+  const node = readExpression(sql, columns);
 
-  if (!node) {
+  if (!node || literalFirst(sql, columns)) {
     return undefined;
   }
 

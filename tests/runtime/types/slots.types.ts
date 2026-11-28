@@ -206,6 +206,41 @@ maybe(users.posts).setNull;
 }
 
 {
+  // link() written inside schema(), where its result has a contextual type:
+  // the slots it joins are still known, between two tables and on one.
+  const authors = table({ id: int.auto, books: many });
+  const books = table({ id: int.auto, authors: many });
+  const people = table({ id: int.auto, following: many, followers: many });
+  const library = schema({
+    authors,
+    books,
+    people,
+    credits: link(authors.books, books.authors, { role: text }),
+    follows: link(people.following, people.followers),
+  });
+  type Credit = Expect<
+    Equal<
+      typeof library.credits.$row,
+      { authorsId: number; booksId: number; role: string }
+    >
+  >;
+  type Follow = Expect<
+    Equal<
+      typeof library.follows.$row,
+      { followersId: number; followingId: number }
+    >
+  >;
+  const rows = await library.authors((author) => ({
+    books: author.books((book) => ({ id: book.id })),
+  }));
+  type Rows = Expect<Equal<typeof rows, { books: { id: number }[] }[]>>;
+  const graph = await library.people((person) => ({
+    following: person.following.count(),
+  }));
+  type Graph = Expect<Equal<typeof graph, { following: number }[]>>;
+}
+
+{
   // A many-to-many of a table with itself: two slots of one table.
   const people = table({
     id: int.auto,

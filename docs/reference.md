@@ -1190,8 +1190,11 @@ values (also of ordering columns the projection leaves out) and a hash of the
 query, so do not order a client-visible page by a column the client must not
 see. A damaged or made-up cursor is refused with
 `invalid page cursor or cursor from another query` before any SQL is sent, also
-when a value has the right form but its column could not hold it: an integer out
-of the column's range, February 31, an enum label the schema does not declare.
+when a value has the right form but no type of its column's family could hold
+it: an integer beyond `bigint`, February 31. A value that only its own column
+cannot hold (`40000` for a `smallint`), or an enum label the schema does not
+declare, is PostgreSQL's error: the database may be a migration ahead of a
+running process, with the column already widened or the label already added.
 
 With `forUpdate` or `forShare` a page is read from the table itself and locks
 its rows and the one extra row it fetches. PostgreSQL refuses a row lock beside
@@ -3867,12 +3870,14 @@ before the decimal point (`numeric(20)` to `integer`, `numeric(10,2)` to
 0 becomes true), fewer fractional-second digits on
 `timestamp`/`time`/`interval`, a timestamp to `date` or `time`, an `interval` to
 `time` (months and days are dropped, and so are whole days of hours: `26:00:00`
-becomes `02:00:00`), or a number into a floating-point type that keeps fewer
-digits. A change to a length-limited string type is generated without a `USING`
-cast: an explicit `::varchar(5)` would silently cut `Alexandria` to `Alexa`,
-while PostgreSQL's own assignment cast refuses the long value, so the migration
-fails and rolls back with the data intact. The same holds for the `down.sql` of
-a widening change: a rollback to the shorter type fails on values that no longer
+becomes `02:00:00`), an `interval` given fields that keep less (`interval` to
+`interval hour to minute` drops the seconds, to `interval year` everything below
+a year), or a number into a floating-point type that keeps fewer digits. A
+change to a length-limited string type is generated without a `USING` cast: an
+explicit `::varchar(5)` would silently cut `Alexandria` to `Alexa`, while
+PostgreSQL's own assignment cast refuses the long value, so the migration fails
+and rolls back with the data intact. The same holds for the `down.sql` of a
+widening change: a rollback to the shorter type fails on values that no longer
 fit instead of cutting them. A type change PostgreSQL has no cast for, in either
 direction (a number to `uuid`, a value to an array of it, `integer` to `date`,
 `boolean` to `numeric`, `jsonb` to `integer`, whose `down.sql` would need
@@ -4162,10 +4167,28 @@ appends a journal entry without changing the snapshot.
   as its path (`/var/run/postgresql`). Text without the scheme, such as
   `host:5432/app`, is refused, since node-postgres would find no host in it and
   connect to localhost; the error names the flag or setting, never the value.
+  White space around the URL (a line break at the end of an environment
+  variable) is dropped. A URL with an `@` after its host is refused as well: a
+  password that holds `/`, `?` or `#` unencoded ends the host early, and the
+  driver would look for a host named like the user; write them percent-encoded
+  (`%2F`, `%3F`, `%23`, and `%40` for `@`). The verification server needs a URL,
+  since a database of it has to be named: a socket directory alone is refused
+  there. `verifyMigrations`, `migrator({ verificationDatabaseUrl })` and
+  `testDatabase` hold their URL to the same rule.
 - `discard` asks the configured database before it takes a migration back, and
   also refuses while another process holds the migration lock there (a `migrate`
   whose transaction is still open has written its journal row where no other
-  session sees it); `--force` does not override that.
+  session sees it); `--force` does not override that. A run that has read the
+  directory and holds no lock yet is covered from both sides: `discard` asks
+  again while it holds the directory's own lock, and `migrate`, `rollback`,
+  `adopt` and `repair` read the directory again once they hold the migration
+  lock. A run that finds a migration gone or changed since it first read it
+  stops with `the migrations directory changed after this run read it` and
+  applies nothing more; a migration added meanwhile is left for the next run.
+  When both start at the same moment, both may stop; run them again.
+  `discardMigration({ confirm })` is where the CLI asks: `confirm` is called
+  with the directory locked and the migration about to leave, and its rejection
+  keeps the migration.
 
 Generated down SQL restores schema structure; it cannot recreate deleted data.
 Data backfills and nontrivial conversions can be added to the SQL before
@@ -4295,6 +4318,10 @@ each with a `code` and often a `fix`):
   exact decimal text, as a `numeric()` column's, and conditions over it are
   declared like a numeric column's. A number PostgreSQL accepts but the DSL
   would refuse (a `smallint` compared with 40000) keeps its condition as `sql`.
+  So does a comparison stored with its literal first (`7 > score`) and a
+  `::numeric` cast written on a value that is numeric already: the DSL would
+  write `score < 7` and no cast, the same rows in another text, and `drift`
+  compares the text.
 - A column of a domain type is declared with the domain's base type,
   `customType<Decimal>("amount", { base: "numeric(30,10)" })`, so its values
   read as that type's builder reads them (a domain over `bigint` gives `bigint`,
@@ -4640,8 +4667,10 @@ schema. Managed catalog checks cover tables, columns, constraints, indexes and
 enums; use hooks for data preservation and custom SQL objects such as functions
 and views. Historical snapshots remain unnecessary. `connectionTimeoutMs` limits
 how long the verification server may take to accept each connection (the CLI
-passes `--connect-timeout`); the error names the server's host and port, never
-its credentials. `onConnect` is called each time a connection to it opens.
+passes `--connect-timeout`); it is a whole number of milliseconds from 0 (no
+limit) to 2147483647, and anything else is refused. The error names the server's
+host and port, also when the URL gives them as `?host=…&port=…`, never its
+credentials. `onConnect` is called each time a connection to it opens.
 
 Programmatic APIs are exported from `symmetria-kit`: `migrationSnapshot`,
 `createSchemaSQL`, `diffSchemas`, `lintMigration`, `lintMigrationSQL`,
@@ -4671,7 +4700,9 @@ the test pool as well; the test schema's `search_path` is added after them, so
 it wins over a `search_path` they set. The URL starts with `postgres://` or
 `postgresql://`; other text, also a URL with only the scheme forgotten
 (`host:5432/db`, which node-postgres would read as localhost), is refused before
-anything is created.
+anything is created. White space around it is dropped, a URL whose host comes in
+the query (`postgres://user:password@/db?host=/cloudsql/…`) is accepted, and one
+with an `@` after its host is refused, as on the command line.
 
 ## Development
 

@@ -21,6 +21,7 @@ import {
 } from "../../support/postgres";
 import {
   detectDrift,
+  discardMigration,
   generateMigration,
   migrator,
   verifyMigrations,
@@ -1017,6 +1018,151 @@ describe.skipIf(!url)("migration engine on PostgreSQL", () => {
       }),
     30000,
   );
+
+  test("a migration discarded after a run read the directory is not applied or adopted, with a session lock and with a lock per transaction", () =>
+    sandbox(async ({ driver, directory, namespace, rows, runner }) => {
+      const initial = (await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({ users: { id: int.auto } }).$snapshot(),
+      }))!;
+      expect(await runner().migrate()).toEqual([initial.id]);
+
+      const journal = () =>
+        rows(`SELECT id FROM "${namespace}"._symmetria_migrations ORDER BY id`);
+
+      // A driver whose first connection waits, as one to a distant database
+      // does: the run has read the directory and holds no lock yet.
+      const gated = (lock: "session" | "transaction") => {
+        let reached!: () => void;
+        const read = new Promise<void>((resolve) => {
+          reached = resolve;
+        });
+        let open!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          open = resolve;
+        });
+        const held = async <Result>(work: () => Promise<Result>) => {
+          reached();
+          await gate;
+
+          return work();
+        };
+        const slow: Driver =
+          lock === "session"
+            ? {
+                execute: (query) => driver.execute(query),
+                transaction: (callback, options) =>
+                  driver.transaction!(callback, options),
+                session: (callback) => held(() => driver.session!(callback)),
+                close: async () => {},
+              }
+            : {
+                execute: (query) => driver.execute(query),
+                transaction: (callback, options) =>
+                  held(() => driver.transaction!(callback, options)),
+                close: async () => {},
+              };
+
+        return { slow, read, open };
+      };
+
+      for (const [lock, command] of [
+        ["session", "migrate"],
+        ["transaction", "migrate"],
+        ["session", "adopt"],
+      ] as const) {
+        const note = (await generateMigration({
+          directory,
+          name: `note_${lock}_${command}`,
+          snapshot: schema({
+            users: { id: int.auto, note: text.nullable },
+          }).$snapshot(),
+        }))!;
+        const { slow, read, open } = gated(lock);
+        const running =
+          command === "migrate"
+            ? runner({ driver: slow }).migrate()
+            : runner({ driver: slow }).adopt({ to: note.id });
+        running.catch(() => {});
+        await read;
+        expect(await discardMigration({ directory })).toMatchObject({
+          id: note.id,
+        });
+        open();
+
+        await expect(running).rejects.toThrow(
+          `symmetria: the migrations directory changed after this run read it: "${note.id}" is no longer there (a discard or squash ran in between, or its files were edited). Nothing more was done to the database; check status and run the command again`,
+        );
+        expect(await journal()).toEqual([{ id: initial.id }]);
+        expect(
+          await rows(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'users'",
+            [namespace],
+          ),
+        ).toEqual([{ column_name: "id" }]);
+      }
+
+      // A lock taken per transaction is free between two of them: the
+      // migration of the second one is discarded there, and is not applied.
+      const one = (await generateMigration({
+        directory,
+        name: "one",
+        transaction: "each",
+        snapshot: schema({
+          users: { id: int.auto, one: text.nullable },
+        }).$snapshot(),
+      }))!;
+      const two = (await generateMigration({
+        directory,
+        name: "two",
+        transaction: "each",
+        snapshot: schema({
+          users: { id: int.auto, one: text.nullable, two: text.nullable },
+        }).$snapshot(),
+      }))!;
+      let between = false;
+      const stepwise = transactionOnly(driver, async () => {
+        if (!between) {
+          between = true;
+          expect(await discardMigration({ directory })).toMatchObject({
+            id: two.id,
+          });
+        }
+      });
+
+      await expect(runner({ driver: stepwise }).migrate()).rejects.toThrow(
+        `symmetria: the migrations directory changed after this run read it: "${two.id}" is no longer there`,
+      );
+      expect(await journal()).toEqual([{ id: initial.id }, { id: one.id }]);
+
+      // A migration added in between is not the run's: it applies what it read.
+      const late = (await generateMigration({
+        directory,
+        name: "late",
+        snapshot: schema({
+          users: { id: int.auto, one: text.nullable, late: text.nullable },
+        }).$snapshot(),
+      }))!;
+      const { slow, read, open } = gated("session");
+      const running = runner({ driver: slow }).migrate();
+      await read;
+      const later = (await generateMigration({
+        directory,
+        name: "later",
+        snapshot: schema({
+          users: {
+            id: int.auto,
+            one: text.nullable,
+            late: text.nullable,
+            later: text.nullable,
+          },
+        }).$snapshot(),
+      }))!;
+      open();
+      expect(await running).toEqual([late.id]);
+      expect(await runner().migrate()).toEqual([later.id]);
+    }));
 
   test("adopt without history refuses data-only migrations it cannot tell apart", () =>
     sandbox(async ({ driver, directory, namespace, rows, runner }) => {

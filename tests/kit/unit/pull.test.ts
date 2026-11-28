@@ -2644,6 +2644,14 @@ describe("pull: tables and relations", () => {
         "(at > '2020-01-01 10:00:00.123456+00'::timestamp with time zone)",
       atDate: "(at > '2020-01-01'::date)",
       call: "(length((label)::text) > 0)",
+      // The literal first: PostgreSQL stores what it was given, and a
+      // predicate would rebuild the constraint the other way round.
+      turned: "(10 > score)",
+      turnedLowest: "('-2147483648'::integer < score)",
+      turnedInside: "((score > 0) AND (5 <= score))",
+      lowest: "(score > '-2147483648'::integer)",
+      // A cast written on a value that is numeric already.
+      ownCast: "(((price)::numeric / price) > (1)::numeric)",
     };
     const model = buildPulledSchema({
       ...catalog(
@@ -2716,6 +2724,13 @@ describe("pull: tables and relations", () => {
         "sql: (${items.at} > '2020-01-01 10:00:00.123456+00'::timestamp with time zone)",
       atDate: "sql: (${items.at} > '2020-01-01'::date)",
       call: "sql: (length((${items.label})::text) > 0)",
+      // Kept as stored, so that drift finds the same text after a rebuild.
+      turned: "sql: (10 > ${items.score})",
+      turnedLowest: "sql: ('-2147483648'::integer < ${items.score})",
+      turnedInside: "sql: ((${items.score} > 0) AND (5 <= ${items.score}))",
+      lowest: "items.score.above(-2147483648)",
+      ownCast:
+        "sql: (((${items.price})::numeric / ${items.price}) > (1)::numeric)",
     });
     expect(
       items.checks.find((check) => check.key === "label")?.condition,

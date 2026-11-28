@@ -534,16 +534,23 @@ export const assembleSchema = <
       // A junction's keys take no .inverse(): its collections are named by
       // the slots that link() or many() join.
       const through = clash.kind === "through" || relation.kind === "through";
+      // The two sides of one junction that joins a table with itself: a slot
+      // of the table cannot name the other slot of the same table, so only
+      // link() joins them.
+      const itself = through && clash.origin === relation.origin;
       const advice =
         clash.kind === "condition" || relation.kind === "condition"
           ? "Rename the condition relation in relations()."
-          : through
-            ? "Give each collection its own name: declare them as slots of " +
-              "their tables and join the slots, link(<table>.<slot>, <table>.<slot>) " +
-              "or <slot>: many(<table>.<slot>)"
-            : "Give each its own name: declare the relations as slots " +
-              `(one(${tableKey}.<name>), many(${tableKey}.<name>)) or name the reverse side ` +
-              `on the reference with .inverse("<name>")`;
+          : itself
+            ? `Give each side its own name: declare two slots on "${tableKey}" and ` +
+              `join them, link(${tableKey}.<slot>, ${tableKey}.<slot>)`
+            : through
+              ? "Give each collection its own name: declare them as slots of " +
+                "their tables and join the slots, link(<table>.<slot>, <table>.<slot>) " +
+                "or <slot>: many(<table>.<slot>)"
+              : "Give each its own name: declare the relations as slots " +
+                `(one(${tableKey}.<name>), many(${tableKey}.<name>)) or name the reverse side ` +
+                `on the reference with .inverse("<name>")`;
 
       throw new Error(
         `symmetria: relation name "${relation.name}" on "${tableKey}" is ambiguous ` +

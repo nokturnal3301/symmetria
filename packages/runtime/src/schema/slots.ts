@@ -352,16 +352,16 @@ type LinkTables = {
     columns?: Extra,
   ): JunctionHandle<
     {
-      readonly [Key in SecondKey]: ReferenceBuilder<
-        FirstColumns,
-        { through: FirstKey }
+      readonly [Key in NoInfer<SecondKey>]: ReferenceBuilder<
+        NoInfer<FirstColumns>,
+        { through: NoInfer<FirstKey> }
       >;
     } & {
-      readonly [Key in FirstKey]: ReferenceBuilder<
-        SecondColumns,
-        { through: SecondKey }
+      readonly [Key in NoInfer<FirstKey>]: ReferenceBuilder<
+        NoInfer<SecondColumns>,
+        { through: NoInfer<SecondKey> }
       >;
-    } & Extra
+    } & NoInfer<Extra>
   >;
   /** Named references, as `junction()` takes them: `link({ follower: users, followed: users })`. */
   <

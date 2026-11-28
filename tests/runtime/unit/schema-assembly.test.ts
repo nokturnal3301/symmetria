@@ -11,6 +11,8 @@ import {
   timestamptz,
   self,
   index,
+  link,
+  many,
   type TableSnapshot,
 } from "../../../packages/runtime/src";
 
@@ -355,14 +357,35 @@ describe("errors", () => {
 
   test("two collections of one name through a junction are told to use slots", () => {
     const users = table({ id: int.auto });
+    const tags = table({ id: int.auto });
 
     // A junction's keys take no .inverse(), so the advice must not name it.
+    expect(() =>
+      // @ts-expect-error both junctions give users a collection named "tags"
+      schema({
+        users,
+        tags,
+        chosen: junction({ user: users, tag: tags }),
+        hidden: junction({ user: users, tag: tags }),
+      }),
+    ).toThrow(
+      /relation name "tags" on "users" is ambiguous \(M:N through chosen vs M:N through hidden\)\. Give each collection its own name: declare them as slots of their tables and join the slots, link\(<table>\.<slot>, <table>\.<slot>\) or <slot>: many\(<table>\.<slot>\)$/,
+    );
+
+    // A table joined with itself: one slot of it cannot name the other, so
+    // only link() is advised, and following the advice works.
     expect(() =>
       // @ts-expect-error both keys give users a collection named "users"
       schema({ users, follows: junction({ a: users, b: users }) }),
     ).toThrow(
-      /relation name "users" on "users" is ambiguous \(M:N through follows vs M:N through follows\)\. Give each collection its own name: declare them as slots of their tables and join the slots, link\(/,
+      /relation name "users" on "users" is ambiguous \(M:N through follows vs M:N through follows\)\. Give each side its own name: declare two slots on "users" and join them, link\(users\.<slot>, users\.<slot>\)$/,
     );
+
+    const people = table({ id: int.auto, following: many, followers: many });
+
+    expect(() =>
+      schema({ people, follows: link(people.following, people.followers) }),
+    ).not.toThrow();
   });
 
   test("referencing a table outside the schema throws", () => {

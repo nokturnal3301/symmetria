@@ -949,10 +949,11 @@ test.skipIf(!databaseUrl)(
         );
         const migrating = run(directory, "migrate");
 
-        // Until the run holds the migration lock.
+        // Until the run holds the migration lock of this database: other
+        // databases of the server have runs of their own.
         for (let attempt = 0; ; attempt += 1) {
           const result = await inside.execute({
-            sql: "SELECT count(*)::int AS held FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = 1937339476::oid",
+            sql: "SELECT count(*)::int AS held FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = 1937339476::oid AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
             parameters: [],
           });
           const [row] = (Array.isArray(result) ? result : result.rows) as {
@@ -1038,6 +1039,15 @@ test("the dashboard header names a migrations directory that does not exist inst
       if (width === 100) {
         expect(shown).toContain("No directory");
         expect(shown.replace(/\s+/g, " ")).toContain(note);
+
+        // A note of more than three rows is cut in the third, and says so.
+        const long = header(`${note}: ${"a path/".repeat(60)}the end`)
+          .split("\n")
+          .filter((line) => /No config file|a path/.test(line));
+
+        expect(long).toHaveLength(3);
+        expect(long[2]).toEndWith("…");
+        expect(long.join("")).not.toContain("the end");
       }
     }
   } finally {

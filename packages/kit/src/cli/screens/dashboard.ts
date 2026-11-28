@@ -12,7 +12,6 @@ import { choose, view, withScreen } from "../ui/terminal";
 import {
   databaseDriver,
   displayedUrl,
-  missingDirectoryNote,
   type CliContext,
   type Project,
 } from "../context";
@@ -57,16 +56,22 @@ const overview = async (context: CliContext, project: Project) => {
   const snapshot = project.snapshot();
   // What `status` says of a migrations directory that is not there: a wrong
   // path, which it refuses, or a project before its first `generate`. The
-  // header says the same instead of counting an empty chain as up to date.
-  let missing: string | undefined;
-
-  try {
-    missing = missingDirectoryNote(project, context.values);
-  } catch (error) {
-    missing = (error instanceof Error ? error.message : String(error))
-      .replace(/^symmetria: /, "")
-      .replace(/^./, (first) => first.toUpperCase());
-  }
+  // header says the same in fewer words instead of counting an empty chain
+  // as up to date: what to do comes first and the path last, the shorter of
+  // its two spellings, because a note the header has no room for is cut at
+  // its end.
+  const beside = relative(process.cwd(), project.directory);
+  const where =
+    beside && beside.length < project.directory.length
+      ? beside
+      : project.directory;
+  const missing = !project.directoryMissing
+    ? undefined
+    : context.values.dir
+      ? `The migrations directory given with --dir does not exist: ${where}`
+      : project.present
+        ? `No migrations yet: "symmetria generate <name>" creates the first one in ${where}`
+        : `No config file and no migrations directory here: run symmetria in the project's directory, or pass --config <file> or --dir <directory>. Looked for ${where}`;
 
   const summary = {
     migrations: `${migrations.length} local · database not configured`,

@@ -1,5 +1,96 @@
 # Changelog
 
+## 3.7.1 — 2026-11-28
+
+Fixes from an independent check of the last fixes that went into 3.7.0: no
+regression of consequence was found; the items below are holes those fixes left
+open, one small regression of the database URL check, and what turned up beside
+them.
+
+### Runtime (`symmetria`)
+
+- `link(posts.tags, tags.posts)` written directly inside `schema({ … })`
+  type-checks, between two tables and for a table with itself. It was refused
+  with `A slot is never claimed` unless the junction was put in a constant
+  first; the contextual type of `schema()` made `link()` lose the slots it
+  joins. Runtime behaviour is unchanged.
+- The `relation name … is ambiguous` error for a junction that joins a table
+  with itself advises `link(users.<slot>, users.<slot>)` only. It also named
+  `<slot>: many(<table>.<slot>)`, which cannot be written for one table.
+- Reference: a made-up page cursor is refused before any SQL only when no type
+  of the column's family could hold its value; one that only the column itself
+  cannot hold (`40000` for a `smallint`) and an unknown enum label are
+  PostgreSQL's errors. The text still described the stricter check 3.7.0
+  dropped.
+
+### Kit (`symmetria-kit`)
+
+- `discard` and a run that start at about the same time can no longer both go
+  on. `migrate` reads the migration files before it connects and holds the
+  migration lock only some time later (300 to 400 ms with a database 50 ms
+  away); a `discard` in that time saw no lock, removed the newest migration, and
+  the run then applied it from memory, which left the database with an applied
+  migration whose files were gone. Now `migrate`, `rollback`, `adopt` and
+  `repair` read the directory again once they hold the lock and stop with
+  `the migrations directory changed after this run read it` when a migration
+  they read is gone or changed (one added meanwhile is left for the next run),
+  and `discard` asks the database a second time while it holds the directory's
+  own lock, which that second read refuses. When both start in the same instant
+  both may stop; nothing is lost, run them again. `discardMigration` takes
+  `confirm`, called with the directory locked and the migration about to leave;
+  its rejection keeps the migration.
+- **Changed:** giving an `interval` column fields that keep less is a
+  destructive change and needs `--allow-destructive`: `interval` to
+  `interval hour to minute` drops the seconds, to `interval day` the time, to
+  `interval year` everything below a year, and a rollback cannot bring them
+  back. It was rated a caution. A type that keeps as much or more
+  (`interval hour to minute` to `interval`) stays a caution.
+- An `interval` declared with fields changed to `timetz` is refused when the
+  migration is generated, with the `using` advice, as a plain `interval` is:
+  PostgreSQL has no such cast, and the generated migration could not run.
+- **Changed:** `verifyMigrations` and `migrator({ verificationDatabaseUrl })`
+  hold their URL to the rule of the command line: it starts with `postgres://`
+  or `postgresql://`. Text with the scheme forgotten went to localhost.
+  `connectionTimeoutMs` must be a whole number of milliseconds from 0 to
+  2147483647; a value beyond that became a 1 ms limit, and a healthy server "did
+  not answer".
+- `testDatabase` drops white space around its URL (3.7.0 refused a URL with a
+  line break in front, which earlier releases took), accepts a URL whose host
+  comes in the query (`postgres://user:password@/db?host=/cloudsql/…`), and
+  refuses one with an `@` after its host (see the command line below).
+- `pull` keeps a condition as `sql` when PostgreSQL stores it in a form the DSL
+  would write differently: a comparison with its literal first (`7 > score`,
+  which the DSL writes as `score < 7`) and a `::numeric` cast written on a value
+  that is numeric already. Declared as predicates, they made `drift` report
+  `constraint-mismatch` right after the pull. 3.7.0 had made this happen for
+  more conditions (`-2147483648 < n`, arithmetic over a numeric with an unusual
+  scale).
+
+### Command line (`symmetria`)
+
+- A database URL with white space around it (a line break or a tab in front, as
+  in a quoted environment variable) connects again; 3.7.0 refused it. A trailing
+  space no longer ends up in the database name.
+- **Changed:** a database URL with an `@` after its host is refused: a password
+  holding `/`, `?` or `#` unencoded ends the host early, the driver looked for a
+  host named like the user, and the dashboard showed the rest of the password as
+  the database. The message says to percent-encode them and does not print the
+  value. `//user:password@host/db` (only `postgres:` forgotten) is refused too;
+  it counted as a socket directory, and the connection error printed it whole.
+- `--verify-url` and `verificationDatabaseUrl`: a URL the verification server
+  cannot name a database in (a socket directory alone) is refused before
+  anything is created; it failed with `Invalid URL` after a database had been
+  created and dropped. A URL whose host comes in the query
+  (`postgres://user:password@/db?host=…`) now works there, and a connection
+  timeout names that host and port.
+- The dashboard's note about a missing migrations directory is short enough to
+  show its advice: what to do comes first, the path last and relative to the
+  working directory when that is shorter, and a note the header still has no
+  room for ends in `…`. The note used to be cut mid-sentence after three rows
+  without a mark.
+- A pipe, socket or device where a metadata file belongs is named as that (the
+  message read "is not a regular file, not a file").
+
 ## 3.7.0 — 2026-11-28
 
 Fixes from two rounds after 3.6.0: PostgreSQL 19, raw SQL in counted and paged

@@ -186,9 +186,11 @@ test(
       };
 
       // No config file and no ./migrations: the wrong place, not an empty chain.
+      // The note is whole, its advice included: the path is written as short
+      // as it can be, and last.
       const lost = await screen();
       expect(lost).toContain(
-        "No config file was found in the current directory",
+        "No config file and no migrations directory here: run symmetria in the project's directory, or pass --config <file> or --dir <directory>. Looked for migrations",
       );
       expect(lost).toContain("No directory");
       expect(lost).not.toContain("0 local");
@@ -199,10 +201,12 @@ test(
         'export default { directory: "migrations" };',
       );
       const fresh = await screen();
-      expect(fresh).toContain("No migrations yet: the migrations directory");
+      expect(fresh).toContain(
+        'No migrations yet: "symmetria generate <name>" creates the first one in migrations',
+      );
       expect(fresh).not.toContain("0 local");
       expect(await screen("--dir", "migratoins")).toContain(
-        "(--dir) does not exist",
+        "The migrations directory given with --dir does not exist: migratoins",
       );
 
       // With the directory there, the header counts what it holds.

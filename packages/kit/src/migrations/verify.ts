@@ -11,6 +11,13 @@ import { detectDrift, formatDriftFindings, undeclaredTables } from "./drift";
 import { executeSQL, type ExecutionOptions } from "./execution";
 import { loadMigrationState, type MigrationState } from "./files";
 import { migrator } from "./runner";
+import {
+  credentialsSpilled,
+  parsePostgresUrl,
+  SPILLED_ADVICE,
+  trimUrl,
+  urlText,
+} from "../connection-url";
 
 export type VerificationContext = {
   driver: Driver;
@@ -58,14 +65,17 @@ export const serverAddress = (url: string): string | undefined => {
     return `the socket directory ${url.split(" ")[0]}`;
   }
 
-  const parsed = /^postgres(?:ql)?:\/\//i.test(url) ? URL.parse(url) : null;
-  // `?host=` (a socket directory, as Cloud SQL uses) overrides the URL's host.
-  const host = parsed?.searchParams.get("host") || parsed?.hostname;
+  const parsed = parsePostgresUrl(url);
+  // `?host=` (a socket directory, as Cloud SQL uses) overrides the URL's
+  // host, and is the only one of a URL whose credentials no host follows.
+  const host =
+    parsed?.url.searchParams.get("host") ||
+    (parsed?.hostless ? undefined : parsed?.url.hostname);
 
   return host
     ? host.startsWith("/")
       ? `the socket directory ${host}`
-      : `${host}:${parsed?.searchParams.get("port") || parsed?.port || "5432"}`
+      : `${host}:${parsed?.url.searchParams.get("port") || parsed?.url.port || "5432"}`
     : undefined;
 };
 
@@ -78,13 +88,44 @@ const disposableDatabase = async <Result>(
     onConnect,
   }: Pick<VerifyOptions, "connectionTimeoutMs" | "onConnect"> = {},
 ): Promise<Result> => {
+  // Checked before anything is created. The command line holds its URLs to
+  // the same rule; node-postgres ignores the scheme, so text with the
+  // `postgres://` forgotten would reach localhost, and a database of the
+  // server needs a URL to be named in: a socket directory alone has none.
+  const address =
+    typeof url === "string" ? parsePostgresUrl(trimUrl(url)) : undefined;
+
+  if (!address) {
+    throw new Error(
+      "symmetria: invalid verification database URL: expected postgres://user:password@host:5432/database (a socket directory goes in the query: postgres:///postgres?host=/var/run/postgresql)",
+    );
+  }
+
+  if (credentialsSpilled(address)) {
+    throw new Error(
+      `symmetria: invalid verification database URL: ${SPILLED_ADVICE}`,
+    );
+  }
+
+  if (
+    connectionTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(connectionTimeoutMs) ||
+      connectionTimeoutMs < 0 ||
+      connectionTimeoutMs > 2147483647)
+  ) {
+    throw new Error(
+      "symmetria: connectionTimeoutMs must be an integer between 0 and 2147483647 milliseconds (0 sets no limit)",
+    );
+  }
+
   const connecting = {
     ...(connectionTimeoutMs
       ? { connectionTimeoutMillis: connectionTimeoutMs }
       : {}),
     ...(onConnect ? { onConnect } : {}),
   };
-  const admin = postgres({ url, max: 1, ...connecting });
+  const text = trimUrl(url);
+  const admin = postgres({ url: text, max: 1, ...connecting });
   const name = `symmetria_verify_${randomUUID().replaceAll("-", "")}`;
   let created = false;
   let driver: Driver | undefined;
@@ -95,19 +136,23 @@ const disposableDatabase = async <Result>(
       `CREATE DATABASE ${quoteIdentifier(name)} TEMPLATE template0`,
     );
     created = true;
-    const address = new URL(url);
-    address.pathname = `/${name}`;
+    const target = new URL(address.url);
+    target.pathname = `/${name}`;
     // Migrations run in sessions, whose connections are closed afterwards, so
     // every connection takes the search_path from its startup options. The
     // second connection answers the migrator's transaction-pooling check.
     // Start-up settings the URL already carries stay; the search_path,
     // written last, is the one in force.
-    const given = address.searchParams.getAll("options").at(-1);
-    address.searchParams.set(
+    const given = target.searchParams.getAll("options").at(-1);
+    target.searchParams.set(
       "options",
       `${given ? `${given} ` : ""}-c search_path=${quoteIdentifier(schemaName).replace(/[\\\s]/g, "\\$&")}`,
     );
-    driver = postgres({ url: address.toString(), max: 2, ...connecting });
+    driver = postgres({
+      url: urlText({ url: target, hostless: address.hostless }),
+      max: 2,
+      ...connecting,
+    });
 
     if (schemaName !== "public") {
       await executeSQL(
@@ -124,7 +169,7 @@ const disposableDatabase = async <Result>(
       error.message === CONNECT_TIMEOUT
       ? Object.assign(
           new Error(
-            `symmetria: no connection to the verification server: ${serverAddress(url) ?? "it"} did not answer within ${connectionTimeoutMs}ms`,
+            `symmetria: no connection to the verification server: ${serverAddress(text) ?? "it"} did not answer within ${connectionTimeoutMs}ms`,
           ),
           { code: "ETIMEDOUT" },
         )

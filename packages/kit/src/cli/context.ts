@@ -8,6 +8,13 @@ import { sqlState, type SchemaSnapshot } from "symmetria";
 import type { MigrationConfig } from "../migrations/config";
 import type { MigratorOptions } from "../migrations/runner";
 import { serverAddress } from "../migrations/verify";
+import {
+  credentialsSpilled,
+  parseAsDriver,
+  parsePostgresUrl,
+  SPILLED_ADVICE,
+  trimUrl,
+} from "../connection-url";
 import { interruptible, type Interruptible } from "./signals";
 import { supportsColor, terminalText, theme } from "./ui/style";
 import { choose, withSpinner } from "./ui/terminal";
@@ -206,13 +213,6 @@ const registerExtensionHooks = (): void => {
   });
 };
 
-/**
- * Whether text is written as a PostgreSQL URL: the scheme and its two
- * slashes. `host:5432/db` and `user:password@host/db` are URLs to a parser
- * as well, with `host:` or `user:` for a scheme.
- */
-const POSTGRES_URL = /^postgres(?:ql)?:\/\//i;
-
 /** node-postgres's own form for a socket directory: `socket:/dir?db=name`. */
 const SOCKET_URL = /^socket:\//i;
 
@@ -226,10 +226,13 @@ const SOCKET_URL = /^socket:\//i;
  * wrong server. This check refuses both and what node-postgres cannot parse,
  * and accepts the forms it reads: a URL with the scheme `postgres://` or
  * `postgresql://`, also without a host (`postgres:///app?host=/var/run/…`,
- * `postgres://user:password@/app?host=/cloudsql/…`, which it parses with a
- * placeholder host as done here), and a socket directory
- * (`/var/run/postgresql`, `socket:/var/run/postgresql?db=app`). The message
- * names where the value came from, never the value (it can hold a password).
+ * `postgres://user:password@/app?host=/cloudsql/…`), and a socket directory
+ * (`/var/run/postgresql`, `socket:/var/run/postgresql?db=app`). White space
+ * around the text is dropped, as a line break after an environment
+ * variable's value. A URL with an `@` after its host is refused: its
+ * password holds a character that ended the host early, so the driver would
+ * go to a host named like the user. The message names where the value came
+ * from, never the value (it can hold a password).
  */
 export const checkedUrl = (url: string, source: string): string => {
   // A config can hold anything where the URL belongs.
@@ -239,35 +242,46 @@ export const checkedUrl = (url: string, source: string): string => {
     );
   }
 
-  if (url.startsWith("/")) {
-    return url;
+  const text = trimUrl(url);
+
+  // A socket directory. Two slashes begin a URL that lost its `postgres:`.
+  if (/^\/(?!\/)/.test(text)) {
+    return text;
   }
 
-  // pg-connection-string encodes spaces and stray `%` before parsing.
-  const text = /[ ]|%[^a-f0-9]|%[a-f0-9][^a-f0-9]/i.test(url)
-    ? encodeURI(url).replace(/%25(\d\d)/g, "%$1")
-    : url;
-  const parsed =
-    URL.parse(text) ?? URL.parse(text.replace("@/", "@___DUMMY___/"));
+  const parsed = SOCKET_URL.test(text)
+    ? parseAsDriver(text)
+    : parsePostgresUrl(text);
 
-  if (!parsed || !(POSTGRES_URL.test(url) || SOCKET_URL.test(url))) {
+  if (!parsed) {
     throw new Error(
       `symmetria: invalid database URL in ${source}: expected postgres://user:password@host:5432/database`,
     );
   }
 
-  return url;
+  if (!SOCKET_URL.test(text) && credentialsSpilled(parsed)) {
+    throw new Error(
+      `symmetria: invalid database URL in ${source}: ${SPILLED_ADVICE}`,
+    );
+  }
+
+  return text;
 };
 
 /**
  * The parts of a database URL for display, or undefined for a socket
- * directory and for text that is no PostgreSQL URL: a parser would read
- * `user:password@host/app` as a path and show the password with it.
+ * directory, a URL without a host and text that is no PostgreSQL URL: a
+ * parser would read `user:password@host/app` as a path and show the password
+ * with it, as it would the rest of a password that ended the host early.
  */
-export const displayedUrl = (url: unknown): URL | undefined =>
-  typeof url === "string" && POSTGRES_URL.test(url)
-    ? (URL.parse(url) ?? undefined)
+export const displayedUrl = (url: unknown): URL | undefined => {
+  const parsed =
+    typeof url === "string" ? parsePostgresUrl(trimUrl(url)) : undefined;
+
+  return parsed && !parsed.hostless && !credentialsSpilled(parsed)
+    ? parsed.url
     : undefined;
+};
 
 /**
  * The database URL and its source (--database-url, then the config, then

@@ -2115,6 +2115,82 @@ test("interval to time narrows: PostgreSQL keeps the time of day only", () => {
   ).toEqual(["caution"]);
 });
 
+test("an interval given fields narrows: PostgreSQL drops what is below the last one", () => {
+  const fields = (sqlType: string) =>
+    sqlType === "interval"
+      ? interval
+      : customType<string>(sqlType, {
+          encode: (value) => value,
+          decode: String,
+        });
+  const findings = (from: string, to: string) =>
+    lintMigration(
+      diffSchemas(
+        schema({ t: table({ id: int.auto, wait: fields(from) }) }).$snapshot(),
+        schema({ t: table({ id: int.auto, wait: fields(to) }) }).$snapshot(),
+      ),
+    ).map((finding) => [finding.level, finding.message]);
+  const narrows = (from: string, to: string, effect: string) =>
+    expect(findings(from, to)).toEqual([
+      [
+        "destructive",
+        `Column "wait" narrows from ${from} to ${to}: ${effect}.`,
+      ],
+    ]);
+
+  // `1 day 04:05:36` becomes `1 day 04:05:00`: the fields above stay.
+  narrows(
+    "interval",
+    "interval hour to minute",
+    "what is smaller than a minute is dropped (04:05:36 becomes 04:05:00)",
+  );
+  narrows(
+    "interval day to second",
+    "interval day to hour",
+    "what is smaller than a hour is dropped (04:05:36 becomes 04:00:00)",
+  );
+  narrows(
+    "interval(3)",
+    "interval year to month",
+    "what is smaller than a month is dropped (04:05:36 becomes 00:00:00)",
+  );
+  narrows(
+    "interval[]",
+    "interval day[]",
+    "what is smaller than a day is dropped (04:05:36 becomes 00:00:00)",
+  );
+  // Seconds kept, their fraction cut.
+  narrows(
+    "interval",
+    "interval second(2)",
+    "fractional seconds are rounded to 2 digits",
+  );
+  narrows(
+    "interval day to second",
+    "interval minute to second(0)",
+    "fractional seconds are rounded to 0 digits",
+  );
+
+  // Nothing is lost on the way to a type that keeps as much or more.
+  for (const [from, to] of [
+    ["interval hour to minute", "interval"],
+    ["interval year", "interval year to month"],
+    ["interval hour to minute", "interval day to minute"],
+    ["interval day to second(3)", "interval second(3)"],
+    // No seconds, so no fraction to round.
+    ["interval hour to minute", "interval(0)"],
+  ] as const) {
+    expect(findings(from, to).map(([level]) => level)).toEqual(["caution"]);
+  }
+
+  // PostgreSQL has no cast from an interval into timetz, with fields or not.
+  for (const from of ["interval", "interval hour to minute"]) {
+    expect(() => findings(from, "timetz")).toThrow(
+      `symmetria: PostgreSQL has no cast from ${from} to timetz for "t"."wait"`,
+    );
+  }
+});
+
 test("CHECK literals PostgreSQL stores in another spelling compare as the same", () => {
   const timetz = customType<string>("timetz", {
     encode: (value) => value,

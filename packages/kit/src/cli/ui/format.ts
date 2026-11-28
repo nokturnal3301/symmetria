@@ -542,11 +542,18 @@ export const formatDashboard = (
             `  ${style(fitLine(terminalText(details.migrations), width), "danger")}`,
           ]
         : []),
-      // A path makes it long: up to three rows, so the advice at its end shows.
+      // Up to three rows; a longer note is cut in the third, where the mark
+      // of the cut shows. The dashboard writes the path last for that.
       ...(details.missing
-        ? wrapLines(terminalText(details.missing), width - 4)
-            .slice(0, 3)
-            .map((line) => `  ${style(line, "warning")}`)
+        ? ((rows) =>
+            rows.length > 3
+              ? [
+                  ...rows.slice(0, 2),
+                  fitLine(rows.slice(2).join(" "), width - 4),
+                ]
+              : rows)(wrapLines(terminalText(details.missing), width - 4)).map(
+            (line) => `  ${style(line, "warning")}`,
+          )
         : []),
       `  ${style(fitLine(terminalText(details.config), width), "muted")}`,
     ].join("\n");

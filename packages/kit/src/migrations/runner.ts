@@ -8,6 +8,7 @@ import type { Driver } from "symmetria/driver";
 import {
   checksumMatches,
   loadMigrationState,
+  missingMigration,
   type Migration,
   type MigrationState,
 } from "./files";
@@ -517,6 +518,39 @@ export const migrator = (options: MigratorOptions) => {
    * releases the lock between groups, so another runner may have applied or
    * reverted migrations in the meantime.
    */
+  /**
+   * The chain is read before the connection is made, and a `discard` in the
+   * same directory sees the migration lock only once it is held: one that ran
+   * in between took a migration out of the directory that this run still
+   * holds in memory. Called with the lock held, before anything is applied or
+   * recorded: every migration read is still in the directory as it was read.
+   * `discard` asks for the lock while it holds the directory's own lock,
+   * which the read refuses, so one of the two always sees the other.
+   * Migrations added since do not matter.
+   */
+  const assertOnDisk = async (
+    migrations: readonly Migration[],
+  ): Promise<void> => {
+    const current = (await loadMigrationState(options.directory)).migrations;
+    const changed = migrations.find(
+      (migration, position) =>
+        current[position]?.id !== migration.id ||
+        current[position]!.checksum !== migration.checksum,
+    );
+
+    if (changed) {
+      throw changedOnDisk(
+        changed.id,
+        current.some((migration) => migration.id === changed.id),
+      );
+    }
+  };
+
+  const changedOnDisk = (id: string, there: boolean): Error =>
+    new Error(
+      `symmetria: the migrations directory changed after this run read it: "${id}" is ${there ? "not what it was" : "no longer there"} (a discard or squash ran in between, or its files were edited). Nothing more was done to the database; check status and run the command again`,
+    );
+
   const run = async (
     link: MigrationConnection,
     migrations: Migration[],
@@ -527,6 +561,7 @@ export const migrator = (options: MigratorOptions) => {
     ) => Migration[],
   ): Promise<string[]> => {
     const completed: string[] = [];
+    let onDisk = false;
 
     while (true) {
       const next = await link.transaction(async (tx) => {
@@ -535,6 +570,13 @@ export const migrator = (options: MigratorOptions) => {
 
         if (!remaining.length) {
           return undefined;
+        }
+
+        const firstRead = !onDisk;
+
+        if (firstRead) {
+          await assertOnDisk(migrations);
+          onDisk = true;
         }
 
         // Created, or given the columns an older journal lacks, only when
@@ -581,6 +623,22 @@ export const migrator = (options: MigratorOptions) => {
         const group = remaining.filter(
           (_, position) => plan[position]!.group === first!.group,
         );
+
+        // A session keeps the lock from its first transaction to the end. A
+        // lock taken per transaction was free since the last one, where a
+        // discard could take the latest migration out: its directory is
+        // looked for again, which costs less than reading the chain for
+        // every transaction.
+        if (!firstRead && !link.session) {
+          const gone = await missingMigration(
+            options.directory,
+            group.map((migration) => migration.id),
+          );
+
+          if (gone !== undefined) {
+            throw changedOnDisk(gone, false);
+          }
+        }
 
         for (const migration of group) {
           await applyStatements(tx.execute, migration, direction, options);
@@ -850,6 +908,7 @@ export const migrator = (options: MigratorOptions) => {
 
       return connection((link) =>
         link.transaction(async (tx) => {
+          await assertOnDisk(migrations);
           const history = await readHistory(tx.execute, true);
 
           if (history.some((entry) => entry.state === "incomplete")) {
@@ -925,6 +984,7 @@ export const migrator = (options: MigratorOptions) => {
       const state = await loadMigrationState(options.directory);
       await connection((link) =>
         link.transaction(async (tx) => {
+          await assertOnDisk(state.migrations);
           const history = await inspect(
             tx.execute,
             state.migrations,

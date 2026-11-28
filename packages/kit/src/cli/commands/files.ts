@@ -154,6 +154,49 @@ const askDatabase = async (
   }
 };
 
+/** Refuses a migration the configured database applied or may be applying right now. */
+const refuseApplied = async (
+  project: Project,
+  target: { id: string; removed: boolean },
+): Promise<void> => {
+  const { state, running } = await askDatabase(project, target.id);
+
+  if (state) {
+    throw new Error(
+      target.removed
+        ? `symmetria: "${target.id}" is ${state} in the configured database, and its directory is gone: restore the directory (from version control), roll the migration back (symmetria rollback), then discard it`
+        : `symmetria: "${target.id}" is ${state} in the configured database; roll it back first (symmetria rollback), then discard it`,
+    );
+  }
+
+  if (running) {
+    throw new Error(
+      `symmetria: another process holds the migration lock of the configured database${running.pid === undefined ? "" : ` (PostgreSQL process ${running.pid})`}: a migrate, rollback, adopt or repair is running there and may be applying "${target.id}" right now. Run discard again when it has finished and status shows the migration as pending`,
+    );
+  }
+};
+
+/** Ends with the signal's reason when it fires before the work does. */
+const unlessAborted = <Result>(
+  signal: AbortSignal,
+  work: Promise<Result>,
+): Promise<Result> => {
+  let stop!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+
+    if (signal.aborted) {
+      stop();
+    } else {
+      signal.addEventListener("abort", stop, { once: true });
+    }
+  });
+
+  return Promise.race([work, aborted]).finally(() =>
+    signal.removeEventListener("abort", stop),
+  );
+};
+
 /**
  * `discard [id]`: take back the latest migration while no database has
  * applied it. The configured database is asked first, also whether another
@@ -161,6 +204,13 @@ const askDatabase = async (
  * override; without a database, `--force` says that none has applied it.
  * Putting back a snapshot that does not match the journal takes no migration
  * out of it, so there is nothing to ask.
+ *
+ * The database is asked twice. A run reads the directory before it connects
+ * and holds the migration lock only some time later, so a first answer of
+ * "no lock" does not mean that no run is starting. The second question is
+ * put with the directory locked: a run that takes the migration lock after
+ * it reads the directory again and finds this lock or the migration gone,
+ * and one that took it before is seen here.
  */
 export const discard = async (
   context: CliContext,
@@ -182,21 +232,8 @@ export const discard = async (
 
   if (target) {
     if (project.databaseUrl) {
-      const { state, running } = await askDatabase(project, target.id);
-
-      if (state) {
-        throw new Error(
-          target.removed
-            ? `symmetria: "${target.id}" is ${state} in the configured database, and its directory is gone: restore the directory (from version control), roll the migration back (symmetria rollback), then discard it`
-            : `symmetria: "${target.id}" is ${state} in the configured database; roll it back first (symmetria rollback), then discard it`,
-        );
-      }
-
-      if (running) {
-        throw new Error(
-          `symmetria: another process holds the migration lock of the configured database${running.pid === undefined ? "" : ` (PostgreSQL process ${running.pid})`}: a migrate, rollback, adopt or repair is running there and may be applying "${target.id}" right now. Run discard again when it has finished and status shows the migration as pending`,
-        );
-      }
+      // Without the directory's lock, which a slow connection would hold.
+      await refuseApplied(project, target);
     } else if (!values.force) {
       throw new Error(
         `symmetria: discard asks the database whether "${target.id}" was applied; set databaseUrl in the config, DATABASE_URL or --database-url, or pass --force when no database has applied it`,
@@ -211,6 +248,13 @@ export const discard = async (
       ...(id ? { id } : {}),
       ...(values.force ? { allowEdited: true } : {}),
       signal,
+      // An interrupt ends the wait at once, so the directory's lock goes.
+      ...(project.databaseUrl
+        ? {
+            confirm: (locked) =>
+              unlessAborted(signal, refuseApplied(project, locked)),
+          }
+        : {}),
     }),
   );
   const from =

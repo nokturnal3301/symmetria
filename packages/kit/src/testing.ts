@@ -7,6 +7,13 @@ import {
   type PostgresDriver,
 } from "symmetria/driver";
 import { createSchemaSQL } from "./migrations/diff";
+import {
+  credentialsSpilled,
+  parsePostgresUrl,
+  SPILLED_ADVICE,
+  trimUrl,
+  urlText,
+} from "./connection-url";
 
 export type TestDatabaseOptions<Model> = {
   /** PostgreSQL connection URL; the test schema is created inside this database. */
@@ -137,22 +144,29 @@ export const testDatabase = async <
   // `host:` or `user:`, leaves it without a host, and it connects to
   // localhost, the wrong server. The message leaves the value out: it can
   // hold a password.
+  // White space around it is dropped (a line break after an environment
+  // variable's value), and a URL with an `@` after its host is refused: its
+  // password ended the host early, and the driver would go to a host named
+  // like the user.
+  const address =
+    typeof options.url === "string" ? trimUrl(options.url) : undefined;
   const connection =
-    typeof options.url === "string" &&
-    /^postgres(?:ql)?:\/\//i.test(options.url)
-      ? URL.parse(options.url)
-      : null;
+    address === undefined ? undefined : parsePostgresUrl(address);
 
-  if (!connection) {
+  if (address === undefined || !connection) {
     throw new Error(
       "symmetria: invalid test database URL: expected postgres://user:password@host:5432/database",
     );
   }
 
+  if (credentialsSpilled(connection)) {
+    throw new Error(`symmetria: invalid test database URL: ${SPILLED_ADVICE}`);
+  }
+
   const snapshot = options.schema.$snapshot();
   const statements = createSchemaSQL(snapshot);
   const connect = options.driver ?? postgres;
-  const admin = connect({ url: options.url, max: 1 });
+  const admin = connect({ url: address, max: 1 });
 
   const adminSQL = (sql: string, parameters: unknown[] = []) =>
     admin.execute({ sql, parameters });
@@ -173,8 +187,8 @@ export const testDatabase = async <
     // an escaped space. PostgreSQL applies them in order, so the test
     // schema's search_path, written last, is the one in force even when
     // theirs name one too.
-    const given = connection.searchParams.getAll("options").at(-1);
-    connection.searchParams.set(
+    const given = connection.url.searchParams.getAll("options").at(-1);
+    connection.url.searchParams.set(
       "options",
       `${given ? `${given} ` : ""}-c search_path=${[
         ...new Set([
@@ -185,7 +199,7 @@ export const testDatabase = async <
       ].join(",")}`,
     );
     driver = connect({
-      url: connection.toString(),
+      url: urlText(connection),
       max: options.max ?? 4,
     });
 

@@ -190,6 +190,10 @@ const CAST_NAMES: ReadonlyMap<string, string> = new Map([
   ["float", "double precision"],
 ]);
 
+/** The name CASTS knows a type by; an interval declared with fields casts as `interval` does. */
+const castName = (base: string): string =>
+  CAST_NAMES.get(base) ?? (base.startsWith("interval ") ? "interval" : base);
+
 const parse = (sqlType: string): ParsedType => {
   const normalized = normalizeSqlType(sqlType);
   const element = normalized.replace(/(?:\[\])+$/, "");
@@ -243,6 +247,24 @@ const exactDigits = (type: ParsedType): number => {
 };
 
 const fractionalDigits = (type: ParsedType): number => type.first ?? 6;
+
+/** `interval`, also one declared with fields (`interval hour to minute`). */
+const isInterval = (type: ParsedType): boolean =>
+  type.base === "interval" || type.base.startsWith("interval ");
+
+const INTERVAL_UNITS = ["year", "month", "day", "hour", "minute", "second"];
+
+/**
+ * The smallest unit an interval type keeps, as a position in INTERVAL_UNITS.
+ * PostgreSQL drops what is below the last field declared and keeps what is
+ * above it: `interval hour to minute` drops the seconds, `interval year` the
+ * months, the days and the time. A plain `interval` keeps seconds.
+ */
+const smallestUnit = (type: ParsedType): number => {
+  const position = INTERVAL_UNITS.indexOf(type.base.split(" ").at(-1)!);
+
+  return position < 0 ? INTERVAL_UNITS.length - 1 : position;
+};
 
 /** Digits before the decimal point a value of an integer or `numeric` type can have. */
 const integerDigits = (type: ParsedType): number =>
@@ -351,8 +373,8 @@ export const castless = (
     return true;
   }
 
-  const from = CAST_NAMES.get(source.base) ?? source.base;
-  const to = CAST_NAMES.get(target.base) ?? target.base;
+  const from = castName(source.base);
+  const to = castName(target.base);
   const casts = CASTS.get(from);
 
   return casts !== undefined && CASTS.has(to) && from !== to && !casts.has(to);
@@ -489,10 +511,27 @@ export const typeConversion = (
     return lossy(range === undefined ? rounding : `${rounding}, and ${range}`);
   }
 
+  if (isInterval(source) && isInterval(target)) {
+    const unit = smallestUnit(target);
+
+    if (unit < smallestUnit(source)) {
+      return lossy(
+        `what is smaller than a ${INTERVAL_UNITS[unit]} is dropped (04:05:36 becomes ${["00:00:00", "00:00:00", "00:00:00", "04:00:00", "04:05:00"][unit]})`,
+      );
+    }
+
+    // Both keep seconds here, or the source has none and no fraction.
+    const seconds = INTERVAL_UNITS.length - 1;
+    const kept = fractionalDigits(target);
+
+    return smallestUnit(source) === seconds && fractionalDigits(source) > kept
+      ? lossy(`fractional seconds are rounded to ${kept} digits`)
+      : undefined;
+  }
+
   if (
     (TIMESTAMPS.has(target.base) && TIMESTAMPS.has(source.base)) ||
-    (TIMES.has(target.base) && TIMES.has(source.base)) ||
-    (target.base === "interval" && source.base === "interval")
+    (TIMES.has(target.base) && TIMES.has(source.base))
   ) {
     const kept = fractionalDigits(target);
 
@@ -514,10 +553,7 @@ export const typeConversion = (
   // PostgreSQL's cast keeps what is left after whole days of hours:
   // `1 day 02:00:00` and `26:00:00` both become `02:00:00`. An interval
   // declared with fields (`interval hour to minute`) loses the same.
-  if (
-    (source.base === "interval" || source.base.startsWith("interval ")) &&
-    TIMES.has(target.base)
-  ) {
+  if (isInterval(source) && TIMES.has(target.base)) {
     return lossy(
       "months and days are dropped, and so are whole days of hours (26:00:00 becomes 02:00:00)",
     );

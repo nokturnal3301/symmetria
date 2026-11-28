@@ -104,6 +104,15 @@ export type DiscardMigrationOptions = {
   allowEdited?: boolean;
   /** Stops the discard while nothing has been published, as for generation. */
   signal?: AbortSignal | undefined;
+  /**
+   * Called with the directory locked and nothing changed yet, with the
+   * migration about to leave the journal; a rejection keeps it. The CLI asks
+   * the configured database here whether the migration was applied and
+   * whether a run holds the migration lock. A migrator reads the directory
+   * again once it holds that lock, which this lock refuses, so a discard and
+   * a run that start together cannot both go on.
+   */
+  confirm?: (target: { id: string; removed: boolean }) => Promise<void>;
 };
 export type DiscardedMigration = {
   /** The removed migration; undefined when only the snapshot was repaired. */
@@ -238,7 +247,7 @@ const readMigrationState = async (
         ? entry.isFile()
           ? []
           : [
-              `${name} is ${entry.isDirectory() ? "a directory" : entry.isSymbolicLink() ? "a symbolic link" : "not a regular file"}, not a file`,
+              `${name} is ${entry.isDirectory() ? "a directory" : entry.isSymbolicLink() ? "a symbolic link" : "a pipe, socket or device"}, not a file`,
             ]
         : [`${name} is missing`];
     }),
@@ -406,6 +415,30 @@ const readUnlocked = async (
   await assertUnlocked();
 
   return state;
+};
+
+/**
+ * The first of the migrations whose directory is gone, or undefined: the short
+ * form of reading the chain again, for a run that has read it twice already.
+ * A directory a generator is publishing into is refused, as by a read.
+ */
+export const missingMigration = async (
+  directory: string,
+  ids: readonly string[],
+): Promise<string | undefined> => {
+  const root = resolve(directory);
+
+  if (await exists(join(root, lockName))) {
+    throw lockedError(root);
+  }
+
+  for (const id of ids) {
+    if (!(await exists(join(root, id)))) {
+      return id;
+    }
+  }
+
+  return undefined;
 };
 
 /** One current schema snapshot and a compact journal for the entire SQL chain. */
@@ -924,6 +957,7 @@ export const discardMigration = async (
     // Its directory deleted, a migration that changed nothing leaves only
     // its journal entry behind.
     if (removed && !state.mismatch) {
+      await options.confirm?.({ id: removed.id, removed: true });
       await writeMigrationFiles(
         directory,
         { snapshot: state.snapshot },
@@ -949,6 +983,10 @@ export const discardMigration = async (
         throw new Error(
           `symmetria: the snapshot after ${latest ? `"${latest.id}"` : "an empty chain"} is not in the journal or in the Git history of ${join(directory, "meta", "snapshot.json")}; restore that file from a backup`,
         );
+      }
+
+      if (removed) {
+        await options.confirm?.({ id: removed.id, removed: true });
       }
 
       await writeMigrationFiles(
@@ -995,6 +1033,7 @@ export const discardMigration = async (
       );
     }
 
+    await options.confirm?.({ id: latest.id, removed: false });
     await writeMigrationFiles(
       directory,
       { snapshot: found.snapshot },
