@@ -37,9 +37,20 @@ export type TestDatabase<Model extends BindableSchema> = {
   readonly driver: PostgresDriver;
   /** The isolated PostgreSQL schema that holds the tables. */
   readonly namespace: string;
-  /** Close the pool and drop the schema with everything in it. */
+  /**
+   * Close the pool and drop the schema with everything in it. Called inside
+   * a session or transaction of `driver`, it is refused and changes nothing;
+   * call it again after that session or transaction has ended.
+   */
   readonly close: () => Promise<void>;
 };
+
+/**
+ * The driver's answer to a close() called inside one of its own sessions or
+ * transactions, which would wait for itself: the pool stays open.
+ */
+const REFUSED_CLOSE =
+  /^symmetria: close\(\) was called inside a \w+\(\) of the same driver/;
 
 const rowsOf = (result: unknown): Record<string, unknown>[] =>
   Array.isArray(result)
@@ -232,13 +243,29 @@ export const testDatabase = async <
     namespace,
     close: () =>
       (closing ??= (async () => {
+        let refused = false;
+
         try {
           await pool.close();
+        } catch (error) {
+          // The driver refuses a close called inside one of its own sessions
+          // or transactions and stays open. The schema is still in use then:
+          // nothing is dropped, and the next close() starts over, so that
+          // one made after the session has ended works.
+          refused = error instanceof Error && REFUSED_CLOSE.test(error.message);
+
+          if (refused) {
+            closing = undefined;
+          }
+
+          throw error;
         } finally {
-          try {
-            await adminSQL(`DROP SCHEMA IF EXISTS "${namespace}" CASCADE`);
-          } finally {
-            await admin.close();
+          if (!refused) {
+            try {
+              await adminSQL(`DROP SCHEMA IF EXISTS "${namespace}" CASCADE`);
+            } finally {
+              await admin.close();
+            }
           }
         }
       })()),

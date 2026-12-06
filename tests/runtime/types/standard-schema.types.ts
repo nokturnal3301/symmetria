@@ -373,3 +373,111 @@ type Returned = Assert<Equal<typeof returned, Infer<typeof audited.audits>>>;
   // @ts-expect-error
   nested((row) => ({ x: row.listed.path(0, "entry", "labels") }));
 }
+
+// A schema whose own value is a list is one JSON document, not an array column.
+declare const auditList: TransformingSchema<
+  AuditInput[],
+  { at: Date; labels: Set<string>; level: number }[]
+>;
+// An array of a jsonb(schema): an index alone reaches a whole element, read
+// through the schema like the column's elements, and compared as its input;
+// a longer path goes inside the element and reads the stored JSON.
+{
+  type Output = { at: Date; labels: Set<string>; level: number };
+  const books = table({ id: int.auto });
+  const logs = table({
+    id: int.auto,
+    book: books,
+    history: jsonb(audit).array,
+    drafts: jsonb(audit).array.nullable,
+    plain: jsonb<{ at: string }>().array,
+    listed: jsonb(auditList),
+  });
+  const logged = schema({ books, logs });
+
+  const read = logged.logs((log) => ({
+    whole: log.history,
+    first: log.history.path(0),
+    firstAt: log.history.path(0, "at"),
+    firstTag: log.history.path(0, "tags", 0),
+    inside: log.history.path(0).path("at"),
+    draft: log.drafts.path(0),
+    fallback: coalesce(log.history.path(0), entryInput),
+    plain: log.plain.path(0),
+    listed: log.listed.path(0),
+  }));
+  type Read = Assert<
+    Equal<
+      Awaited<ReturnType<typeof read.execute>>[number],
+      {
+        whole: Output[];
+        first: Output | null;
+        firstAt: string | null;
+        firstTag: string | null;
+        inside: string | null;
+        draft: Output | null;
+        fallback: Output;
+        plain: { at: string } | null;
+        listed: AuditInput | null;
+      }
+    >
+  >;
+  logged.logs((log) => ({ id: log.id }), {
+    where: (log) => [
+      log.history.path(0).is(entryInput),
+      log.history.path(0, "level").above(1),
+    ],
+  });
+  // @ts-expect-error the element compares its stored input, not the output
+  logged.logs((log) => ({ x: log.history.path(0).is(entryOutput) }));
+  // @ts-expect-error inside the element, paths follow the stored keys
+  logged.logs((log) => ({ x: log.history.path(0, "labels") }));
+  // @ts-expect-error the fallback of an element is stored like a write
+  logged.logs((log) => ({ x: coalesce(log.history.path(0), entryOutput) }));
+
+  // The same in a CTE, in its nested object and in a collection's rows.
+  const kept = logged
+    .logs((log) => ({
+      id: log.id,
+      history: log.history,
+      first: log.history.path(0),
+      box: { history: log.history },
+    }))
+    .cte("kept");
+  const fromKept = kept((row) => ({
+    item: row.history.path(0),
+    itemAt: row.history.path(0, "at"),
+    first: row.first,
+    boxed: row.box.path("history", 0),
+    boxedAt: row.box.path("history", 0, "at"),
+    boxedAll: row.box.path("history"),
+  }));
+  type FromKept = Assert<
+    Equal<
+      Awaited<ReturnType<typeof fromKept.execute>>[number],
+      {
+        item: Output | null;
+        itemAt: string | null;
+        first: Output | null;
+        boxed: Output | null;
+        boxedAt: string | null;
+        boxedAll: Output[] | null;
+      }
+    >
+  >;
+  const perBook = logged.books((book) => {
+    const rows = book.logs((log) => ({ history: log.history }));
+
+    return {
+      item: rows.path(0, "history", 0),
+      itemAt: rows.path(0, "history", 0, "at"),
+      all: rows.path(0, "history"),
+    };
+  });
+  type PerBook = Assert<
+    Equal<
+      Awaited<ReturnType<typeof perBook.execute>>[number],
+      { item: Output | null; itemAt: string | null; all: Output[] | null }
+    >
+  >;
+}

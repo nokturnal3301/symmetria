@@ -534,3 +534,53 @@ test("statements a failed transaction never sent are marked, not failed again", 
     "not_sent",
   ]);
 });
+
+test("statements a transaction refuses after a savepoint that could not be rolled back are marked as not sent", async () => {
+  const refused = Object.assign(new Error("duplicate key"), { code: "23505" });
+  const database = createDatabase({
+    schema: declared,
+    driver: traced(
+      // The rollback to the savepoint gets no answer, so the transaction
+      // around it sends nothing more.
+      queueing((sql) =>
+        sql.startsWith("ROLLBACK TO")
+          ? new Error("Query read timeout")
+          : sql.startsWith("INSERT")
+            ? refused
+            : undefined,
+      ),
+      { tracer },
+    ),
+  });
+
+  await database
+    .$transaction(async (transaction) => {
+      // One read waits behind the nested transaction, one comes after it.
+      await Promise.allSettled([
+        transaction.$transaction((nested) =>
+          nested.users.insert({ name: "Ada" }),
+        ),
+        transaction.users.count(),
+      ]);
+      await transaction.users.get(1).catch(() => {});
+    })
+    .catch(() => {});
+
+  // The savepoint's span holds the failed clean-up; the two reads never
+  // reached the database and record no exception of their own.
+  expect(
+    exporter
+      .getFinishedSpans()
+      .map((span) => [
+        span.name,
+        span.attributes["error.type"],
+        span.events.length,
+      ]),
+  ).toEqual([
+    ["INSERT users", "23505", 1],
+    ["savepoint", "Error", 1],
+    ["SELECT users", "not_sent", 0],
+    ["SELECT users", "not_sent", 0],
+    ["transaction", "Error", 1],
+  ]);
+});

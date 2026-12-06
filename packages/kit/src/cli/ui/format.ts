@@ -21,6 +21,7 @@ import {
   type MigrationColumn,
 } from "../../migrations/snapshot";
 import { normalizedDefinition, renameMaps } from "../../migrations/diff";
+import { runsSQL } from "../../migrations/sql";
 import {
   heading,
   panel,
@@ -263,7 +264,7 @@ export const formatDiff = (
   }
 
   output.push(
-    `  ${style(`${changed} tables changed`, "violet")} ${style("·", "muted")} ${style(`${plan.up.filter((statement) => !statement.startsWith("--")).length} SQL statements`, "accent")}`,
+    `  ${style(`${changed} tables changed`, "violet")} ${style("·", "muted")} ${style(`${plan.up.filter(runsSQL).length} SQL statements`, "accent")}`,
   );
 
   if (color) {

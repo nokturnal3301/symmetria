@@ -195,6 +195,36 @@ const suite = (name: string, words: typeof fullText | typeof bm25) => () => {
     ).toContain("grace");
   });
 
+  test("the row tool of a shape is the searched table's columns, as in a query", async () => {
+    const card = database.chunks.shape((chunk, { row }) => ({
+      ...row,
+      note: chunk.note.title,
+    }));
+    const [work] = await database.chunks(card, { where: { title: "Работа" } });
+
+    expect(Object.keys(work!)).toEqual([
+      "id",
+      "noteId",
+      "owner",
+      "title",
+      "content",
+      "note",
+    ]);
+    // One ranked list, then two merged: neither's own columns reach the row.
+    expect(
+      await database.chunks.search(card, {
+        about: direction("postgres"),
+        limit: 1,
+      }),
+    ).toEqual([work!]);
+    expect(
+      await database.chunks.search(
+        (chunk, { row }) => ({ ...row, note: chunk.note.title }),
+        { about: "postgres vacuum", where: { owner: "ada" }, limit: 1 },
+      ),
+    ).toEqual([work!]);
+  });
+
   test("an UPDATE of the text clears the embedding and reindex() restores it", async () => {
     const before = asked.length;
     const [soup] = await database.chunks({ where: { title: "Обед" } });
@@ -402,6 +432,152 @@ describe.skipIf(!withVector)("embedded writes on PostgreSQL", () => {
       about: null,
     });
   });
+
+  test("a key that a nested operation fills is part of the text embedded", async () => {
+    const categories = table({ id: text, label: text, tickets: many });
+    const tickets = table({
+      id: int.auto,
+      category: one(categories.tickets),
+      subject: text,
+    }).search((ticket) => ({
+      about: { meaning: lengths(ticket.categoryId, ticket.subject) },
+    }));
+    // A numeric key is written back as PostgreSQL stores it, as an expression.
+    const prices = table({ id: numeric(6, 2), items: many });
+    const items = table({
+      id: int.auto,
+      price: one(prices.items),
+      name: text,
+    }).search((item) => ({
+      about: { meaning: lengths(item.priceId, item.name) },
+    }));
+    const nested = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ categories, tickets, prices, items }),
+      prefix: "symmetria_search_nested",
+      max: 2,
+      searchPath: ["public"],
+    });
+    const { database } = nested;
+    /** Each row's text and the embedding kept for it; the model answers a text's length. */
+    const kept = async (sql: string) =>
+      (
+        (await nested.driver.execute({ sql, parameters: [] })) as {
+          rows: unknown[];
+        }
+      ).rows.map((row) => {
+        const { text: value, about } = row as {
+          text: string;
+          about: string | null;
+        };
+
+        return [value, about];
+      });
+    const whole = (...texts: string[]) =>
+      texts.map((value) => [value, `[${value.length},1]`]);
+    const ticketsKept = () =>
+      kept(
+        `SELECT category_id || E'\\n\\n' || subject AS text, about::text AS about FROM tickets ORDER BY id`,
+      );
+
+    try {
+      lengthsAsked.length = 0;
+      await database.categories.insert({ id: "billing", label: "Billing" });
+      await database.tickets.insert({
+        category: { connect: "billing" },
+        subject: "refund",
+      });
+      await database.tickets.insert({
+        category: { create: { id: "shipping", label: "Shipping" } },
+        subject: "parcel",
+      });
+      await database.tickets.insert({
+        category: { connectOrCreate: { id: "returns", label: "Returns" } },
+        subject: "label",
+      });
+      expect(lengthsAsked).toEqual([
+        "billing\n\nrefund",
+        "shipping\n\nparcel",
+        "returns\n\nlabel",
+      ]);
+
+      // Several rows: those that only connect are one INSERT and one request.
+      lengthsAsked.length = 0;
+      await database.tickets.insert([
+        { category: { connect: "billing" }, subject: "one" },
+        { categoryId: "shipping", subject: "two" },
+        { category: { connect: "returns" }, subject: "three" },
+      ]);
+      expect(lengthsAsked).toEqual([
+        "shipping\n\ntwo",
+        "billing\n\none",
+        "returns\n\nthree",
+      ]);
+      await database.$transaction(async (transaction) => {
+        await transaction.tickets.insert([
+          { category: { connect: "billing" }, subject: "four" },
+          {
+            category: { create: { id: "fraud", label: "Fraud" } },
+            subject: "five",
+          },
+        ]);
+      });
+      // Rows created under their parent always had its key.
+      await database.categories.insert({
+        id: "kids",
+        label: "Kids",
+        tickets: { create: [{ subject: "six" }] },
+      });
+      expect(await ticketsKept()).toEqual(
+        whole(
+          "billing\n\nrefund",
+          "shipping\n\nparcel",
+          "returns\n\nlabel",
+          "billing\n\none",
+          "shipping\n\ntwo",
+          "returns\n\nthree",
+          "billing\n\nfour",
+          "fraud\n\nfive",
+          "kids\n\nsix",
+        ),
+      );
+      expect(await database.tickets.search.missing()).toBe(0);
+
+      // A row that brings its embedding keeps it.
+      lengthsAsked.length = 0;
+      await database.tickets.insert({
+        category: { connect: "billing" },
+        subject: "own",
+        about: [7, 7],
+      });
+      expect(lengthsAsked).toEqual([]);
+      expect((await ticketsKept()).at(-1)).toEqual(["billing\n\nown", "[7,7]"]);
+
+      // A key sent as an expression is not known as text: no embedding,
+      // rather than one of the name alone, and reindex() reads the row.
+      const itemsKept = () =>
+        kept(
+          `SELECT price_id::text || E'\\n\\n' || name AS text, about::text AS about FROM items ORDER BY id`,
+        );
+
+      await database.prices.insert({ id: "1.50" });
+      await database.items.insert({ price: { connect: "1.50" }, name: "tea" });
+      await database.items.insert({
+        price: { create: { id: "2.50" } },
+        name: "cake",
+      });
+      expect(await itemsKept()).toEqual([
+        ["1.50\n\ntea", null],
+        ["2.50\n\ncake", null],
+      ]);
+      expect(lengthsAsked).toEqual([]);
+      expect(await database.items.search.missing()).toBe(2);
+      expect(await database.items.search.reindex()).toBe(2);
+      expect(await itemsKept()).toEqual(whole("1.50\n\ntea", "2.50\n\ncake"));
+    } finally {
+      await nested.close();
+    }
+  });
 });
 
 const worded = schema({
@@ -502,6 +678,54 @@ describe.skipIf(!databaseUrl)("search by words in any script", () => {
       // A key of the document is no word.
       expect(await found("note")).toEqual([]);
       expect(await found("7")).toEqual([{ id: 2 }]);
+    } finally {
+      await isolated.close();
+    }
+  });
+
+  test("tables named like a search's own CTEs do not stop the search", async () => {
+    const taken = () => table({ id: int.auto, label: text });
+    const isolated = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({
+        pages: table({ id: int.auto, title: text, body: text }).search(
+          (page) => ({
+            find: { words: fullText(page.body) },
+            titled: { words: fullText(page.title) },
+          }),
+        ),
+        search_fused: taken(),
+        search_find_words: taken(),
+      }),
+      prefix: "symmetria_search_names",
+      max: 1,
+    });
+
+    try {
+      await isolated.database.pages.insert([
+        { title: "Garage", body: "the keys are in the blue box" },
+        { title: "Lunch", body: "soup" },
+      ]);
+      await isolated.database.search_fused.insert({ label: "kept" });
+
+      // One list, two lists merged, and the application's table joined in.
+      expect(
+        await isolated.database.pages.search(
+          (page) => ({ title: page.title }),
+          {
+            find: "keys",
+          },
+        ),
+      ).toEqual([{ title: "Garage" }]);
+      expect(
+        await isolated.database.pages.search(
+          (page, { crossJoin }) => ({
+            title: page.title,
+            label: crossJoin(isolated.database.search_fused).label,
+          }),
+          { find: "keys", titled: "garage" },
+        ),
+      ).toEqual([{ title: "Garage", label: "kept" }]);
     } finally {
       await isolated.close();
     }

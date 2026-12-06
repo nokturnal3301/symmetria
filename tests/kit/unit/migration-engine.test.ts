@@ -14,6 +14,7 @@ import {
   customType,
   index,
   uuid,
+  jsonb,
   sql,
   type Column,
   type SchemaSnapshot,
@@ -23,6 +24,7 @@ import {
   generateMigration,
   lintMigration,
   lintMigrationSQL,
+  migrationSnapshot,
   type Migration,
   type RenameHints,
 } from "../../../packages/kit/src";
@@ -1601,6 +1603,229 @@ test("a note counts only as a comment line, never inside a quoted name or a stri
   expect(
     lint('-- symmetria: destructive: real.\nUPDATE "t" SET "a" = NULL;')[0],
   ).toEqual([1, "destructive", "real."]);
+});
+
+test("a check or index built again only for how it reads JSON null says so in up.sql and in both lints", () => {
+  const declared = (legacy = "legacy") =>
+    schema({
+      events: table({
+        id: int.auto,
+        name: text,
+        payload: jsonb<{ kind?: string | null }>().nullable,
+      })
+        .checks((event) => ({
+          hasKind: event.payload.path("kind").isNot(null),
+          notLegacy: event.payload.path("kind").isNot(legacy),
+        }))
+        .indexes((event) => ({
+          typed: index(event.id).where(event.payload.path("kind").isNot(null)),
+          live: index(event.name).unique.where(
+            event.payload.path("kind").isNot("deleted"),
+          ),
+        })),
+    }).$snapshot();
+  // The snapshot a release before 3.2.0 saved for this declaration: the same
+  // conditions without NULLIF(…, 'null'::jsonb) around the JSON value.
+  const earlier = JSON.parse(
+    JSON.stringify(migrationSnapshot(declared())).replace(
+      /\(NULLIF\((.*?), 'null'::jsonb\)\)/g,
+      "$1",
+    ),
+  ) as ReturnType<typeof migrationSnapshot>;
+  const ADVICE =
+    "Find the rows that hold JSON null there and fix them before the migration runs, or keep the earlier condition by writing it with sql.";
+  const sentence = (what: string, effect: string) =>
+    `${what} is built again: its condition differs from the earlier one only in reading JSON null as NULL (NULLIF(…, 'null'::jsonb)), as is(null), isNot(), notIn(), isDistinctFrom() and range comparisons of a JSON value do since Symmetria 3.2.0 and 3.4.0. ${effect}`;
+  const FAILS =
+    "A row that holds JSON null where the earlier condition accepted it makes the migration fail.";
+  const sentences = {
+    hasKind: sentence('CHECK constraint "events_has_kind_check"', FAILS),
+    notLegacy: sentence('CHECK constraint "events_not_legacy_check"', FAILS),
+    live: sentence(
+      'Unique index "events_live_idx"',
+      "Rows that hold JSON null there enter or leave the index, and the build fails when the rows it then covers hold duplicates.",
+    ),
+    typed: sentence(
+      'Index "events_typed_idx"',
+      "Rows that hold JSON null there enter or leave the index.",
+    ),
+  };
+  const note = (text: string) =>
+    `-- symmetria: json null: ${text}\n-- ${ADVICE}\n`;
+  const KIND = `(NULLIF(("payload" #> ARRAY[E'kind'::text]), 'null'::jsonb))`;
+  const plan = diffSchemas(earlier, declared());
+
+  expect(plan.up).toEqual([
+    'DROP INDEX "events_live_idx"',
+    'DROP INDEX "events_typed_idx"',
+    'ALTER TABLE "events" DROP CONSTRAINT "events_has_kind_check"',
+    'ALTER TABLE "events" DROP CONSTRAINT "events_not_legacy_check"',
+    `${note(sentences.hasKind)}ALTER TABLE "events" ADD CONSTRAINT "events_has_kind_check" CHECK (${KIND} IS NOT NULL)`,
+    `${note(sentences.notLegacy)}ALTER TABLE "events" ADD CONSTRAINT "events_not_legacy_check" CHECK (${KIND} <> E'"legacy"'::text::jsonb)`,
+    `${note(sentences.live)}CREATE UNIQUE INDEX "events_live_idx" ON "events" USING btree ("name") WHERE ${KIND} <> E'"deleted"'::text::jsonb`,
+    `${note(sentences.typed)}CREATE INDEX "events_typed_idx" ON "events" USING btree ("id") WHERE ${KIND} IS NOT NULL`,
+  ]);
+  // A rollback puts back what the database had.
+  expect(plan.down.join("\n")).not.toContain("--");
+  expect(plan.down).toContain(
+    `ALTER TABLE "events" ADD CONSTRAINT "events_has_kind_check" CHECK (("payload" #> ARRAY[E'kind'::text]) IS NOT NULL)`,
+  );
+
+  // What generate prints, and lint of the schema before it is generated.
+  expect(
+    lintMigration(plan).map(({ level, message, advice }) => [
+      level,
+      message,
+      advice,
+    ]),
+  ).toEqual([
+    ["blocking", sentences.hasKind, ADVICE],
+    ["blocking", sentences.notLegacy, ADVICE],
+    ["blocking", sentences.live, ADVICE],
+    ["caution", sentences.typed, ADVICE],
+  ]);
+  // Lint of the saved file: the same sentences, at the same levels.
+  expect(
+    lintMigrationSQL(formatMigrationSQL(plan.up))
+      .filter(({ statement }) => statement > 4)
+      .map(({ level, message, advice }) => [level, message, advice]),
+  ).toEqual([
+    ["blocking", `Statement 5: ${sentences.hasKind}`, ADVICE],
+    ["blocking", `Statement 6: ${sentences.notLegacy}`, ADVICE],
+    ["blocking", `Statement 7: ${sentences.live}`, ADVICE],
+    ["caution", `Statement 8: ${sentences.typed}`, ADVICE],
+  ]);
+
+  // Online, the check is added NOT VALID with the note and validated after.
+  const online = diffSchemas(earlier, declared(), { online: true });
+
+  expect(online.up.slice(4, 6)).toEqual([
+    `${note(sentences.hasKind)}ALTER TABLE "events" ADD CONSTRAINT "events_has_kind_check" CHECK (${KIND} IS NOT NULL) NOT VALID`,
+    'ALTER TABLE "events" VALIDATE CONSTRAINT "events_has_kind_check"',
+  ]);
+  expect(online.up.at(-1)).toBe(
+    `${note(sentences.typed)}CREATE INDEX CONCURRENTLY "events_typed_idx" ON "events" USING btree ("id") WHERE ${KIND} IS NOT NULL`,
+  );
+  expect(
+    lintMigration(online).map(({ level, message }) => [level, message]),
+  ).toEqual([
+    ["blocking", sentences.live],
+    ["caution", sentences.hasKind],
+    ["caution", sentences.notLegacy],
+    ["caution", sentences.typed],
+  ]);
+  expect(
+    lintMigrationSQL(formatMigrationSQL(online.up))
+      .filter(({ message }) => message.includes("JSON null"))
+      .map(({ statement, level }) => [statement, level]),
+  ).toEqual([
+    [5, "caution"],
+    [7, "caution"],
+    [9, "blocking"],
+    [10, "caution"],
+  ]);
+
+  // A condition that changed in anything else is an ordinary change, a new
+  // one has nothing before it, and an unchanged one is no change at all.
+  const changed = diffSchemas(earlier, declared("old"));
+
+  expect(changed.up).toContain(
+    `ALTER TABLE "events" ADD CONSTRAINT "events_not_legacy_check" CHECK (${KIND} <> E'"old"'::text::jsonb)`,
+  );
+  expect(
+    lintMigration(changed).map(({ level, message }) => [level, message]),
+  ).toContainEqual([
+    "blocking",
+    'CHECK constraint "events_not_legacy_check" is added; the statement fails when an existing row violates it.',
+  ]);
+  expect(
+    diffSchemas(
+      schema({ events: { id: int.auto, name: text } }).$snapshot(),
+      declared(),
+    ).up.join("\n"),
+  ).not.toContain("json null");
+  expect(diffSchemas(declared(), declared()).up).toEqual([]);
+
+  // The earlier conditions written with sql keep their meaning: no migration.
+  expect(
+    diffSchemas(
+      earlier,
+      schema({
+        events: table({
+          id: int.auto,
+          name: text,
+          payload: jsonb<{ kind?: string | null }>().nullable,
+        })
+          .checks((event) => ({
+            hasKind: sql<boolean>`(${event.payload} #> ARRAY['kind']) IS NOT NULL`,
+            notLegacy: sql<boolean>`(${event.payload} #> ARRAY['kind']) <> '"legacy"'::jsonb`,
+          }))
+          .indexes((event) => ({
+            typed: index(event.id).where(
+              sql<boolean>`(${event.payload} #> ARRAY['kind']) IS NOT NULL`,
+            ),
+            live: index(event.name).unique.where(
+              sql<boolean>`(${event.payload} #> ARRAY['kind']) <> '"deleted"'::jsonb`,
+            ),
+          })),
+      }).$snapshot(),
+    ).up,
+  ).toEqual([]);
+});
+
+test("a JSON null note stands in place of what lint finds in its statement, at the level found", () => {
+  const NOTE = "-- symmetria: json null: read as NULL now.\n";
+  const noted = (statement: string) => lint(`${NOTE}${statement};`);
+
+  expect(
+    noted('ALTER TABLE "t" ADD CONSTRAINT "t_c_check" CHECK ("a" > 0)'),
+  ).toEqual([[1, "blocking", "read as NULL now."]]);
+  expect(
+    noted(
+      'ALTER TABLE "t" ADD CONSTRAINT "t_c_check" CHECK ("a" > 0) NOT VALID',
+    ),
+  ).toEqual([[1, "caution", "read as NULL now."]]);
+  expect(noted('CREATE INDEX "t_a_idx" ON "t" ("a")')).toEqual([
+    [1, "caution", "read as NULL now."],
+  ]);
+  expect(noted('CREATE UNIQUE INDEX "t_a_idx" ON "t" ("a")')).toEqual([
+    [1, "blocking", "read as NULL now."],
+  ]);
+  // Lint finds nothing in a concurrent build: the note alone is a caution.
+  expect(noted('CREATE INDEX CONCURRENTLY "t_a_idx" ON "t" ("a")')).toEqual([
+    [1, "caution", "read as NULL now."],
+  ]);
+  // It never stands in for what loses data, and counts as a comment line only.
+  expect(noted('DROP TABLE "t"')).toEqual([
+    [1, "destructive", "Removes data or a database object."],
+  ]);
+  expect(
+    lint(`ALTER TABLE "t" ADD CONSTRAINT "t_c\n${NOTE}" CHECK ("a" > 0);`).map(
+      ([, level, message]) => [level, message],
+    ),
+  ).toEqual([
+    [
+      "blocking",
+      "Adds a CHECK constraint that validates every existing row under a lock; the statement fails when a row violates it.",
+    ],
+  ]);
+  // A note without text says nothing: lint's own sentence stays.
+  for (const empty of [
+    "-- symmetria: json null:\n",
+    "-- symmetria: json null:   \n",
+  ]) {
+    expect(
+      lint(
+        `${empty}ALTER TABLE "t" ADD CONSTRAINT "t_c_check" CHECK ("a" > 0);`,
+      ),
+    ).toEqual([
+      [
+        1,
+        "blocking",
+        "Adds a CHECK constraint that validates every existing row under a lock; the statement fails when a row violates it.",
+      ],
+    ]);
+  }
 });
 
 test("SQL lint takes only a whole constant in USING as emptying the column", () => {

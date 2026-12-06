@@ -870,7 +870,7 @@
     "parameters": ["r1", "acme"]
   },
   "prepared/update": {
-    "sql": "UPDATE \"users\" AS \"users\" SET \"settings\" = jsonb_set(\"users\".\"settings\", ARRAY[$1::text], COALESCE($2::text::jsonb, 'null'::jsonb), true)\nWHERE \"users\".\"id\" = $3",
+    "sql": "UPDATE \"users\" AS \"users\" SET \"settings\" = COALESCE(jsonb_set(NULLIF(\"users\".\"settings\", 'null'::jsonb), ARRAY[$1::text], COALESCE($2::text::jsonb, 'null'::jsonb), true), \"users\".\"settings\")\nWHERE \"users\".\"id\" = $3",
     "parameters": ["note", "\"say \\\"hi\\\"\"", 7]
   },
   "prepared/nullable": {
@@ -906,7 +906,7 @@
     "parameters": ["rating", 1, "rating", "rating", "rating", "2"]
   },
   "json/set": {
-    "sql": "UPDATE \"users\" AS \"users\" SET \"settings\" = jsonb_set((jsonb_set((jsonb_set((jsonb_set(\"users\".\"settings\", ARRAY[$1::text, $2::text], $3::text::jsonb, true)), ARRAY[$4::text, $5::text], $6::text::jsonb, true)), ARRAY[$7::text], ('null'::jsonb), true)), ARRAY[$8::text], COALESCE(to_jsonb(\"users\".\"name\"), 'null'::jsonb), true)\nWHERE \"users\".\"id\" = $9\nRETURNING \"users\".\"settings\" AS \"settings\"",
+    "sql": "UPDATE \"users\" AS \"users\" SET \"settings\" = COALESCE(jsonb_set((jsonb_set((jsonb_set((jsonb_set(NULLIF(\"users\".\"settings\", 'null'::jsonb), ARRAY[$1::text, $2::text], $3::text::jsonb, true)), ARRAY[$4::text, $5::text], $6::text::jsonb, true)), ARRAY[$7::text], ('null'::jsonb), true)), ARRAY[$8::text], COALESCE(to_jsonb(\"users\".\"name\"), 'null'::jsonb), true), \"users\".\"settings\")\nWHERE \"users\".\"id\" = $9\nRETURNING \"users\".\"settings\" AS \"settings\"",
     "parameters": [
       "notifications",
       "email",
@@ -920,7 +920,7 @@
     ]
   },
   "json/set-projection": {
-    "sql": "SELECT jsonb_set(\"users\".\"settings\", ARRAY[$1::text], $2::text::jsonb, true) AS \"preview\"\nFROM \"users\" AS \"users\"",
+    "sql": "SELECT COALESCE(jsonb_set(NULLIF(\"users\".\"settings\", 'null'::jsonb), ARRAY[$1::text], $2::text::jsonb, true), \"users\".\"settings\") AS \"preview\"\nFROM \"users\" AS \"users\"",
     "parameters": ["theme", "\"light\""]
   },
   "search/match-and-rank": {

@@ -14,6 +14,10 @@ import {
   migrator,
   type MigrationDiffOptions,
 } from "../../index";
+import {
+  embeddingRecordNote,
+  unrecordedEmbeddings,
+} from "../../migrations/files";
 import { commentText } from "../../migrations/snapshot";
 import { formatCreated, formatDiff, formatSchema } from "../ui/format";
 import { inspectSchema } from "../screens/schema-browser";
@@ -194,7 +198,8 @@ export const diff = async (
   const diffOptions = await readDiffOptions(context);
   const snapshot = declaredSchema(project, true)!;
   const { snapshot: before } = await loadMigrationState(project.directory);
-  const plan = diffSchemas(before, migrationSnapshot(snapshot), diffOptions);
+  const after = migrationSnapshot(snapshot);
+  const plan = diffSchemas(before, after, diffOptions);
 
   if (values.sql) {
     output(plan.up.map((statement) => `${statement};`).join("\n\n"));
@@ -202,13 +207,36 @@ export const diff = async (
     return;
   }
 
+  // No SQL, yet generate has something to write: a migration that brings a
+  // snapshot from an earlier release up to date.
+  const recorded = recordedOnly(plan, before, after);
+
   context.emit({
     json: plan,
     indent: 2,
     // Coloured on a terminal, plain text elsewhere (and with NO_COLOR).
-    pretty: () => formatDiff(plan, color, diffOptions.renames),
-    plain: () => formatDiff(plan, false, diffOptions.renames),
+    pretty: () => `${formatDiff(plan, color, diffOptions.renames)}${recorded}`,
+    plain: () => `${formatDiff(plan, false, diffOptions.renames)}${recorded}`,
   });
+};
+
+/**
+ * What generate writes although the schema needs no SQL, as a line after "No
+ * schema changes"; empty when it writes nothing.
+ */
+const recordedOnly = (
+  plan: { up: readonly string[]; down: readonly string[] },
+  before: Parameters<typeof unrecordedEmbeddings>[0],
+  after: Parameters<typeof unrecordedEmbeddings>[1],
+): string => {
+  const columns =
+    plan.up.length || plan.down.length
+      ? []
+      : unrecordedEmbeddings(before, after);
+
+  return columns.length
+    ? `\nThe snapshot was saved by an earlier release: generate writes a migration without SQL, which ${embeddingRecordNote(columns)}.`
+    : "";
 };
 
 /** `generate [name]`: write up.sql, down.sql and the versioned snapshot. */
@@ -244,8 +272,10 @@ export const generate = async (
     );
   }
 
+  const recorded = values.empty ? "" : recordedOnly(plan, before, after);
+
   if (pretty && !values.json && !values.empty) {
-    output(formatDiff(plan, color, diffOptions.renames));
+    output(`${formatDiff(plan, color, diffOptions.renames)}${recorded}`);
   }
 
   const migration = await context.progress("Writing migration", () =>
@@ -273,7 +303,9 @@ export const generate = async (
   const findings = migration ? lintMigration(plan, diffOptions.renames) : [];
   const review = findings.length
     ? `\n\nReview before applying:\n${formatLintFindings(findings)}`
-    : "";
+    : pretty
+      ? ""
+      : recorded;
   context.emit({
     json: migration
       ? {

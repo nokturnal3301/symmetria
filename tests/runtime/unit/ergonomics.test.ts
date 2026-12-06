@@ -128,6 +128,39 @@ test("RETURNING evaluates reusable scalar shapes with SQL tools and rejects inco
   expect(() => model.posts.delete().returning(card as never)).toThrow(
     /another table/,
   );
+
+  // The `row` tool is the written row's own columns, as in a query.
+  const plus = model.users.shape((user, { row, sql }) => ({
+    ...row,
+    label: sql.of(text)`upper(${user.name})`,
+  }));
+  const whole = model.users.shape((_user, { row }) => ({ ...row }));
+  const columns =
+    'RETURNING "users"."id" AS "id", "users"."name" AS "name", "users"."email" AS "email"';
+
+  const insert = () => model.users.insert({ id: 1, name: "Ada", email: "ada" });
+  const upsert = () =>
+    model.users.upsert({ id: 1, name: "Ada", email: "ada" }, { by: "email" });
+  const update = () => model.users.byId(1).update({ name: "Ada" });
+  const remove = () => model.users.delete({ where: { id: 1 } });
+
+  for (const [labelled, spread, plain] of [
+    [insert().returning(plus), insert().returning(whole), insert().returning()],
+    [upsert().returning(plus), upsert().returning(whole), upsert().returning()],
+    [update().returning(plus), update().returning(whole), update().returning()],
+    [remove().returning(plus), remove().returning(whole), remove().returning()],
+  ] as const) {
+    expect(labelled.toSQL().sql).toEndWith(
+      `${columns}, upper("users"."name") AS "label"`,
+    );
+    expect(spread.toSQL()).toEqual(plain.toSQL());
+    expect(spread.toSQL().sql).toEndWith(columns);
+  }
+
+  expect(model.users(plus).toSQL().sql).toStartWith(
+    `SELECT ${columns.slice("RETURNING ".length)}, upper("users"."name") AS "label"`,
+  );
+
   const related = model.users.shape(({ posts }) => ({ total: posts.count() }));
   const aggregate = model.users.shape(({ id }, { sum }) => ({
     total: sum(id),

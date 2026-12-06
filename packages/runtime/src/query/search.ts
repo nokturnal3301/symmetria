@@ -348,9 +348,16 @@ export const createSearch = (
    * that place sees it.
    */
   ordered?: InOrder,
+  /** Whether the schema has a table of this SQL name. */
+  isTable: (name: string) => boolean = () => false,
 ) => {
   const source = queryTable as Source;
   const keys = primaryKeyColumns(table);
+  // A CTE hides a table of its name in the whole statement, so a name of
+  // the search's own that a table of the schema has gets underscores until
+  // it is free.
+  const cteName = (name: string): string =>
+    isTable(name) ? cteName(`${name}_`) : name;
   const searchOf = (row: Row, name: string): Search =>
     declaredSearches(callbacks, row).find((search) => search.name === name)!;
 
@@ -673,7 +680,7 @@ export const createSearch = (
             list.filter(row),
           ],
           limit: EXACT_ROWS + 1,
-        }).cte(`search_${list.label}_probe`);
+        }).cte(cteName(`search_${list.label}_probe`));
         const matches = (tools: Tools) =>
           (
             probe((_row: Row) => ({
@@ -722,7 +729,7 @@ export const createSearch = (
             orderBy: (row: Row) => order(list, row),
             limit: size,
           },
-        ).cte(`search_${list.label}`),
+        ).cte(cteName(`search_${list.label}`)),
       );
       const reciprocal = (position: unknown) =>
         template([`coalesce(1.0 / (${RRF_K} + `, "), 0)"], position);
@@ -743,7 +750,7 @@ export const createSearch = (
                   ? tools.sql`${reciprocal(left.position)} + ${reciprocal(right.position)}`
                   : tools.sql`coalesce(${left.score}, 0) + ${reciprocal(right.position)}`,
             };
-          }).cte(`search_fused${step ? `_${step + 1}` : ""}`),
+          }).cte(cteName(`search_fused${step ? `_${step + 1}` : ""}`)),
         tables[0]!,
       );
       const single = tables.length === 1;
@@ -756,7 +763,16 @@ export const createSearch = (
             ),
           ) as unknown as Row;
 
-          return shape ? shape(row, tools) : { ...row };
+          // The tools are those of this query, whose source is the ranked
+          // list; `row` is the searched table's columns, as in a query of it.
+          return shape
+            ? shape(
+                row,
+                Object.create(tools, {
+                  row: { enumerable: true, get: () => ({ ...row }) },
+                }),
+              )
+            : { ...row };
         },
         {
           orderBy: (found: Row) =>
@@ -1033,6 +1049,12 @@ type Embedded = {
   readonly reads?: ReadonlyMap<string, MeaningSource>;
   /** How `reindex()` reads the table's primary key: see `KeyRead`. */
   readonly key?: KeyRead;
+  /**
+   * Relations whose foreign key is a source column: a nested operation on
+   * one (`category: { connect: "billing" }`) fills that column only once the
+   * row it names is found or written.
+   */
+  readonly nested?: readonly string[];
 };
 
 /**
@@ -1131,6 +1153,13 @@ export const embeddedSearches = (
         model: search.meaning.model,
         sources,
         ...(key ? { key } : {}),
+        nested: (table?.relations ?? []).flatMap((relation) =>
+          relation.kind === "one" &&
+          !relation.reverse &&
+          sources.includes(relation.foreignKey)
+            ? [relation.name]
+            : [],
+        ),
         defaults: new Set(
           sources.filter(
             (name) =>
@@ -1194,13 +1223,25 @@ const knownText = (
 };
 
 /**
+ * Whether a nested operation of the row fills one of the search's source
+ * columns. Its text is not whole yet: the nested insert resolves the key and
+ * then inserts the row by itself, which is when its embedding is computed.
+ */
+const filledByRelation = (
+  search: Embedded,
+  row: Record<string, unknown>,
+): boolean => !!search.nested?.some((relation) => row[relation] !== undefined);
+
+/**
  * Rows about to be written, with the embeddings their searches keep. A row
  * that brings its own embedding keeps it; every model is asked once for all
  * the rows that need it. A row whose text is empty, or not known before
  * PostgreSQL writes it (an SQL expression, a left-out column with a default,
  * a left-out column an upsert keeps), gets no embedding (`null`), which
  * `reindex()` computes later; so every row carries the column, as a bulk
- * write requires. `conflict`: the write may update an existing row.
+ * write requires. A row whose nested operation fills a source column is left
+ * as it is, for the insert the nested write makes of it. `conflict`: the
+ * write may update an existing row.
  */
 export const embedRows = async (
   embedded: readonly Embedded[],
@@ -1212,7 +1253,7 @@ export const embedRows = async (
   for (const search of embedded) {
     const { column, model } = search;
     const missing = result.flatMap((row, position) => {
-      if (row[column] !== undefined) {
+      if (row[column] !== undefined || filledByRelation(search, row)) {
         return [];
       }
 
@@ -1262,6 +1303,7 @@ export const needsEmbedding = (
       embedded.some(
         (search) =>
           row[search.column] === undefined &&
+          !filledByRelation(search, row) &&
           hasText(knownText(search, row, false)),
       ),
   );

@@ -7,6 +7,7 @@ import { objectName, quoteIdentifier } from "symmetria/internal";
 import {
   changedDefinition,
   counterparts,
+  jsonNullOnly,
   renamedDefinitions,
   renameMaps,
   type DefinitionScope,
@@ -24,7 +25,12 @@ import {
   type MigrationColumn,
   type MigrationTable,
 } from "./snapshot";
-import { distinctDefault, VOLATILE_FUNCTION } from "./sql-lint";
+import {
+  distinctDefault,
+  JSON_NULL_ADVICE,
+  jsonNullMessage,
+  VOLATILE_FUNCTION,
+} from "./sql-lint";
 
 /**
  * destructive: data is lost or becomes unrepresentable (generation requires
@@ -216,8 +222,18 @@ export const lintMigration = (
         continue;
       }
 
+      // Computed again only when the migration drops the column and adds it:
+      // for another expression, or for a retyped column it reads, which
+      // PostgreSQL refuses to change under it. A renamed column it reads
+      // changes the text of its expression and nothing in the table.
       if (column.generated !== undefined || next.generated !== undefined) {
-        if (column.generated !== next.generated) {
+        if (
+          plan.up.some((statement) =>
+            statement.startsWith(
+              `ALTER TABLE ${quoteIdentifier(after.name)} ADD COLUMN ${quoteIdentifier(next.name)} `,
+            ),
+          )
+        ) {
           rewritten(after, next);
         }
 
@@ -295,23 +311,30 @@ export const lintMigration = (
         after.columns.map((column) => [column.name, column.sqlType]),
       ),
     };
-    /** The next definitions that continue a previous one unchanged, and the previous ones none continues. */
+    /**
+     * The next definitions that continue a previous one unchanged, those
+     * built again only for how they read JSON null, and the previous ones
+     * none continues.
+     */
     const kept = <Definition extends { sqlName: string }>(
       previous: readonly Definition[],
       next: readonly Definition[],
-    ): { kept: Set<string>; removed: Definition[] } => {
+    ): { kept: Set<string>; jsonNull: Set<string>; removed: Definition[] } => {
       const matches = counterparts(scope, previous, next);
-
-      return {
-        kept: new Set(
+      const continued = (test: typeof changedDefinition, wanted: boolean) =>
+        new Set(
           previous.flatMap((definition) => {
             const match = matches.get(definition.sqlName);
 
-            return match && !changedDefinition(scope, definition, match)
+            return match && test(scope, definition, match) === wanted
               ? [match.sqlName]
               : [];
           }),
-        ),
+        );
+
+      return {
+        kept: continued(changedDefinition, false),
+        jsonNull: continued(jsonNullOnly, true),
         removed: previous.filter(
           (definition) => !matches.has(definition.sqlName),
         ),
@@ -345,15 +368,30 @@ export const lintMigration = (
 
     // CHECK constraints validate every existing row, like NOT NULL.
     for (const definition of after.checks ?? []) {
-      if (!keptChecks.has(definition.sqlName)) {
-        validation(
-          after.name,
-          definition.sqlName,
-          "blocking",
-          `CHECK constraint "${definition.sqlName}" is added; the statement fails when an existing row violates it.`,
-          "Fix violating rows first, or generate with --online, which adds the check NOT VALID and validates it separately.",
-        );
+      if (keptChecks.has(definition.sqlName)) {
+        continue;
       }
+
+      // The declaration may be unchanged: the review says why it is rebuilt.
+      if (checks.jsonNull.has(definition.sqlName)) {
+        report(
+          validatedLater(after.name, definition.sqlName)
+            ? "caution"
+            : "blocking",
+          after.name,
+          jsonNullMessage("CHECK constraint", definition.sqlName),
+          JSON_NULL_ADVICE,
+        );
+        continue;
+      }
+
+      validation(
+        after.name,
+        definition.sqlName,
+        "blocking",
+        `CHECK constraint "${definition.sqlName}" is added; the statement fails when an existing row violates it.`,
+        "Fix violating rows first, or generate with --online, which adds the check NOT VALID and validates it separately.",
+      );
     }
 
     for (const column of after.columns) {
@@ -456,6 +494,20 @@ export const lintMigration = (
 
     for (const definition of after.indexes) {
       if (keptIndexes.has(definition.sqlName)) {
+        continue;
+      }
+
+      // The declaration may be unchanged: the review says why it is rebuilt.
+      if (indexes.jsonNull.has(definition.sqlName)) {
+        report(
+          definition.unique ? "blocking" : "caution",
+          after.name,
+          jsonNullMessage(
+            definition.unique ? "Unique index" : "Index",
+            definition.sqlName,
+          ),
+          JSON_NULL_ADVICE,
+        );
         continue;
       }
 

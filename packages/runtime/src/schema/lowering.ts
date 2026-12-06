@@ -26,8 +26,10 @@ import {
 import type { SlotState, ThroughInput } from "./slots";
 import { createScope, type RuntimeScope } from "../query/select";
 import {
+  cloneParameter,
+  codecFor,
   codecMap,
-  encodeValue,
+  utcDateText,
   type RuntimeCodec,
   type SchemaCodecs,
 } from "../query/codecs";
@@ -513,27 +515,108 @@ export const columnCodecs = (
     ]),
   );
 
-/** Persist storage defaults; codecs themselves remain outside the snapshot. */
+/** Text types, where a write refuses an object: it would be stored as its JSON text. */
+const TEXT_COLUMN =
+  /^(?:text|varchar|character varying|char|character|bpchar)\b/;
+
+/**
+ * Checks a value default as a write of the same value is checked, so what a
+ * write refuses fails here, with the column's name, instead of at a migration
+ * or in a stored value nobody declared. Returns the default the snapshot
+ * keeps: what a builder's own codec encodes (the JSON value itself for JSON
+ * codecs, as plain jsonb() keeps it), otherwise the declared value.
+ */
+const checkedDefault = (
+  column: SchemaSnapshot["tables"][number]["columns"][number],
+  value: unknown,
+  own: RuntimeCodec | undefined,
+): NonNullable<typeof column.default> => {
+  const json = column.sqlType === "json" || column.sqlType === "jsonb";
+  const codec = own ?? codecFor(column.sqlType);
+
+  if (value === null && column.notNull && !json) {
+    throw new Error(
+      "the column is not nullable, so its default cannot be null",
+    );
+  }
+
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    !codec &&
+    TEXT_COLUMN.test(column.sqlType) &&
+    !column.sqlType.endsWith("[]")
+  ) {
+    throw new Error(
+      `the column is ${column.sqlType} and takes a string, received ${Array.isArray(value) ? "an array" : "an object"}`,
+    );
+  }
+
+  // A Date in a list of dates is its day in UTC on every machine, as a date
+  // column's own default is; a write would take the day of this machine. A
+  // customType() with a codec of its own, also over a `base`, gets the value
+  // as it was declared: only the library's array codec has no type of its
+  // own.
+  const declared =
+    column.sqlType === "date[]" &&
+    Array.isArray(value) &&
+    (!own || (own.sqlType === undefined && own.element === codecFor("date")))
+      ? value.map((item) => (item instanceof Date ? utcDateText(item) : item))
+      : value;
+  // A non-nullable json or jsonb column stores a written null as the JSON
+  // value null, checked by its codec; that is its default null as well.
+  const encoded =
+    value === null
+      ? column.notNull
+        ? own
+          ? own.encode(null as never)
+          : "null"
+        : null
+      : value === undefined || !codec
+        ? value
+        : codec.encode(declared as never);
+  const kept =
+    own || (value === null && column.notNull)
+      ? json && typeof encoded === "string"
+        ? JSON.parse(encoded)
+        : encoded
+      : value;
+
+  // Bound as a parameter, and held by the snapshot, the value is copied.
+  cloneParameter(encoded);
+
+  if (kept !== encoded) {
+    cloneParameter(kept);
+  }
+
+  // In a snapshot a null value is SQL NULL, so JSON null is written as SQL.
+  return json && kept === null && column.notNull
+    ? { kind: "sql", sql: `E'null'::${column.sqlType}` }
+    : { kind: "value", value: kept };
+};
+
+/** Check and persist storage defaults; codecs themselves remain outside the snapshot. */
 export const encodeDefaults = (
   snapshot: SchemaSnapshot,
   codecs: SchemaCodecs,
 ): void => {
   for (const table of snapshot.tables) {
     for (const column of table.columns) {
-      const codec = codecs[table.name]?.[column.name];
+      if (column.default?.kind !== "value") {
+        continue;
+      }
 
-      if (codec && column.default?.kind === "value") {
-        const encoded = encodeValue(column.default.value, codec);
-
-        column.default = {
-          kind: "value",
-          // JSON codecs validate and serialize; keep the JSON value itself, as plain jsonb() does.
-          value:
-            ["json", "jsonb"].includes(column.sqlType) &&
-            typeof encoded === "string"
-              ? JSON.parse(encoded)
-              : encoded,
-        };
+      try {
+        column.default = checkedDefault(
+          column,
+          column.default.value,
+          codecs[table.name]?.[column.name],
+        );
+      } catch (error) {
+        throw new Error(
+          `symmetria: the default of "${table.name}.${column.name}" is not a value the column takes (${String(error instanceof Error ? error.message : error).replace(/^symmetria: /, "")})`,
+          { cause: error },
+        );
       }
     }
   }

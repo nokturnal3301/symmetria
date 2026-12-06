@@ -14,6 +14,7 @@ import {
   type RuntimeCodec,
 } from "../query/codecs";
 import { canonicalType } from "../query/codecs/type-names";
+import type { Decimal } from "../query/expressions/column-types";
 
 export const COLUMN_CODEC = Symbol("symmetria.column.codec");
 
@@ -35,6 +36,8 @@ export type ColumnMetadata = {
   valueType: unknown;
   /** What writes accept when it differs from what reads return: a jsonb(schema)'s input. */
   inputType?: unknown;
+  /** The query traits of each element, for an array of a jsonb(schema). */
+  element?: unknown;
   /**
    * How values compute when it is not by their type alone: `"float"` for real
    * and double precision, `"json"` for jsonb, `"raw"` for a computed `sql<Value>`.
@@ -80,6 +83,8 @@ export type ColumnInputType<Metadata extends ColumnMetadata> =
 /**
  * The query traits of a column (see `ColumnTraits` in the query expressions):
  * how its values compute and, for a jsonb(schema), the input form it stores.
+ * An array of a jsonb(schema) also carries the traits of one element, which
+ * `path(index)` reads as the column reads its elements: through the schema.
  */
 export type MetadataTraits<Metadata> = (Metadata extends {
   numeric: infer Numeric;
@@ -87,7 +92,9 @@ export type MetadataTraits<Metadata> = (Metadata extends {
   ? { readonly numeric: Numeric }
   : {}) &
   (Metadata extends { inputType: infer Input }
-    ? { readonly stored: Input }
+    ? { readonly stored: Input } & (Metadata extends { element: infer Element }
+        ? { readonly element: Element }
+        : {})
     : {});
 
 /** Column metadata carrying an expression's query traits, for computed fields. */
@@ -97,7 +104,11 @@ export type TraitsMetadata<Traits> = (Traits extends {
   ? { numeric: Numeric }
   : {}) &
   (Traits extends { readonly stored: infer Stored }
-    ? { inputType: Stored }
+    ? { inputType: Stored } & (Traits extends {
+        readonly element: infer Element;
+      }
+        ? { element: Element }
+        : {})
     : {});
 
 declare const COLUMN_METADATA: unique symbol;
@@ -110,11 +121,11 @@ type BrandName<Value> = Value extends { readonly [VALUE_BRAND]: infer Name }
   ? Name
   : never;
 /**
- * Whether a value type is decimal text, `${number}` or a brand of it: what
+ * Whether a value type is decimal text, `Decimal` or a brand of it: what
  * `numeric` columns, sums and decimal arithmetic hold. String literals that
- * merely look numeric, such as an enum label `"1"`, are not.
+ * merely look numeric, such as an enum label `"1"` or `"NaN"`, are not.
  */
-export type IsDecimalText<Value> = [Value] extends [`${number}`]
+export type IsDecimalText<Value> = [Value] extends [Decimal]
   ? [
       `${number}` &
         ([BrandName<Value>] extends [never]
@@ -152,7 +163,7 @@ export interface Column<Metadata extends ColumnMetadata = ColumnMetadata> {
       : {}) &
       // A jsonb(schema) stores its input, element by element.
       (Metadata extends { inputType: infer Input }
-        ? { inputType: Input[] }
+        ? { inputType: Input[]; element: MetadataTraits<Metadata> }
         : {})
   >;
   readonly brand: <const Name extends string>(
@@ -760,7 +771,7 @@ export const isColumn = (value: unknown): value is Column => {
 
 /** Decimal text (`"202.10"`), kept exact; see `Decimal`. */
 type NumericMetadata = {
-  valueType: `${number}`;
+  valueType: Decimal;
   notNull: true;
   hasDefault: false;
 };

@@ -301,6 +301,22 @@ const dateText = (year: number, month: number, day: number): string =>
     : // JavaScript counts 1 BC as year 0.
       `${String(1 - year).padStart(4, "0")}-${pad(month)}-${pad(day)} BC`;
 
+/**
+ * The calendar day of an instant in UTC, as PostgreSQL reads a date: the day
+ * a default holds, whatever machine writes the migration.
+ */
+export const utcDateText = (value: Date): string => {
+  if (Number.isNaN(value.getTime())) {
+    throw new Error("symmetria: date values cannot be an invalid Date");
+  }
+
+  return dateText(
+    value.getUTCFullYear(),
+    value.getUTCMonth() + 1,
+    value.getUTCDate(),
+  );
+};
+
 /** Calendar dates stay text in PostgreSQL's form; a driver Date is read in UTC (Bun) or local time (pg midnight). */
 export const dateCodec: RuntimeCodec = {
   sqlType: "date",

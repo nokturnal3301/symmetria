@@ -844,6 +844,11 @@ const castNumber = (
 const castType = (sqlType: string): string =>
   sqlType.startsWith("numeric(") ? "numeric" : sqlType;
 
+const DECIMAL_TYPE = /^numeric(?:\(|$)/;
+const ARITHMETIC = new Set(["+", "-", "*", "/", "%"]);
+/** A plain decimal number, as JavaScript writes one: `0`, `-1.5`, `1e+21`. */
+const QUOTED_NUMBER = /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
 export const isLiteral = (node: SqlExpression): boolean =>
   node.kind === "constant" || node.kind === "boolean" || node.kind === "null";
 
@@ -863,9 +868,24 @@ export const simplifyExpression = (
   const simplify = (current: SqlExpression): SqlExpression =>
     simplifyExpression(current, columns);
 
+  /** A numeric column, a value cast to numeric, or arithmetic over such operands. */
+  const decimal = (operand: SqlExpression): boolean =>
+    operand.kind === "column"
+      ? DECIMAL_TYPE.test(normalizeSqlType(columns.get(operand.name) ?? ""))
+      : operand.kind === "cast" || operand.kind === "constant"
+        ? operand.type !== undefined && DECIMAL_TYPE.test(operand.type)
+        : decimalArithmetic(operand);
+  /** `+ - * / %` between numeric operands, which PostgreSQL computes as numeric. */
+  const decimalArithmetic = (operand: SqlExpression): boolean =>
+    operand.kind === "binary" &&
+    ARITHMETIC.has(operand.operator) &&
+    decimal(operand.left) &&
+    decimal(operand.right);
+
   /**
-   * A quoted literal compared with a column (`=`, `<`, an `IN` list) takes
-   * the column's type, as PostgreSQL resolves it and prints it back:
+   * A quoted literal compared with a column (`=`, `<`, an `IN` list,
+   * `IS DISTINCT FROM`) takes the column's type, as PostgreSQL resolves it
+   * and prints it back:
    * `num > E'0'` is stored as `num > '0'::numeric`, `iv IN (E'1 day')` as
    * `iv = ANY (ARRAY['1 day'::interval])`. Text columns compare as text,
    * which PostgreSQL prints with casts of its own, and are left as they are.
@@ -875,12 +895,21 @@ export const simplifyExpression = (
     literal: SqlExpression,
   ): SqlExpression => {
     if (
-      column.kind !== "column" ||
       literal.kind !== "constant" ||
       literal.numeric ||
       literal.type !== undefined
     ) {
       return literal;
+    }
+
+    // A number in quotes compared with arithmetic over numeric operands is
+    // that number: PostgreSQL reads it as numeric, the arithmetic's type. The
+    // schema writes the number of such a comparison in quotes (`> E'0'`),
+    // and snapshots saved by earlier versions hold it bare (`> 0`).
+    if (column.kind !== "column") {
+      return decimalArithmetic(column) && QUOTED_NUMBER.test(literal.value)
+        ? simplify({ kind: "cast", value: literal, type: "numeric" })
+        : literal;
     }
 
     const type = columns.get(column.name);
@@ -1135,12 +1164,15 @@ export const simplifyExpression = (
     case "truth-test":
       return { ...node, value: simplify(node.value) };
     case "distinct": {
-      const left = simplify(node.left);
-      const right = simplify(node.right);
+      let left = simplify(node.left);
+      let right = simplify(node.right);
 
-      return isLiteral(left) && !isLiteral(right)
-        ? { ...node, left: right, right: left }
-        : { ...node, left, right };
+      if (isLiteral(left) && !isLiteral(right)) {
+        [left, right] = [right, left];
+      }
+
+      // PostgreSQL reads the literal as it does next to `=`.
+      return { ...node, left, right: typedLiteral(left, right) };
     }
     case "in": {
       const value = simplify(node.value);

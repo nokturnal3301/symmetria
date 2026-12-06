@@ -63,6 +63,13 @@ export type GeneratedMigration = Migration & { snapshot: MigrationSnapshot };
 export type MigrationState = {
   migrations: Migration[];
   snapshot: MigrationSnapshot;
+  /**
+   * The snapshot from before the latest migration, which generate keeps in
+   * the journal so that `discard` can take the migration back. Absent after a
+   * squash or a discard, and in a directory whose latest migration a release
+   * without `discard` wrote.
+   */
+  undo?: { migration: string; snapshot: MigrationSnapshot };
 };
 export type GenerateMigrationOptions = MigrationDiffOptions & {
   directory: string;
@@ -199,7 +206,6 @@ const readMigrationState = async (
   options: { readonly snapshotMismatch?: "throw" | "keep" } = {},
 ): Promise<
   MigrationState & {
-    readonly undo?: MigrationJournal["undo"];
     /** The snapshot is not the schema after the journal's last migration. */
     readonly mismatch?: true;
     /** The journal's last migration, whose directory was deleted by hand. */
@@ -441,7 +447,10 @@ export const missingMigration = async (
   return undefined;
 };
 
-/** One current schema snapshot and a compact journal for the entire SQL chain. */
+/**
+ * The SQL chain, the current schema snapshot and, when the journal holds it,
+ * the snapshot from before the latest migration (`undo`).
+ */
 export const loadMigrationState = (
   directory: string,
 ): Promise<MigrationState> => readUnlocked(directory);
@@ -732,6 +741,43 @@ export const squashMigrations = async (
   });
 };
 
+/**
+ * The search columns (`table.column`) whose embedding model and source
+ * columns the schema declares and the saved snapshot does not hold: the
+ * snapshot was written by a release that did not record them. Columns are
+ * matched by name, which holds while the two snapshots need no SQL.
+ */
+export const unrecordedEmbeddings = (
+  before: MigrationSnapshot,
+  after: MigrationSnapshot,
+): string[] =>
+  after.tables.flatMap((table) => {
+    const saved = before.tables.find(
+      (candidate) => candidate.name === table.name,
+    );
+
+    return table.columns
+      .filter(
+        (column) =>
+          column.embedding &&
+          saved?.columns.some(
+            (candidate) =>
+              candidate.name === column.name && !candidate.embedding,
+          ),
+      )
+      .map((column) => `${table.name}.${column.name}`);
+  });
+
+/**
+ * What both SQL files of a migration say that only brings such a snapshot up
+ * to date. Without it nothing would ever save the record, and no later change
+ * of a model could be noticed.
+ */
+export const embeddingRecordNote = (columns: readonly string[]): string =>
+  commentText(
+    `records the embedding model and source columns of ${columns.join(", ")} in the snapshot, so that a later change of them is noticed and clears the stored embeddings; it changes nothing in the database`,
+  );
+
 /** SQL files are editable before application; applied checksums include both directions. */
 export const generateMigration = async (
   options: GenerateMigrationOptions,
@@ -785,7 +831,10 @@ export const generateMigration = async (
       );
     }
 
-    if (!options.empty && !plan.up.length && !plan.down.length) {
+    const unchanged = !options.empty && !plan.up.length && !plan.down.length;
+    const recorded = unchanged ? unrecordedEmbeddings(before, after) : [];
+
+    if (unchanged && !recorded.length) {
       return null;
     }
 
@@ -796,8 +845,11 @@ export const generateMigration = async (
     }
 
     const id = `${String(ordinal).padStart(6, "0")}_${name}`;
-    const up = formatMigrationSQL(plan.up);
-    const down = formatMigrationSQL(plan.down);
+    const note = recorded.length
+      ? `-- symmetria: this migration ${embeddingRecordNote(recorded)}.\n`
+      : undefined;
+    const up = note ?? formatMigrationSQL(plan.up);
+    const down = note ?? formatMigrationSQL(plan.down);
     const manifest: MigrationManifest = {
       version: 1,
       id,

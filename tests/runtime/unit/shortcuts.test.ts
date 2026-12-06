@@ -750,6 +750,72 @@ test("$batch keeps reads its callback wraps, and CTEs of one name apart by their
   expect(calls[0]!.sql).toContain(`"${"é".repeat(30)}_2" AS (`);
 });
 
+test("a $batch() that fails leaves no read rejected with nobody holding it", async () => {
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  // Rejections nobody handles are reported once the pending work has run.
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const { database, calls } = recording();
+
+  process.on("unhandledRejection", listener);
+
+  try {
+    // The callback throws after it made reads: the caller gets its error,
+    // nothing is sent, and the reads nobody holds are not reported.
+    await expect(
+      database.$batch((db) => ({
+        total: db.posts.count(),
+        user: db.users.get(1),
+        rows: db.posts((post) => ({ id: post.id })).execute(),
+        items: db.posts((post) => ({ id: post.id }), {
+          limit: Number("abc"),
+        }),
+      })),
+    ).rejects.toThrow("symmetria: limit must be a nonnegative safe integer");
+
+    // An async callback that returns its reads without awaiting them.
+    await expect(
+      database.$batch((async (db: typeof database) => [
+        db.posts.count(),
+        db.users.find(1),
+      ]) as never),
+    ).rejects.toThrow("a $batch() callback returns its reads at once");
+
+    // A read the caller kept fails with the batch when it is awaited.
+    let kept: Promise<number> | undefined;
+    let rows: Promise<unknown> | undefined;
+
+    await expect(
+      database.$batch((db) => {
+        kept = db.posts.count();
+        rows = db.posts((post) => ({ id: post.id })).execute();
+
+        throw new Error("thrown by the callback");
+      }),
+    ).rejects.toThrow("thrown by the callback");
+    await settled();
+    await expect(kept).rejects.toThrow("thrown by the callback");
+    await expect(rows).rejects.toThrow("thrown by the callback");
+    expect(calls).toHaveLength(0);
+
+    // A batch whose statement was sent and failed: a read the callback did
+    // not return is not reported either.
+    await expect(
+      failing().$batch((db) => {
+        db.posts.count();
+
+        return [db.users.count()];
+      }),
+    ).rejects.toThrow("boom");
+    await settled();
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+});
+
 test("get() and find() read one row by a unique key given as an object", async () => {
   const calls: CompiledQuery[] = [];
   const database = schema(

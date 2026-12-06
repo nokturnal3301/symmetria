@@ -495,7 +495,12 @@ export const readOrdering = (
 ) => {
   const descriptions = (Array.isArray(ordering) ? ordering : [ordering]).map(
     (entry: Ordering) => {
-      if (!entry || !(ORDERING_EXPRESSION in entry)) {
+      // A string or a number has no `in`: orderBy: "name" fails with the same words.
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        !(ORDERING_EXPRESSION in entry)
+      ) {
         throw new Error(
           "symmetria: orderBy() expects ascending or descending expressions",
         );

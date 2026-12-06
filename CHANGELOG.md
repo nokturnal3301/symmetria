@@ -1,5 +1,384 @@
 # Changelog
 
+## 4.0.0 — 2026-12-07
+
+Fixes from a bug hunt over 3.7.1 that looked from new sides: projects created
+with earlier releases, the static type of every result against the value
+PostgreSQL returns, what a failure leaves behind, table search and the
+better-auth adapter on a real database, and pairs of features against
+hand-written SQL.
+
+### Upgrading
+
+A major version: the entries below marked **Changed** alter what earlier code
+did, so read them before upgrading. Those most likely to be met: a prepared
+parameter compared with a literal or with another parameter is compared in its
+type, where PostgreSQL compared the two as text; `driver.close()` and
+`db.$close()` inside a still-open transaction or session of the same driver are
+refused; a `COMMIT` that PostgreSQL answers with `ROLLBACK` is an error; a
+nested transaction whose savepoint could not be rolled back fails the
+transaction around it; `row.score`, `row.rank` and `row.position` are gone from
+the `row` of a search shape; a value default is checked when `schema()` builds
+the schema; and, in the kit, the first `generate` after an upgrade from a
+release before 3.3.0 writes a migration without SQL that records each search's
+embedding model.
+
+A project created with 1.2.0 to 3.3.0 that has a CHECK or a partial index with
+`is(null)`, `isNot()`, `notIn()`, `isDistinctFrom()` or a range comparison on a
+`jsonb` column or a JSON path gets a migration from `generate` although its
+schema did not change. Each such CHECK is dropped and added again and each such
+index rebuilt, with `NULLIF(…, 'null'::jsonb)` around the JSON value: the rule
+queries follow since 3.2.0 (`is(null)`, `isNot(null)`) and 3.4.0 (the others), a
+stored JSON `null` counts as null. The migration is right, but it can fail: a
+row that holds JSON null where the old condition accepted it (a key with the
+value `null` under `path.isNot(null)`) violates the new CHECK, PostgreSQL
+answers 23514 and the whole migration rolls back, your own changes in it
+included. Before migrating, find such rows and fix them, or keep the old meaning
+by writing the condition with `sql`
+(``sql<boolean>`(${events.payload} #> ARRAY['kind']) IS NOT NULL` ``), which
+generates no migration. From this release `generate` marks these statements: a
+`-- symmetria: json null:` comment above each in `up.sql`, and the same sentence
+in its review and in `lint`.
+
+### Runtime (`symmetria`)
+
+- A `$batch()` whose callback throws after making a read, or an `async` callback
+  that returns reads without awaiting them, no longer ends a Node.js process:
+  the caller gets the callback's error, a read nobody holds is not reported as
+  an unhandled rejection, and a read that was kept still fails when it is
+  awaited. A promise the callback itself made from a read (`Promise.all()`,
+  `.then()`) and did not return fails like any promise nobody handles.
+- With the `query_timeout` option of `symmetria/pg`, a `BEGIN` the server
+  answered later than the timeout left its connection in the pool inside an open
+  transaction: node-postgres had given up on the call while the statement was
+  still with the server. Later writes through the pool ran in that transaction,
+  reported success, were invisible to other connections and were lost with the
+  next rollback; `stream()`, a pool-level nested insert and
+  `session.transaction()` opened it the same way. A connection on which any
+  statement failed without the server's answer (`BEGIN`, `COMMIT`, `ROLLBACK`,
+  savepoint and cursor statements, ordinary ones, named or not) now never
+  returns to the pool: it is rolled back where a `ROLLBACK` can still be sent,
+  then closed. A `BEGIN` that got no answer is followed by a `ROLLBACK` on both
+  adapters. One the server itself refused opened nothing and gets none:
+  `session.transaction()` leaves the session, and a transaction it opened by
+  hand, as they were, and the pool's own `transaction()` closes the connection
+  (next entry). On Bun.SQL, which has no such timeout, a reserved connection
+  whose statement failed without a SQLSTATE is closed the same way.
+- A pooled connection that a `BEGIN` sent as plain SQL had left inside a
+  transaction block is closed by the first `$transaction()` that finds it so. On
+  `symmetria/pg`, after `driver.execute("BEGIN; SELECT 1 / 0; COMMIT")` had
+  failed, every later transaction on that connection failed with
+  `current transaction is aborted` (25P02), and so did plain queries, for as
+  long as the pool kept it. Now the transaction whose `BEGIN` the server refuses
+  fails once (25P02; 25001 for a `BEGIN` with an isolation level inside an open
+  block; or the state with which the server ended the session), the connection
+  is closed and the next transaction gets one that works.
+- **Changed:** a nested transaction whose savepoint could not be rolled back or
+  released (`ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT` failed or got no
+  answer) fails the transaction around it: its later operations reject with that
+  failure, whose `cause` is the error that led to it, and the outer
+  `$transaction` rolls back and rejects whatever its callback caught. Before,
+  the outer callback could catch the nested failure and commit: with
+  `query_timeout` that committed the first statements of a nested transaction
+  reported as failed, or the whole of an "atomic" nested insert that had
+  reported a failure, or resolved although PostgreSQL had rolled everything
+  back.
+- **Changed:** a `COMMIT` that PostgreSQL answers with `ROLLBACK`, because a
+  failed statement had aborted the transaction, is an error on both adapters
+  (`symmetria: the transaction was rolled back, not committed: …`), for
+  `$transaction` and for a `COMMIT` sent by hand through `driver.execute()` or a
+  session, however it is written: in any case, as `END`, with `WORK`,
+  `TRANSACTION` or `AND [NO] CHAIN`, with comments, semicolons and empty
+  statements beside it (`;COMMIT;;`). Two statements sent as one text are not
+  checked. It used to resolve.
+- **Changed:** `driver.close()` started by code that runs inside a still-open
+  transaction or session of the same driver is refused, and the pool stays open:
+  `symmetria: close() was called inside a transaction() of the same driver that is still open, and is refused: …`
+  (or `session()`). It is refused whether or not the callback awaits it, because
+  nothing tells the two apart: also when it is called from a timer or a signal
+  handler that was set inside the transaction or session and fires while it is
+  open, or as the callback's last step without `await`. `db.$close()` inside
+  `driver.session()` is refused the same way, as `$close()` inside
+  `$transaction()` always was. Before, a close the callback awaited waited
+  forever, and one it did not await waited for the transaction or session to end
+  and then closed the pool. Close the driver after the transaction or session
+  has ended, and set shutdown timers and handlers outside them. `db.$close()`
+  asks the driver before it closes anything: where the driver would refuse,
+  `$close()` rejects with the driver's refusal, calls no `close()` and ends no
+  stream, also when the database was given a wrapper that spreads the driver
+  (`{ ...driver, close }`, whatever its own `close` does), `traced()` or a
+  driver with a profiler. A driver object that does not carry the driver's own
+  members along is closed unasked: the refusal then comes from its `close()`,
+  after the database's open streams were ended.
+- OpenTelemetry: statements a transaction refuses after a savepoint that could
+  not be rolled back are marked `error.type: not_sent`, like those queued behind
+  a failed statement.
+- `table.search(shape)`: the shape's `row` held the columns of the internal
+  ranked list (`id`, `position`, `rank` or `id`, `score`) instead of the
+  table's, so `({ ...row, extra })` and a reusable shape using `row` returned
+  rows without the table's fields. `row` is now the searched table's columns, as
+  in a query. **Changed:** `row.score`, `row.rank` and `row.position`, which
+  read those internal columns, are gone with them.
+- A reusable shape that uses `row` returns the row's columns in `returning()` of
+  insert, upsert, update, delete and nested inserts; it returned only the extra
+  fields, and `{ ...row }` alone threw.
+- A row inserted with a nested relation
+  (`category: { connect | create | connectOrCreate }`) whose foreign key is one
+  of the columns a search embeds got the embedding of its text without the key,
+  which `reindex()` never repaired. The embedding is now computed when the
+  nested write inserts the row with the key in place. Where the key, or another
+  embedded column of that row, is sent as PostgreSQL stores it (a `numeric`, a
+  date or timestamp, an array, a `customType()`), the row is written without an
+  embedding and `reindex()` computes it.
+- A whole element of a `jsonb(schema).array` column read with `path(index)` is
+  typed as the schema's output, which is what it returns: `log.history.path(0)`
+  is `{ at: Date }`, not the stored `{ at: string }`, at the top level, through
+  a CTE, a nested object, a collection's rows and under `coalesce()`. It was
+  typed as the stored form, so `row.first.at.slice(0, 10)` compiled and threw.
+  `path(0, "at")` and longer paths read the stored JSON, as before.
+- A prepared parameter, a column, an expression, a query or a table placed
+  inside a list or a JSON value (`labels.overlaps([p.label])`,
+  `meta.contains({ theme: p.theme })`, `update({ labels: [p.label] })`, also in
+  nested inserts and `sql` templates) is refused when the query is built. It was
+  bound or stored as `{}`. Pass the whole list or object as one parameter. A
+  value for a `customType()` column with its own `encode` is not looked into:
+  what its codec makes of it is its own.
+- **Changed:** a prepared parameter compared with a literal or with another
+  parameter, with no column beside them (`p.n.below(20)`, `p.a.is(p.b)`, also in
+  `in()`, `notIn()` and `between()`), had no type in the statement, so
+  PostgreSQL compared the two as text: 100 was below 20, `1.0` was unlike
+  `1.00`, a uuid was unlike itself in capitals, and a prepared write such as
+  `or(p.n.below(20), item.id.is(p.id))` could change every row. Both sides are
+  now written with their type, without length or scale
+  (`$1::integer < $2::integer`), for integers, numeric, double precision,
+  boolean, dates, times, timestamps, interval, uuid, inet and bytea; two
+  parameters of different types are compared in the type of the first. Anyone
+  who relied on the text comparison gets the comparison of the type, and a value
+  the type does not take (a uuid `"nope"`, an empty interval) is PostgreSQL's
+  error where it was compared as a text. A `customType()` named after one of
+  these types (`customType("int8")`) is written like it. A real, a jsonb value
+  and an array keep the cast they always had, which the value beside them takes.
+  Texts, enums and every other type (money, citext, a domain) are sent as
+  before, and two of them are compared as text.
+- A parameter compared with a parameter that may be null (`p.name.is(p.other)`)
+  no longer fails with "could not determine data type of parameter": the null
+  check reads the parameter the comparison reads, with its type where the
+  statement names one.
+- A prepared write whose filter compares a text parameter with a text
+  (`or(p.mode.is("1"), item.id.is(p.id))`) was refused as holding for every row
+  when the bound text only looked like the same number (`"01"`, `"1.0"`); a
+  bigint one past 2^53, or a numeric that differs past sixteen digits, was
+  refused, or let through, the same way. The check that a filter holds for every
+  row now reads two bound values as the statement sends them. Numbers are
+  compared with all their digits, a `real` with the digits a real holds. Two
+  texts are compared as texts: the same text is the same value, two different
+  texts are different, and their order is left to the data but for digits of one
+  length. An enum label, a `customType()` value or a citext, which the statement
+  sends without a type, is compared as a text too. **Changed:** `below()`,
+  `atMost()`, `above()`, `atLeast()` and `between()` of two known texts, enum
+  labels or `customType()` values that happen to look like numbers are no longer
+  decided, so such a write is sent where it was refused; a `customType()` value
+  that is another text for the same value (`"1.0"` and `"1.00"` of a money) is
+  another value, as it is for the statement.
+- A column, relation or JSON key named `constructor`, `toString`, `valueOf`,
+  `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable` or `toLocaleString`
+  no longer breaks the object forms at compile time: `where: { … }`,
+  `orderBy: { … }`, `update({ … })`, `find({ … })`, `delete({ where })`, inserts
+  that leave the column or relation out, nested inserts and `contains({ … })`.
+  Every object inherits a member of that name, which TypeScript compared with
+  the optional key. The statements always ran.
+- A `tsvector` column takes ``sql.of(tsvector)`to_tsvector(…)` `` in a nested
+  insert (`create`, `connectOrCreate`) and in `InferInsert<>`, as it did in a
+  flat `insert()`. A required `tsvector` column could not be written through a
+  nested insert without a cast.
+- A `null` element in a `numeric` array is a type error in `insert()`,
+  `update()` and `InferInsert<>`, as for every other array. It compiled and was
+  always refused when the write ran.
+- **Changed:** `Decimal` includes `"NaN"`, `"Infinity"` and `"-Infinity"`, which
+  numeric columns hold and `sum()` of floats returns: `price === "NaN"`
+  compiles. A value annotated as `` `${number}` `` needs `Decimal` now.
+- **Changed:** `jsonb<Value | null>().default(null)` on a non-nullable json or
+  jsonb column is the JSON value `null` (`DEFAULT E'null'::jsonb`), the value a
+  written `null` stores. It was `DEFAULT NULL`, so an insert that left the
+  column out failed with a NOT NULL violation although its type allowed it. The
+  next `generate` of a project with such a column sets the default. A
+  `.nullable` column keeps SQL NULL.
+- **Changed:** a value default is checked when `schema()` builds the schema, as
+  a write of the same value is: a fractional or out-of-range `int`,
+  `bool.default("yes")`, a `Date` for a text column, `null` for a non-nullable
+  column that is not JSON, a function or a symbol throw
+  `the default of "table.column" is not a value the column takes (…)`. They were
+  accepted and stored something else (`int.default(1.5)` stored 2), failed at
+  `generate` with `The object can not be cloned.`, or failed at `migrate`. A
+  value PostgreSQL alone refuses (`int.default("abc")`, an unknown enum label)
+  still fails at `migrate`.
+- **Changed:** `set()` leaves a jsonb value that is JSON `null` as it is, in
+  nullable and NOT NULL columns, instead of failing with "cannot set path in
+  scalar"; a JSON string or number still fails. Its SQL is now
+  `COALESCE(jsonb_set(NULLIF(column, 'null'::jsonb), …), column)`; page cursors
+  issued earlier stay valid.
+- A nested object of more than 50 fields keeps a double's `-0` in a plain read,
+  as a smaller one does, and a `json` value inside it keeps its keys in the
+  order they were stored.
+- A schema with a table named like one of a search's own CTEs (`search_fused`,
+  `search_about_words`…) made every such search throw "choose another CTE name".
+  The search now takes a name no table has.
+- **Changed:** two `bm25()` searches on one table are refused by `schema()` with
+  a message naming the table and the searches. pg_search allows one bm25 index
+  per table: they used to pass `generate` and fail at migrate, or, generated
+  with `--online`, migrate and then fail at the first search.
+- `fullText()` and `bm25()` take any column in their types, not only text-valued
+  ones, so a module `pull` writes for a search over numbers, booleans, `bytea`
+  or JSON type-checks. Which types each of them reads is checked when the table
+  is declared, as before: a column it cannot read (`fullText(post.createdAt)`,
+  `bm25(post.id)`) used to be a compile error and now throws there.
+- `embedder(size, embed, { name: "" })` is refused where it is declared; the
+  empty name used to make `generate` fail with "invalid migration snapshot".
+- `.cte()`, `.recursive()` and `.as()` without a name, and `orderBy: "name"`,
+  fail with a Symmetria message instead of a JavaScript TypeError.
+
+### better-auth (`symmetria/better-auth`)
+
+- A custom column name that is also another field's key no longer sends values
+  to the wrong column. With
+  `user: { fields: { image: "name", name: "full_name" } }` sign-up stored the
+  picture's address in `full_name`, NULL in `name`, and returned the picture as
+  the user's name; a change of the picture overwrote the name. Rows, filters and
+  counters are matched by the database names better-auth passes before its field
+  keys, for every model, also when two names are swapped.
+- A single-use row (`consumeOne`: a verification token, a device code) is
+  deleted and returned by one statement, only while it still passes its filter.
+  It was read with the filter and then deleted by id, so a row changed in
+  between (a device code set to `denied`) was still deleted and handed out. Of
+  concurrent callers one gets the row and the others `null`, as before.
+- **Changed:** a field declared as a list of literals (`type: ["pro", "free"]`,
+  an enum column) is compared and sorted as text, as better-auth's own adapters
+  do. `sortBy` and `gt`/`gte`/`lt`/`lte` go by spelling where they went by the
+  order of the list (`pro` before `free`). A filter value outside the list
+  matches no row with `eq` and `in`, and every row that holds a value with `ne`
+  and `not_in`, where it failed with PostgreSQL's
+  `invalid input value for enum`. The column stays an enum, so there is no
+  migration, and a written value outside its labels is still PostgreSQL's to
+  refuse.
+- **Changed:** a where operator the adapter does not know is refused with an
+  error naming the operator and the model. It was read as equality:
+  `not_contains` in `deleteMany` became `DELETE … WHERE email = $1`. All eleven
+  operators of better-auth 1.7 are supported.
+- `npx auth generate` (`authSchemaSource()`): a field name that is not a
+  JavaScript name (`"first-name"`, `"2fa-hint"`) is written as a quoted key. The
+  module did not parse.
+
+### Kit (`symmetria-kit`)
+
+- `generate` and `lint` say when a CHECK or an index is built again only because
+  its condition reads JSON null as NULL now (see Upgrading): a
+  `-- symmetria: json null: …` comment in `up.sql`, the same sentence in the
+  review `generate` prints and in `lint` of the schema and of the saved file.
+  Before, such a migration looked like an unexplained change of an unchanged
+  schema.
+- **Changed:** after an upgrade from a release before 3.3.0, the first
+  `generate` records each search's embedding model and columns in the snapshot.
+  When nothing else changed it writes a migration without SQL (both files hold a
+  comment; applying it changes nothing in the database), and `diff` announces
+  it. Before, the record was never saved while no other change produced a
+  migration, so no later change of the model was noticed and the stored
+  embeddings kept describing the old model. A change made before the record is
+  saved is still not noticed.
+- No migration for an unchanged schema from three spellings of releases
+  1.2.0–2.3.0: a CHECK that compares arithmetic over `numeric` values with a
+  number (`> 0` then, `> E'0'` now), `isDistinctFrom()` of a numeric column or
+  of such arithmetic (`IS DISTINCT FROM 0` then, `E'0'` now), and a `bool.array`
+  default (`{"t","f"}` then, `{"true","false"}` now).
+- **Changed:** a migration that renames a column a `bm25()` search reads, or the
+  key column of its table, drops the pg_search index before the rename and
+  creates it again after it, in `up.sql` and `down.sql`. pg_search keeps the
+  column names inside its index: after the plain rename every search failed, and
+  after a renamed key every read, write and `drift` of the table, until someone
+  ran `REINDEX INDEX`. Other renames are unchanged.
+- `lint` no longer warns of a table rewrite for a migration that only renames a
+  column a `fullText()` search reads, and warns when a source column's type
+  change drops and adds the stored document column.
+- `pull` keeps a CHECK or index condition that names a `json` or `jsonb` column
+  (or a column of a domain over one) as `sql` text, exactly as the database
+  holds it. It declared `payload IS NOT NULL`, `payload IS NULL` and comparisons
+  of such columns as `payload.isNot(null)`, `payload.is(null)` and so on, which
+  the DSL writes with `NULLIF(payload, 'null'::jsonb)`: a database built from
+  the pulled module refused a row holding JSON `null` that the original accepts,
+  accepted one it refuses, and `drift` reported the constraints right after the
+  pull. **Changed:** an equality, `IN` or `BETWEEN` between two jsonb columns,
+  which was declared as `.is()` / `.between()`, is `sql` text as well; it builds
+  the same condition.
+- `pull` reads a `fullText()` search back as its `.search()` declaration for
+  columns of the types `fullText()` reads, not only `text` and `varchar`:
+  `char(n)`, `name`, `citext`, `uuid`, `numeric`, `inet`, `time`, numbers,
+  booleans, `bytea`, `json` and `jsonb`, a `tsvector` column beside another one,
+  other `customType()` columns, and domains over a text type or a type that has
+  a builder. Any other search came back as a plain `tsvector` column, so a
+  migration generated from the pulled module dropped the stored documents and
+  added an empty column, and `drift` reported the column at once. A search is
+  declared only when the stored expression is exactly the one `fullText()`
+  writes, so `drift` finds nothing after the pull; a document written by hand as
+  another expression, one made of `tsvector` columns only, and one over a domain
+  whose base type has no builder and is not text (`json`, `cidr`, `macaddr`)
+  stay a column with the warning below.
+- The `generated-column` warning and the `// pull:` comment for a generated
+  `tsvector` column that is not declared as a search now say what follows from
+  it: a migration from the module would drop the stored documents and add an
+  empty column that nothing fills.
+- `verify` (and `adopt`, `repair`, `drift` with `--verify-url`) no longer leaves
+  its `symmetria_verify_…` database behind when the administrative connection is
+  lost: the drop is sent again over a new connection, up to four times. When the
+  connection is lost while `CREATE DATABASE` runs, the statement may be running
+  on the server or still be on its way: for about two seconds verify looks for
+  the database and for the session creating it, ends that session and drops the
+  database. If neither shows up in that time, the error names the database that
+  may still appear and the statement to drop it. A database that cannot be
+  dropped is named the same way, and a verification failure before it stays in
+  that error.
+- A failing `onEvent` listener at `statement-error` no longer replaces the
+  migration's error for the caller and in the journal: the
+  `MigrationExecutionError` stays and gains a line for the listener, also when
+  what it threw has no text. The listener is synchronous: what it returns is
+  neither awaited nor started (a Symmetria read or write returned from it is not
+  sent). A promise it returns, as an `async` listener does, gets a handler, so
+  its rejection no longer ends a Node.js process as an unhandled rejection; at
+  `statement-error` a promise that has already failed adds the same line. A
+  listener that throws at `statement-start` or `statement-end` stops the run, as
+  before.
+- `drift` no longer reports a column declared `.nullable.default(null)` right
+  after it is created: PostgreSQL does not store `DEFAULT NULL`.
+- **Changed:** a `Date` given as the default of a `date` column (past the types)
+  is written as its calendar day in UTC (`DEFAULT E'2024-02-29'::date`), on
+  whatever machine `generate` runs, also before year 1 and after 9999. It was
+  cast through `timestamptz`, which gave the day before in a session west of
+  UTC. The next `generate` of a project with such a default sets it again. A
+  `Date` inside the default of a `date.array` column is its UTC day as well; it
+  was the day of the machine that ran `generate`. A `customType()` over a date
+  is as before: with a codec of its own it gets the `Date` as declared, and a
+  domain declared with `{ base: "date" }` takes the day of the machine.
+- `adopt` after a `squash` takes a database that had not yet applied the
+  migration that only records the embedding models. The baseline's snapshot hash
+  includes the record and the journal's does not, so `adopt` answered "the
+  database schema matches no local migration" and needed `--to`. When no hash
+  matches, it now compares the snapshots the directory holds (the latest, and
+  the one from before the latest migration) with the embedding records left out.
+  The first migration, the baseline a squash writes, is taken when it alone
+  matches; several matches are refused by name, as two migrations with one
+  schema always are, and a later migration that alone matches is not taken, so
+  what a migration generated after the squash does (a seed, the statement that
+  clears the embeddings of a changed model) is not recorded as applied without
+  having run. A chain with a migration that ends at any other snapshot still
+  needs `--to`.
+- `testDatabase().close()` called inside a session or transaction of the
+  fixture's own driver, which the driver refuses, drops nothing and can be
+  called again once the session has ended.
+- `MigrationState`, the result of `loadMigrationState()`, declares `undo`, the
+  snapshot from before the latest migration, which it always returned.
+- A snapshot with `"embedding": null` is refused as an invalid snapshot instead
+  of a TypeError.
+- `diff` and the dashboard count a statement that has a `-- symmetria:` note
+  above it; they left such statements out of "N SQL statements".
+
 ## 3.7.1 — 2026-11-28
 
 Fixes from an independent check of the last fixes that went into 3.7.0: no

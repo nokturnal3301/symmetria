@@ -917,4 +917,176 @@ describe.skipIf(!databaseUrl)("indexes and transactions on PostgreSQL", () => {
       await single.close();
     }
   });
+
+  test("a nested transaction that cannot be rolled back to its savepoint fails the transaction around it", async () => {
+    const send = (
+      executor: Pick<Driver, "execute">,
+      statement: string,
+    ): Promise<unknown> => executor.execute({ sql: statement, parameters: [] });
+
+    const outcome = await driver
+      .transaction(async (transaction) => {
+        await send(transaction, "UPDATE accounts SET balance = 0 WHERE id = 1");
+
+        // Caught, as after any failed nested transaction; but its savepoint
+        // was gone when its statement failed, so PostgreSQL has aborted the
+        // whole transaction and would answer COMMIT with ROLLBACK.
+        await transaction
+          .transaction(async (nested) => {
+            await send(nested, "RELEASE SAVEPOINT symmetria_savepoint_1");
+            await send(nested, "SELECT 1 / 0");
+          })
+          .catch(() => {});
+
+        return "committed";
+      })
+      .catch((error: unknown) => error);
+
+    expect(outcome).toMatchObject({
+      sqlState: "3B001",
+      cause: { sqlState: "22012" },
+    });
+    expect(await balances()).toEqual([{ balance: 100n }, { balance: 50n }]);
+  });
+
+  test("a COMMIT that PostgreSQL answers with ROLLBACK is an error, however it is written", async () => {
+    // What a statement that is one COMMIT may look like.
+    const commits = [
+      "COMMIT",
+      "commit",
+      "COMMIT;",
+      " COMMIT",
+      "END",
+      "COMMIT WORK",
+      "COMMIT TRANSACTION",
+      "END TRANSACTION",
+      "COMMIT AND NO CHAIN",
+      "/* done */ COMMIT",
+      "COMMIT -- done",
+      // An empty statement beside it is none.
+      "COMMIT;;",
+      ";COMMIT",
+      "; END ;",
+    ];
+
+    await driver.session(async (session) => {
+      const send = (statement: string) =>
+        session.execute({ sql: statement, parameters: [] });
+
+      for (const [index, commit] of commits.entries()) {
+        // A transaction written by hand, with a failed statement in it.
+        await send("BEGIN");
+        await send("UPDATE accounts SET balance = 0 WHERE id = 1");
+        await expect(send("SELECT 1 / 0")).rejects.toThrow();
+        await expect(send(commit)).rejects.toThrow(
+          "symmetria: the transaction was rolled back, not committed: a statement in it had failed, and PostgreSQL answers the COMMIT of such a transaction with ROLLBACK",
+        );
+
+        // The same statement after a healthy write commits it.
+        await send("BEGIN");
+        await send(`UPDATE accounts SET balance = ${index + 1} WHERE id = 2`);
+        await send(commit);
+        // Sent with nothing open, it is PostgreSQL's warning, no error.
+        await send(commit);
+      }
+
+      // A rollback is answered with ROLLBACK as well, and is none.
+      await send("BEGIN");
+      await send("ROLLBACK");
+    });
+
+    expect(await balances()).toEqual([
+      { balance: 100n },
+      { balance: BigInt(commits.length) },
+    ]);
+  });
+
+  test("a session transaction whose BEGIN the server refused leaves the session's own transaction as it was", async () => {
+    await driver.session(async (session) => {
+      const send = (statement: string) =>
+        session.execute({ sql: statement, parameters: [] });
+
+      // A transaction the session opened by hand; a statement after its
+      // savepoint failed.
+      await send("BEGIN");
+      await send("UPDATE accounts SET balance = 7 WHERE id = 1");
+      await send("SAVEPOINT mine");
+      await expect(send("SELECT 1 / 0")).rejects.toThrow();
+      // PostgreSQL refuses this BEGIN, which opens nothing: a ROLLBACK after
+      // it would end the session's transaction and lose its write.
+      await expect(
+        session.transaction(async () => "ran"),
+      ).rejects.toMatchObject({ sqlState: "25P02" });
+      await send("ROLLBACK TO SAVEPOINT mine");
+      await send("COMMIT");
+    });
+
+    expect(await balances()).toEqual([{ balance: 7n }, { balance: 50n }]);
+  });
+
+  test("a pooled connection left inside a transaction block is closed when its BEGIN is refused", async () => {
+    const single = postgres({ url: searchPathURL(namespace), max: 1 });
+    const send = (executor: Pick<Driver, "execute">, statement: string) =>
+      executor.execute({ sql: statement, parameters: [] });
+
+    try {
+      // One text of several statements whose second fails leaves the pool's
+      // only connection inside an aborted block.
+      await expect(
+        send(single, "BEGIN; SELECT 1 / 0; COMMIT"),
+      ).rejects.toMatchObject({ sqlState: "22012" });
+      // The first transaction finds it so, and the next one gets a
+      // connection that works.
+      await expect(
+        single.transaction((transaction) => send(transaction, "SELECT 1")),
+      ).rejects.toMatchObject({ sqlState: "25P02" });
+      await single.transaction((transaction) =>
+        send(transaction, "UPDATE accounts SET balance = 3 WHERE id = 1"),
+      );
+      await send(single, "SELECT 1");
+
+      // Inside an open block that has run a query, a BEGIN that names an
+      // isolation level is refused too.
+      await send(single, "BEGIN; SELECT 1");
+      await expect(
+        single.transaction((transaction) => send(transaction, "SELECT 1"), {
+          isolationLevel: IsolationLevel.Serializable,
+        }),
+      ).rejects.toMatchObject({ sqlState: "25001" });
+      await single.transaction(
+        (transaction) =>
+          send(transaction, "UPDATE accounts SET balance = 4 WHERE id = 2"),
+        { isolationLevel: IsolationLevel.Serializable },
+      );
+    } finally {
+      await single.close();
+    }
+
+    expect(await balances()).toEqual([{ balance: 3n }, { balance: 4n }]);
+  });
+
+  test("closing the driver inside its own transaction or session is refused, and both go on", async () => {
+    const refusal = (within: "transaction" | "session") =>
+      `symmetria: close() was called inside a ${within}() of the same driver that is still open, and is refused: it waits for that ${within}, which may be waiting for it. Close the driver after the ${within} ends; a shutdown timer or signal handler set inside one counts as inside it, so set it outside transactions and sessions`;
+
+    await model.$transaction(async (transaction) => {
+      await expect(driver.close()).rejects.toThrow(refusal("transaction"));
+      await transaction.accounts
+        .update({ balance: 1n })
+        .where((accounts) => accounts.id.is(1))
+        .execute();
+    });
+    await driver.session(async (session) => {
+      for (const close of [() => driver.close(), () => model.$close()]) {
+        await expect(close()).rejects.toThrow(refusal("session"));
+      }
+
+      await session.execute({
+        sql: "UPDATE accounts SET balance = 2 WHERE id = 2",
+        parameters: [],
+      });
+    });
+
+    expect(await balances()).toEqual([{ balance: 1n }, { balance: 2n }]);
+  });
 });

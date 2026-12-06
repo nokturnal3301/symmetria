@@ -103,6 +103,27 @@ export const quoteIdentifier = (identifier: string): string => {
     return cached;
   }
 
+  // A name left out or misplaced, as in `query.cte()` or `table.as()`. A
+  // String object, of this realm or another and of any class, is a name as
+  // it always was, by what it prints: `valueOf` of String itself takes
+  // nothing else, whatever the object says of itself.
+  if (typeof identifier !== "string") {
+    let held: string | undefined;
+
+    try {
+      String.prototype.valueOf.call(identifier);
+      held = `${identifier}`;
+    } catch {}
+
+    if (held !== undefined) {
+      return quoteIdentifier(held);
+    }
+
+    throw new Error(
+      `symmetria: the name of a CTE, an alias, a table or a column must be a string, received ${identifier === null ? "null" : typeof identifier}`,
+    );
+  }
+
   if (identifier.length <= 63 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)) {
     const quoted = `"${identifier}"`;
 

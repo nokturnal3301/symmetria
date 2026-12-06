@@ -2,6 +2,7 @@
  * Shared pool contract for the Bun and pg adapters plus the driver factory that wires sessions and transactions.
  */
 import {
+  CLOSE_REFUSAL,
   CONNECTION_CLAIM,
   type CompiledQuery,
   type Driver,
@@ -105,10 +106,11 @@ export const createPostgresDriver = (
   // (a timer, a background loop) inherits the list, so only open ones count.
   // The list is shared by every pool; each counts its own holders.
   const holding = async <Argument, Result>(
+    within: NonNullable<Holder["within"]>,
     run: (callback: (driver: Argument) => Promise<Result>) => Promise<Result>,
     callback: (driver: Argument) => Promise<Result>,
   ): Promise<Result> => {
-    const holder: Holder = { pool, open: true };
+    const holder: Holder = { pool, open: true, within };
     // Only open holders are carried on: a job loop whose rounds each start
     // inside the last one's transaction would otherwise grow the list forever.
     const inside = [
@@ -243,7 +245,25 @@ export const createPostgresDriver = (
       : track(operation);
   };
 
+  // Closing waits for the open transactions and sessions, and the one a
+  // call comes from would wait for the close if it awaits it: neither would
+  // finish. Nothing tells whether it does, so code that runs inside one is
+  // refused whether it waits or not, a timer or handler set there included,
+  // and the pool stays open.
+  const closeRefusal = (): Error | undefined => {
+    const inside = ownHolders(holders.getStore() ?? []).findLast(
+      (holder) => holder.within,
+    )?.within;
+
+    return inside
+      ? new Error(
+          `symmetria: close() was called inside a ${inside}() of the same driver that is still open, and is refused: it waits for that ${inside}, which may be waiting for it. Close the driver after the ${inside} ends; a shutdown timer or signal handler set inside one counts as inside it, so set it outside transactions and sessions`,
+        )
+      : undefined;
+  };
+
   const driver: PostgresDriver = {
+    [CLOSE_REFUSAL]: closeRefusal,
     // Called where the stream's iterator is made. The holder enters the
     // context of the code that reads the rows, which a loop body continues
     // (see stream() in query/select/query.ts); the code that made the iterator,
@@ -316,7 +336,8 @@ export const createPostgresDriver = (
 
         try {
           return await holding(
-            (inside) => runTransaction(connection, inside, options),
+            "transaction",
+            (inside) => runTransaction(connection, inside, options, true),
             callback,
           );
         } finally {
@@ -325,14 +346,27 @@ export const createPostgresDriver = (
       }),
     session: (callback) =>
       free(() =>
-        holding((inside) => runPostgresSession(pool, inside), callback),
+        holding(
+          "session",
+          (inside) => runPostgresSession(pool, inside),
+          callback,
+        ),
       ),
     // New work is refused from here on; open streams end their transactions,
     // then accepted work drains.
-    close: () =>
-      (closing ??= Promise.allSettled([...streams.values()].map((end) => end()))
+    close: () => {
+      const refusal = closeRefusal();
+
+      if (refusal) {
+        return Promise.reject(refusal);
+      }
+
+      return (closing ??= Promise.allSettled(
+        [...streams.values()].map((end) => end()),
+      )
         .then(() => pending.settle())
-        .then(() => pool.close())),
+        .then(() => pool.close()));
+    },
   };
 
   return Object.freeze(

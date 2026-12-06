@@ -33,7 +33,7 @@ import type {
 } from "../../observability/inspection";
 import type { ReusableShape } from "./projections";
 import type { PartialSearch } from "../search";
-import type { WriteValue } from "../../schema/infer";
+import type { Inherited, WriteValue } from "../../schema/infer";
 import type { shapeExpressions } from "./projections";
 
 type SchemaRows = Record<string, Record<string, unknown>>;
@@ -533,6 +533,7 @@ export type EqualityFilter<Columns> = {
       }
         ? Value
         : never)
+    | Inherited<Name>
     | undefined;
 };
 /**
@@ -544,6 +545,7 @@ export type EqualityFilter<Columns> = {
 export type FieldOrder<Columns> = {
   readonly [Name in keyof RowColumns<Columns> & string]?:
     | OrderDirection
+    | Inherited<Name>
     | undefined;
 } & { readonly [field: string]: OrderDirection | undefined };
 /** A direction of an `orderBy` object, short or spelled out like the column property. */
@@ -1074,7 +1076,7 @@ type KeyObject<Row, KeyNames extends keyof Row, UniqueKeys> =
  */
 type KeyColumns<Row, Names extends keyof Row> = {
   readonly [Name in Names]: WriteValue<NonNullable<Row[Name]>>;
-} & { readonly [Other in Exclude<keyof Row, Names>]?: never };
+} & { readonly [Other in Exclude<keyof Row, Names>]?: Inherited<Other> };
 /** `get()` / `find()`: the whole row, or the fields a shape selects. */
 type KeyRead<
   Rows extends SchemaRows,

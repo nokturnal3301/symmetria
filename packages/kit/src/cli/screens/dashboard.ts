@@ -4,6 +4,7 @@
  */
 import { relative } from "node:path";
 import { diffSchemas, loadMigrationState, migrator } from "../../index";
+import { runsSQL } from "../../migrations/sql";
 import { formatDashboard } from "../ui/format";
 import { inspectSchema } from "./schema-browser";
 import { interruption } from "../signals";
@@ -123,9 +124,7 @@ const overview = async (context: CliContext, project: Project) => {
     snapshot,
     local: migrations.length,
     changes: snapshot
-      ? diffSchemas(before, snapshot).up.filter(
-          (statement) => !statement.startsWith("--"),
-        ).length
+      ? diffSchemas(before, snapshot).up.filter(runsSQL).length
       : undefined,
     config: project.present
       ? relative(process.cwd(), project.configPath) || project.configPath

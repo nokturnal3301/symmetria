@@ -405,6 +405,38 @@ const model = schema({ lines, orders });
   byPrice.execute({ price: fromForm });
   const decimal: string = null as unknown as Decimal;
   void decimal;
+  // NaN and the infinities are values a numeric holds and a sum of floats returns.
+  const special: Decimal[] = ["NaN", "Infinity", "-Infinity", "12.50"];
+  const read = null as unknown as Infer<typeof model.lines>["price"];
+  const notFinite = read === "NaN" || read === "-Infinity";
+  void special;
+  void notFinite;
+  // @ts-expect-error other text is no decimal
+  const word: Decimal = "abc";
+  // @ts-expect-error nor is a plain string a value a read returns
+  const fromText: Infer<typeof model.lines>["price"] = fromForm;
+  void word;
+  void fromText;
+  // A sum over decimals, and over a decimal with a fallback number, still sums.
+  model.lines((line) => ({
+    spent: sum(line.price),
+    saved: sum(line.discount),
+    kept: sum(coalesce(line.discount, line.price)),
+  }));
+  // A decimal has no list of values, so match() names the ones it wants.
+  model.lines((line) => ({
+    tier: line.price.match({ "0": "free", NaN: "unknown" }),
+  }));
+  // An enum labelled like the special values is still text.
+  const flags = schema({
+    readings: { id: int.auto, state: oneOf("NaN", "Infinity") },
+  });
+  // @ts-expect-error labels do not sum
+  flags.readings((reading) => ({ total: sum(reading.state) }));
+  // @ts-expect-error nor compute
+  flags.readings((reading) => ({ next: reading.state.plus(1) }));
+  // @ts-expect-error and a write takes only the labels
+  flags.readings.insert({ state: "1.5" });
 }
 {
   // `cond && predicate` lists compile for optional strings and numbers.

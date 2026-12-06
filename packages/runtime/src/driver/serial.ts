@@ -49,6 +49,11 @@ export const runInFrame = <Value>(
 export type Holder = {
   readonly pool: object;
   open: boolean;
+  /**
+   * Set for a transaction or session: the pool's `close()` waits for its
+   * callback, so it is refused inside one. A stream is ended instead.
+   */
+  readonly within?: "transaction" | "session";
   readonly stream?: true;
   /**
    * The stream claim this entry stands for in the code that started the

@@ -239,6 +239,10 @@ class DeferredRead<Value> extends Promise<Value> {
 
     if (executor && batchCollectors.has(executor)) {
       this.#begin(start);
+      // It runs without being awaited, and a batch that fails may leave
+      // nobody holding it: a failure nobody reads must not end the process
+      // as an unhandled rejection. Whoever awaits it still gets the failure.
+      super.then(undefined, () => {});
     } else {
       this.#start = start;
       this.#context = AsyncLocalStorage.snapshot();

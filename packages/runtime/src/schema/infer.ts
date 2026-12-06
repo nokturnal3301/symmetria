@@ -11,8 +11,10 @@ import type {
   Column,
   IsDecimalText,
   MetadataTraits,
+  TsVector,
   Vector,
 } from "./column";
+import type { SelectedColumn } from "../query/expressions/nodes";
 import type { UpdateValues } from "../query/write/types";
 import type { Marker } from "./slots";
 import type {
@@ -141,7 +143,12 @@ type ReferencedType<Columns, ColumnName extends keyof Columns> =
 // Write values
 // ---------------------------------------------------------------------------
 
-/** Writes accept safe integers wherever a column stores bigint, plain arrays for vectors and strings for decimals. */
+/**
+ * Writes accept safe integers wherever a column stores bigint, plain arrays
+ * for vectors and strings for decimals. A tsvector has no JavaScript value to
+ * write, so it takes the SQL expression that builds it wherever it is
+ * written: in a nested insert and a typed input as in a flat insert.
+ */
 export type WriteValue<Value> = [NonNullable<Value>] extends [never]
   ? Value
   : NonNullable<Value> extends Vector
@@ -151,15 +158,49 @@ export type WriteValue<Value> = [NonNullable<Value>] extends [never]
         Value | string
       : NonNullable<Value> extends readonly (infer Element)[]
         ? IsDecimalText<Element> extends true
-          ? Value | readonly (string | null)[]
+          ? // Elements are never null: the array codec refuses one.
+            Value | readonly string[]
           :
               | Value
               | (NonNullable<Value> extends readonly bigint[]
                   ? (bigint | number)[]
                   : never)
-        : Value | (bigint extends NonNullable<Value> ? number : never);
+        : NonNullable<Value> extends TsVector
+          ? Value | SelectedColumn<Value>
+          : Value | (bigint extends NonNullable<Value> ? number : never);
+/**
+ * What an object literal has without naming it: `constructor`, `toString` and
+ * the other members of Object.prototype. TypeScript compares such an inherited
+ * member with an optional key of the same name, so a column, relation or JSON
+ * key called `constructor` would make every object that leaves it out a type
+ * error. A key that may be left out therefore admits the inherited member
+ * beside its own values; for every other name this is `never`.
+ */
+export type Inherited<Name> = Name extends keyof Object ? Object[Name] : never;
+/**
+ * Whether a key of a write input may be left out. An empty object inherits
+ * `constructor` and the like, so `{} extends …` would compare the inherited
+ * member for those names; there the key's own `undefined` tells instead.
+ */
+export type Omissible<
+  Shape,
+  Name extends keyof Shape,
+> = Name extends keyof Object
+  ? undefined extends Shape[Name]
+    ? true
+    : false
+  : {} extends Pick<Shape, Name>
+    ? true
+    : false;
 export type Writable<Shape> = {
-  [PropertyName in keyof Shape]: WriteValue<Shape[PropertyName]>;
+  [PropertyName in keyof Shape]:
+    | WriteValue<Shape[PropertyName]>
+    // Only where the column may be left out: a required one must be named.
+    | (PropertyName extends keyof Object
+        ? undefined extends Shape[PropertyName]
+          ? Object[PropertyName]
+          : never
+        : never);
 } & {};
 /** Optional write fields also accept `undefined`, which means "omitted". */
 export type Omittable<Shape> = {

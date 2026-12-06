@@ -275,6 +275,22 @@ test("a diff lists only the checks and indexes whose SQL changes, not those anot
   expect(formatDiff(diffSchemas(saved, model(false, -6)))).toContain(
     '    ~ items_n_above_check  CHECK ("n" > (-6))',
   );
+
+  // A statement with a note above it is a statement; a comment alone (an
+  // extension that is kept) is none.
+  const dropped = diffSchemas(
+    schema({ items: { id: int.auto, n: int.unique } }).$snapshot(),
+    schema({ items: { id: int.auto, n: int } }).$snapshot(),
+  );
+
+  expect(dropped.up).toEqual([
+    expect.stringMatching(
+      /^-- symmetria: caution: .+\nALTER TABLE "items" DROP CONSTRAINT "items_n_key"$/,
+    ),
+  ]);
+  expect(formatDiff(dropped).split("\n").at(-1)).toBe(
+    "  1 tables changed · 1 SQL statements",
+  );
 });
 
 test("a diff writes a line break in a name as an escape, one change to a line", () => {

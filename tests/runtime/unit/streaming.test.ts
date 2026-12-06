@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import {
+  createProfiler,
   schema,
   int,
   text,
   bigint,
   type CompiledQuery,
+  type QueryProfiler,
 } from "../../../packages/runtime/src";
 import type {
   Driver,
@@ -13,7 +15,9 @@ import type {
 import {
   createPostgresDriver,
   type PostgresConnection,
+  type PostgresDriver,
 } from "../../../packages/runtime/src/driver/pool";
+import { traced } from "../../../packages/runtime/src/entries/opentelemetry";
 
 /** A driver whose transactions hand out a recording executor; FETCH answers come from `batches`. */
 const streamingDriver = (batches: Record<string, unknown>[][]) => {
@@ -380,12 +384,18 @@ test("a row that fails to decode inside $transaction closes its cursor, so the t
 /**
  * A pool that opens at most `max` connections, so a request waits for a free
  * one; each cursor reads `rows` rows `{ id }`, each FETCH taking `fetchMs`.
- * Every statement is logged.
+ * Every statement is logged, and `closed` counts how often the pool was closed.
  */
-const limitedPool = (max: number, rows: number, fetchMs = 0) => {
+const limitedPool = (
+  max: number,
+  rows: number,
+  fetchMs = 0,
+  profiler?: QueryProfiler,
+) => {
   const log: string[] = [];
   const waiting: (() => void)[] = [];
   let free = max;
+  let closed = 0;
   const acquire = async () => {
     if (free > 0) {
       free -= 1;
@@ -419,7 +429,11 @@ const limitedPool = (max: number, rows: number, fetchMs = 0) => {
         const fetch = /^FETCH FORWARD (\d+)/.exec(query.sql);
 
         if (!fetch) {
-          return { rows: [], affectedRows: 0 };
+          // A session asks for its backend first.
+          return {
+            rows: query.sql.includes("pg_backend_pid()") ? [{ pid: 1 }] : [],
+            affectedRows: 0,
+          };
         }
 
         if (fetchMs) {
@@ -438,23 +452,28 @@ const limitedPool = (max: number, rows: number, fetchMs = 0) => {
       discard: async () => release(),
     };
   };
-  const driver = createPostgresDriver({
-    execute: async (query) => {
-      const connection = await connect();
+  const driver = createPostgresDriver(
+    {
+      execute: async (query) => {
+        const connection = await connect();
 
-      try {
-        return await connection.execute(query);
-      } finally {
-        connection.release();
-      }
+        try {
+          return await connection.execute(query);
+        } finally {
+          connection.release();
+        }
+      },
+      connect,
+      cancel: async () => {},
+      close: async () => {
+        closed += 1;
+      },
+      max,
     },
-    connect,
-    cancel: async () => {},
-    close: async () => {},
-    max,
-  });
+    profiler,
+  );
 
-  return { driver, log };
+  return { driver, log, closed: () => closed };
 };
 
 const sleep = (milliseconds: number) =>
@@ -604,6 +623,150 @@ test("$close() refuses work started after the call, a stream too", async () => {
     })(),
   ).rejects.toThrow("symmetria: driver is closed");
   await closing;
+});
+
+test("$close() waits for no timer", async () => {
+  const { driver, closed } = limitedPool(2, 4);
+  const database = schema({ items: { id: int } }, { driver });
+  const real = globalThis.setImmediate;
+
+  // What a test runner's fake timers make of it: the callbacks wait until
+  // the test advances them.
+  globalThis.setImmediate = (() => 0) as never;
+
+  try {
+    expect(
+      await Promise.race([
+        database.$close().then(() => "closed"),
+        sleep(300).then(() => "waiting"),
+      ]),
+    ).toBe("closed");
+  } finally {
+    globalThis.setImmediate = real;
+  }
+
+  expect(closed()).toBe(1);
+});
+
+test("a $close() the driver refuses closes nothing and leaves the open streams running, through wrappers too", async () => {
+  const span = {
+    setAttribute() {},
+    recordException() {},
+    setStatus() {},
+    end() {},
+  };
+  const tracer = {
+    startSpan: () => span,
+    startActiveSpan: (
+      _name: string,
+      _options: object,
+      run: (active: typeof span) => unknown,
+    ) => run(span),
+  };
+  // The driver as an application may hand it to the database.
+  const wrappers: [string, (driver: PostgresDriver) => Driver][] = [
+    ["the driver itself", (driver) => driver],
+    [
+      "an async close()",
+      (driver) => ({ ...driver, close: async () => driver.close() }),
+    ],
+    [
+      "a close() that has work of its own first",
+      (driver) => ({
+        ...driver,
+        close: async () => {
+          await sleep(5);
+          await driver.close();
+        },
+      }),
+    ],
+    ["traced()", (driver) => traced(driver, { tracer: tracer as never })],
+  ];
+  const refusal = (within: "transaction" | "session") =>
+    `symmetria: close() was called inside a ${within}() of the same driver that is still open, and is refused: it waits for that ${within}, which may be waiting for it. Close the driver after the ${within} ends; a shutdown timer or signal handler set inside one counts as inside it, so set it outside transactions and sessions`;
+
+  for (const profiled of [false, true]) {
+    for (const [label, wrap] of wrappers) {
+      for (const within of ["session", "transaction"] as const) {
+        const mark = `${label}, ${within}${profiled ? ", with a profiler" : ""}`;
+        const { driver, closed } = limitedPool(
+          3,
+          6,
+          0,
+          profiled ? createProfiler() : undefined,
+        );
+        const database = schema(
+          { items: { id: int } },
+          { driver: wrap(driver) },
+        );
+        const iterator = database
+          .items((items) => ({ id: items.id }))
+          .stream({ size: 2 })
+          [Symbol.asyncIterator]();
+
+        expect((await iterator.next()).value).toEqual({ id: 1 });
+
+        // The driver's own refusal, whatever stands between it and the
+        // database.
+        const close = async () =>
+          database.$close().then(
+            () => "closed",
+            (error: Error) => error.message,
+          );
+
+        expect([
+          mark,
+          await (within === "session"
+            ? driver.session(close)
+            : driver.transaction(close)),
+        ]).toEqual([mark, refusal(within)]);
+        expect([mark, closed()]).toEqual([mark, 0]);
+
+        const rest: number[] = [];
+
+        for (
+          let step = await iterator.next();
+          !step.done;
+          step = await iterator.next()
+        ) {
+          rest.push(step.value.id);
+        }
+
+        expect([mark, rest]).toEqual([mark, [2, 3, 4, 5, 6]]);
+        // Outside it, the same call closes.
+        await database.$close();
+        expect([mark, closed()]).toEqual([mark, 1]);
+      }
+    }
+  }
+
+  // A driver object that does not carry the driver's answer along is closed
+  // as before: close() is called and refused, and the streams are ended.
+  const { driver, closed } = limitedPool(3, 6);
+  const database = schema(
+    { items: { id: int } },
+    {
+      driver: {
+        execute: driver.execute,
+        transaction: driver.transaction,
+        close: () => driver.close(),
+      },
+    },
+  );
+  const iterator = database
+    .items((items) => ({ id: items.id }))
+    .stream({ size: 2 })
+    [Symbol.asyncIterator]();
+
+  expect((await iterator.next()).value).toEqual({ id: 1 });
+  await driver.session(async () => {
+    await expect(database.$close()).rejects.toThrow(refusal("session"));
+  });
+  await expect(iterator.next()).rejects.toThrow(
+    "symmetria: the database was closed while this stream was open",
+  );
+  expect(closed()).toBe(0);
+  await driver.close();
 });
 
 test("a caller's query waits for a helper's stream whose fetches take longer than a second", async () => {

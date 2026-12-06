@@ -44,6 +44,14 @@ export const WRITE_TAG = "SymmetriaWrite";
  * hold a connection.
  */
 export const CONNECTION_CLAIM = Symbol("symmetria.driver.claim");
+/**
+ * A driver's answer, given at once, to whether a `close()` started by the
+ * code running now would be refused: the refusal, or nothing. `$close()`
+ * asks before it closes anything or ends a stream. It is carried on the
+ * driver object as `CONNECTION_CLAIM` is, so a wrapper that spreads the
+ * driver keeps it; a driver without it is closed without the question.
+ */
+export const CLOSE_REFUSAL = Symbol.for("symmetria.driver.closeRefusal");
 export type StreamClaim = {
   /** Counts the connection as held by the code running now; once per context. */
   readonly enter: () => void;
@@ -117,6 +125,8 @@ export type Driver = {
   ) => Promise<Result>;
   /** See `CONNECTION_CLAIM`. */
   readonly [CONNECTION_CLAIM]?: ConnectionClaim;
+  /** See `CLOSE_REFUSAL`; a driver object written by hand may leave it out. */
+  readonly [CLOSE_REFUSAL]?: () => Error | undefined;
 };
 
 export type SessionDriver = {

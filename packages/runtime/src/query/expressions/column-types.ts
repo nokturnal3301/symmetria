@@ -1,5 +1,6 @@
 import type { QueryReference } from "../plan/types";
 import type { IsDecimalText, TsVector, Vector } from "../../schema/column";
+import type { Inherited } from "../../schema/infer";
 import type {
   COLUMN_TRAITS,
   SCALAR_VALUE,
@@ -13,10 +14,11 @@ import type {
 } from "./nodes";
 
 /**
- * A `numeric` value: decimal text such as `"202.10"`, kept exact. Plain strings
+ * A `numeric` value: decimal text such as `"202.10"`, kept exact, or one of
+ * the three values a numeric holds that are not finite numbers. Plain strings
  * are accepted wherever a decimal is written or compared.
  */
-export type Decimal = `${number}`;
+export type Decimal = `${number}` | "NaN" | "Infinity" | "-Infinity";
 
 /**
  * A value to compare with: the stored form, safe integers for bigint and any
@@ -53,12 +55,16 @@ export type Computable<Value> =
   NonNullable<Value> extends number | bigint
     ? true
     : IsDecimalText<NonNullable<Value>>;
-/** Whether each member of a value is summable: null, numbers, bigints and decimal text. */
-export type SummableValue<Value> = Value extends null
+/**
+ * Whether each member of a value is summable: null, numbers, bigints and
+ * decimal text. A decimal is tested whole: its members alone (`"NaN"`) are
+ * ordinary labels.
+ */
+export type SummableValue<Value> = [
+  Exclude<Value, null | number | bigint>,
+] extends [never]
   ? true
-  : Value extends number | bigint
-    ? true
-    : IsDecimalText<Value>;
+  : IsDecimalText<Exclude<Value, null | number | bigint>>;
 /** sum() and average() add numbers, bigints and decimals; enum labels such as "1" are text. */
 export type Summable<Expression> =
   Expression extends SelectedColumn<infer Value>
@@ -239,6 +245,15 @@ export type MatchValue<Branch> = [Extract<Branch, SelectedColumn>] extends [
 ]
   ? Branch
   : ExpressionValue<Extract<Branch, SelectedColumn>> | Extract<Branch, null>;
+/**
+ * The values match() needs a branch for: every label of an enum. A decimal
+ * has no list of values: any number text may be a branch, and so may `"NaN"`
+ * and the infinities, none of them required.
+ */
+export type MatchLabels<Stored> =
+  IsDecimalText<NonNullable<Stored>> extends true
+    ? `${number}`
+    : Extract<NonNullable<Stored>, string>;
 export type LiteralKind<Branch> = Branch extends string
   ? "string"
   : Branch extends number
@@ -286,7 +301,7 @@ export type JsonKey<Value> =
 export type JsonSubset<Value> = Value extends readonly (infer Item)[]
   ? readonly JsonSubset<Item>[]
   : Value extends object
-    ? { [Name in keyof Value]?: JsonSubset<Value[Name]> }
+    ? { [Name in keyof Value]?: JsonSubset<Value[Name]> | Inherited<Name> }
     : Value;
 
 export type PathValue<
@@ -347,7 +362,10 @@ export type StepTraits<Value, Traits, Fields, Key> =
 /**
  * A path into a nested result reads each field with its codec and traits: a
  * jsonb(schema) field reads its output and compares its input, like the
- * column; inside the field, the path reads the stored JSON.
+ * column; inside the field, the path reads the stored JSON. An index into an
+ * array of a jsonb(schema) reaches a whole element, which is read through
+ * the schema as the column's elements are; a longer path goes inside the
+ * element and reads the stored JSON there.
  */
 export type PathColumn<
   Value,
@@ -365,7 +383,9 @@ export type PathColumn<
         Rest,
         OutputName
       >
-    : JsonPathColumn<StoredValue<Value, Traits>, Traits, Path, OutputName>
+    : Traits extends { readonly element: infer Element }
+      ? PathColumn<StepValue<Value, Key>, Element, Rest, OutputName>
+      : JsonPathColumn<StoredValue<Value, Traits>, Traits, Path, OutputName>
   : QueryColumn<
       Exclude<Value, undefined> | null,
       OutputName,
@@ -442,7 +462,8 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
       ) => PathColumn<Value, Traits, Path, OutputName>;
   /**
    * `jsonb_set(column, path, value)`: the JSON with one key replaced, or added
-   * when its parent exists; the other keys stay. A NULL column stays NULL.
+   * when its parent exists; the other keys stay. A NULL column stays NULL
+   * and a JSON null stays JSON null.
    */
   readonly set: NonNullable<Stored> extends Vector
     ? never
@@ -542,12 +563,7 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
   readonly match: NonNullable<Stored> extends string
     ? string extends NonNullable<Stored>
       ? never
-      : <
-          const Branches extends Record<
-            Extract<NonNullable<Stored>, string>,
-            MatchBranch
-          >,
-        >(
+      : <const Branches extends Record<MatchLabels<Stored>, MatchBranch>>(
           branches: Branches &
             Record<Exclude<keyof Branches, NonNullable<Stored>>, never> &
             MatchLiterals<Branches[keyof Branches]>,

@@ -265,6 +265,13 @@ export const parseMigrationSQL = (script: string): ParsedStatement[] => {
 export const splitMigrationSQL = (script: string): string[] =>
   parseMigrationSQL(script).map((statement) => statement.sql);
 
+/**
+ * Whether a statement of a plan runs SQL: not one that is a comment alone
+ * (an extension that is kept), while a statement with a note above it is.
+ */
+export const runsSQL = (statement: string): boolean =>
+  statement.split("\n").some((line) => !line.startsWith("--"));
+
 export const formatMigrationSQL = (statements: readonly string[]): string =>
   statements.length
     ? `${statements.join(";\n\n")};\n`

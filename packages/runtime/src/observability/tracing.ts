@@ -982,8 +982,9 @@ export const traced = <Wrapped extends Driver>(
       ...(table === undefined ? {} : { table }),
     };
   };
-  // Errors a statement's span has recorded. A transaction rejects the
-  // statements queued behind a failed one with its error, unsent.
+  // Errors a span has recorded. A transaction rejects the statements queued
+  // behind a failed one with its error, unsent, and those after a savepoint
+  // that could not be rolled back with the savepoint's.
   const recorded = new WeakSet<object>();
 
   const executor = (execute: QueryExecutor): QueryExecutor => {
@@ -1048,6 +1049,10 @@ export const traced = <Wrapped extends Driver>(
         try {
           return await run();
         } catch (error) {
+          if (typeof error === "object" && error !== null) {
+            recorded.add(error);
+          }
+
           failed(span, error);
           throw error;
         } finally {

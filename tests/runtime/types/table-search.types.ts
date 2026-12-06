@@ -86,6 +86,14 @@ const reused = await database.chunks.search(card, { titled: "x" });
 
 type _Reused = Expect<Equal<(typeof reused)[number], { title: string }>>;
 
+// `row` is the searched table's own columns, as in a query of it.
+const spread = await database.chunks.search(
+  (chunk, { row }) => ({ ...row, note: chunk.note.title }),
+  { titled: "x" },
+);
+
+type _Spread = Expect<Equal<(typeof spread)[number], Row & { note: string }>>;
+
 const compiled = await database.chunks.search({ about: "x" }).toSQL();
 
 type _Compiled = Expect<

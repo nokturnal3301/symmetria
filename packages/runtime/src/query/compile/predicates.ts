@@ -78,6 +78,96 @@ const largeListType = (
   return PLAIN_LIST_TYPE.test(type) ? { type } : {};
 };
 
+/**
+ * PostgreSQL's own types whose values compare differently as text: 100 is
+ * not below 20, `1.0` is `1.00`, a uuid is itself in either letter case.
+ */
+const TYPED_WHEN_BOUND = new Set([
+  "smallint",
+  "integer",
+  "bigint",
+  "numeric",
+  "double precision",
+  "boolean",
+  "date",
+  "time",
+  "timetz",
+  "timestamp",
+  "timestamptz",
+  "interval",
+  "uuid",
+  "inet",
+  "bytea",
+]);
+
+/**
+ * The type to write on every operand of a comparison of bound values alone
+ * (a prepared parameter with a literal or with another parameter), or
+ * undefined to write them as they are. With no column or expression beside
+ * them PostgreSQL has nothing to take their type from and compares them as
+ * text. The type is that of the first operand that declares one, without a
+ * length or scale, which would cut or round the values. Text types, enums
+ * and a customType() stay untyped: a length would change the answer, and the
+ * name of the others cannot be cast to safely. A page cursor's shape keeps
+ * the operands bare, the form earlier versions sent.
+ */
+const boundComparisonType = (
+  compilation: Compilation,
+  operands: readonly ValueNode[],
+): string | undefined =>
+  compilation.shapeOnly ? undefined : boundValuesType(operands);
+
+/**
+ * That type for the statement that is sent (not a page cursor's shape): the
+ * check that a write's filter holds for every row reads the comparison as
+ * PostgreSQL will.
+ */
+export const boundValuesType = (
+  operands: readonly ValueNode[],
+): string | undefined => {
+  let declared: string | undefined;
+
+  for (const operand of operands) {
+    if (operand.kind !== "placeholder" && operand.kind !== "parameter") {
+      return undefined;
+    }
+
+    declared ??= operand.sqlType;
+  }
+
+  const type =
+    declared === undefined ? undefined : unconstrained(canonicalType(declared));
+
+  return type !== undefined && TYPED_WHEN_BOUND.has(type) ? type : undefined;
+};
+
+/**
+ * An operand of such a comparison with its type; one bound with a cast of
+ * its own (`$1::text::real`) keeps that.
+ */
+const typedOperand = (
+  node: ValueNode,
+  sql: string,
+  type: string | undefined,
+): string =>
+  type === undefined ||
+  (node.kind === "placeholder" ? node.codec?.parameterCast : false) ||
+  (node.kind === "parameter" ? node.cast : false)
+    ? sql
+    : `${sql}::${type}`;
+
+/** The operators that compare two values of one type. */
+const COMPARES_VALUES = new Set([
+  "=",
+  "<>",
+  ">",
+  ">=",
+  "<",
+  "<=",
+  "IS DISTINCT FROM",
+  "IS NOT DISTINCT FROM",
+]);
+
 /** Stands for a $scope() filter in a shape-only compilation; never executed. */
 const SCOPE_MARKER = "<$scope>";
 
@@ -208,6 +298,12 @@ export const predicateSql = (
         bindings,
       );
       const right = operandSql(compilation, description.right, bindings);
+      const bound = COMPARES_VALUES.has(operator)
+        ? boundComparisonType(compilation, [
+            description.left,
+            description.right,
+          ])
+        : undefined;
       // `=` and `@>` are TRUE for JSON null only against JSON null, and stay so.
       const comparison =
         description.bareJson && !compilation.shapeOnly
@@ -218,19 +314,35 @@ export const predicateSql = (
                 ? false
                 : jsonNullAnswer(operator, description.right),
             )
-          : `${left} ${operator} ${right}`;
+          : `${typedOperand(description.left, left, bound)} ${operator} ${typedOperand(description.right, right, bound)}`;
 
       if (!nullable || description.right.kind !== "placeholder") {
         return comparison;
       }
 
       const type = sqlTypeOf(description.left);
-      const isNull = description.nullCheck
-        ? predicateSql(compilation, description.nullCheck, bindings)
-        : `${left} IS NULL`;
-      const whenNull = operator === "<>" ? `NOT (${isNull})` : isNull;
-
       const declared = type === "derived" ? description.right.sqlType : type;
+      const builtIn = isBuiltInType(canonicalType(declared));
+      const check = description.nullCheck;
+      // The null check of a bound value reads the parameter it is: a second
+      // parameter, used nowhere else, would have no type for PostgreSQL to
+      // find ("could not determine data type of parameter"). In the CASE form
+      // it stands before the comparison that gives the parameter its type,
+      // so there it is written with the type the other side is checked in.
+      const isNull =
+        bound !== undefined
+          ? `${typedOperand(description.left, left, bound)} IS NULL`
+          : !compilation.shapeOnly &&
+              check?.kind === "nullCheck" &&
+              !check.negated &&
+              check.value === description.left &&
+              (description.left.kind === "placeholder" ||
+                description.left.kind === "parameter")
+            ? `${builtIn ? renderer.cast(left, { kind: "typed", type: declared }) : left} IS NULL`
+            : check
+              ? predicateSql(compilation, check, bindings)
+              : `${left} IS NULL`;
+      const whenNull = operator === "<>" ? `NOT (${isNull})` : isNull;
 
       // The parameter takes the type of its first use. PostgreSQL's own
       // types are named, without a modifier (casts drop it). Any other type
@@ -244,7 +356,7 @@ export const predicateSql = (
       // the other one applies, so not() of it stays exact: bound to null it is
       // the null check alone, and a NULL row never matches a value under = or
       // <>.
-      if (!isBuiltInType(canonicalType(declared))) {
+      if (!builtIn) {
         return `((${comparison} AND ${right} IS NOT NULL) OR (${right} IS NULL AND ${whenNull}))`;
       }
 
@@ -261,7 +373,12 @@ export const predicateSql = (
           ? bareJsonOperand(description.value)
           : description.value,
       );
-      const between = `${value} BETWEEN ${operand(description.lower)} AND ${operand(description.upper)}`;
+      const bound = boundComparisonType(compilation, [
+        description.value,
+        description.lower,
+        description.upper,
+      ]);
+      const between = `${typedOperand(description.value, value, bound)} BETWEEN ${typedOperand(description.lower, operand(description.lower), bound)} AND ${typedOperand(description.upper, operand(description.upper), bound)}`;
 
       if (!description.bareJson || compilation.shapeOnly) {
         return between;
@@ -323,7 +440,17 @@ export const predicateSql = (
         return description.negated ? "TRUE" : "FALSE";
       }
 
-      const left = operandSql(compilation, description.value, bindings);
+      const bound = Array.isArray(description.values)
+        ? boundComparisonType(compilation, [
+            description.value,
+            ...description.values,
+          ])
+        : undefined;
+      const left = typedOperand(
+        description.value,
+        operandSql(compilation, description.value, bindings),
+        bound,
+      );
       // An IN list of a jsonb column or path is FALSE for JSON null, as `=`.
       const bareMembership = (membership: string) =>
         description.bareJson && !compilation.shapeOnly
@@ -359,7 +486,13 @@ export const predicateSql = (
 
       const operand = Array.isArray(description.values)
         ? description.values
-            .map((value) => operandSql(compilation, value, bindings))
+            .map((value) =>
+              typedOperand(
+                value,
+                operandSql(compilation, value, bindings),
+                bound,
+              ),
+            )
             .join(", ")
         : compilation.selectSql(description.values as SelectPlan, bindings);
 

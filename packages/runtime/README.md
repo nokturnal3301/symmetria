@@ -143,10 +143,16 @@ try {
 
   const authors = await db.users(({ name, posts }) => ({
     name,
-    posts: posts(({ title, views }) => ({ title, views }), {
-      orderBy: ({ id }) => id.descending,
-      limit: 3,
-    }),
+    posts: posts(
+      ({ title, views }) => ({
+        title,
+        views,
+      }),
+      {
+        orderBy: ({ id }) => id.descending,
+        limit: 3,
+      },
+    ),
   }));
   // { name: string; posts: { title: string; views: bigint }[] }[]
 
@@ -171,9 +177,15 @@ source and SQL tools.
 
 ```ts
 const feed = db.posts(
-  ({ title, authorId }, { join }) => ({ title, author: join(authorId).name }),
-  { orderBy: ({ id }) => id.descending },
+  ({ title, authorId }, { join }) => ({
+    title,
+    author: join(authorId).name,
+  }),
+  {
+    orderBy: ({ id }) => id.descending,
+  },
 );
+
 const page = feed({ limit: 10 });
 ```
 
@@ -198,7 +210,10 @@ Reusable projections bind to each source occurrence, including aliases and
 relations:
 
 ```ts
-const userCard = db.users.shape((user) => ({ name: user.name }));
+const userCard = db.users.shape((user) => ({
+  name: user.name,
+}));
+
 const feed = db.posts((post) => ({
   title: post.title,
   author: post.author(userCard),
@@ -260,6 +275,7 @@ const updated = await db.posts
   .returning("id", "views");
 
 const userCard = db.users.shape(({ id, name }) => ({ id, name }));
+
 await db.users.by
   .email("ada@example.com")
   .update({ name: "Ada Lovelace" })

@@ -15,6 +15,8 @@ import {
   numeric,
   varchar,
   when,
+  one,
+  many,
   type TsVector,
   type Vector,
   type Infer,
@@ -199,6 +201,76 @@ const model = schema({
   });
   // @ts-expect-error a plain string is not a tsvector; build it with sql.of(tsvector)
   documents.docs.insert({ title: "t", document: "t" });
+}
+
+{
+  // A tsvector is written with its SQL expression in every form of insert:
+  // flat, with nested children, as a nested parent and in the inferred input.
+  const articles = table({
+    id: int.auto,
+    title: text.unique,
+    document: tsvector,
+    summary: tsvector.nullable,
+    notes: many,
+  });
+  const notes = table({
+    id: int.auto,
+    body: text,
+    words: tsvector.nullable,
+    article: one(articles.notes),
+  });
+  const library = schema({ articles, notes });
+  const words = (value: string) =>
+    sql.of(tsvector)`to_tsvector('english', ${value})`;
+  library.articles.insert({ title: "t", document: words("t") });
+  library.articles.insert({
+    title: "t",
+    document: words("t"),
+    notes: { create: [{ body: "b", words: words("b") }] },
+  });
+  library.notes.insert({
+    body: "b",
+    article: { create: { title: "t", document: words("t") } },
+  });
+  library.notes.insert({
+    body: "b",
+    article: {
+      connectOrCreate: {
+        title: "t",
+        document: words("t"),
+        summary: words("s"),
+      },
+    },
+  });
+  const typed: InferInsert<typeof library.articles> = {
+    title: "t",
+    document: words("t"),
+  };
+  const standalone: InferInsert<typeof articles> = {
+    title: "t",
+    document: words("t"),
+    summary: null,
+  };
+  void typed;
+  void standalone;
+  library.articles.insert({
+    title: "t",
+    // @ts-expect-error a plain string stays refused beside nested children
+    document: "t",
+    notes: { create: [] },
+  });
+  library.notes.insert({
+    body: "b",
+    // @ts-expect-error and in a nested parent
+    article: { create: { title: "t", document: "t" } },
+  });
+  library.notes.insert({
+    body: "b",
+    article: {
+      // @ts-expect-error an expression of another type is no tsvector
+      create: { title: "t", document: sql<string>`'t'` },
+    },
+  });
 }
 
 {

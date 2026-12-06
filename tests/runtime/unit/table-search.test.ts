@@ -14,6 +14,7 @@ import {
   jsonb,
   oneOf,
   customType,
+  index,
   type CompiledQuery,
   type InferInsert,
 } from "../../../packages/runtime/src";
@@ -149,6 +150,61 @@ test("bm25() indexes the key and the columns, and asks for pg_search", () => {
   ).toEqual(["citext", "pg_search"]);
 });
 
+test("a table ranks words with bm25() in one search, as pg_search keeps one index per table", () => {
+  const base = () => table({ id: int.auto, title: text, body: text });
+  const refusal =
+    'symmetria: table "notes" declares 2 searches with bm25(), "byTitle" and "byBody", and pg_search allows one bm25 index per table; give one search all the columns, bm25([...]), or declare the others with fullText(), which has no such limit';
+
+  expect(() =>
+    schema({
+      notes: base().search((note) => ({
+        byTitle: { words: bm25(note.title) },
+        byBody: { words: bm25(note.body) },
+      })),
+    }),
+  ).toThrow(refusal);
+  // Also when each is declared by a search() call of its own.
+  expect(() =>
+    schema({
+      notes: base()
+        .search((note) => ({ byTitle: { words: bm25(note.title) } }))
+        .search((note) => ({ byBody: { words: bm25(note.body) } })),
+    }),
+  ).toThrow(refusal);
+
+  // An index declared with using("bm25") is the application's own: a
+  // database can hold two (pg_search takes a second one built concurrently),
+  // and the module pull writes for it declares both.
+  expect(() =>
+    schema({
+      notes: table({ id: int.auto, title: text, body: text }).indexes(
+        (note) => ({
+          one: index(note.id, note.title).using("bm25"),
+          two: index(note.id, note.body).using("bm25"),
+        }),
+      ),
+    }),
+  ).not.toThrow();
+  // One search of several columns, next to full-text searches and meanings,
+  // and one bm25() search in each of two tables are all one index per table.
+  const { model } = counting();
+  const allowed = schema({
+    notes: base().search((note) => ({
+      both: { words: bm25([note.title, note.body]), meaning: model(note.body) },
+      byTitle: { words: fullText(note.title) },
+      byBody: { words: fullText(note.body), meaning: model(note.title) },
+    })),
+    pages: base().search((page) => ({ both: { words: bm25(page.body) } })),
+  }).$snapshot();
+
+  expect(
+    allowed.tables.map(
+      (entry) =>
+        entry.indexes!.filter((index) => index.method === "bm25").length,
+    ),
+  ).toEqual([1, 1]);
+});
+
 test("a schema without search() is unchanged", () => {
   const plain = table({ id: int.auto, title: text });
   const snapshot = schema({ plain }).$snapshot();
@@ -190,6 +246,15 @@ test("declarations are checked where they are written", () => {
   expect(() => embedder(0, async () => [])).toThrow(
     "an embedding has between 1 and 4000 dimensions",
   );
+  // The name goes into the migration snapshot, which takes no empty one.
+  // No name, also given as null, is the model called "custom".
+  expect(embedder(4, async () => [], { name: null as never }).model.name).toBe(
+    "custom",
+  );
+  expect(() => embedder(4, async () => [], { name: "" })).toThrow(
+    "symmetria: an embedding model's name is a string that is not empty",
+  );
+  expect(embedder(4, async () => []).model.name).toBe("custom");
   // More than pgvector indexes in full precision: half precision takes it.
   const large = embedder(3072, async () => [], { name: "large" });
 
@@ -469,6 +534,83 @@ test("one way of searching needs no fusion", async () => {
   expect(asked).toEqual([]);
   expect(both.sql).toContain("search_fused");
   expect(both.parameters[0]).toBe("[0,1]");
+});
+
+test("the row tool of a search's shape is the searched table's columns", async () => {
+  const { database } = recording(tables());
+  const columns =
+    'SELECT "chunks"."id" AS "id", "chunks"."note_id" AS "noteId", "chunks"."owner" AS "owner", "chunks"."title" AS "title", "chunks"."content" AS "content", upper("chunks"."title") AS "shout"\n';
+
+  // One list, whose columns are id, position and rank; several, id and score.
+  for (const about of [[1, 0], { text: "keys", vector: [1, 0] }]) {
+    const spread = await database.chunks
+      .search(
+        (chunk, { row, sql }) => ({
+          ...row,
+          shout: sql<string>`upper(${chunk.title})`,
+        }),
+        { about },
+      )
+      .toSQL();
+
+    expect(spread.sql).toContain(columns);
+    expect(spread.sql.split(columns)[1]).toStartWith('FROM "search_');
+  }
+
+  // A reusable shape reads the same row, and the row alone is the whole row.
+  const card = database.chunks.shape((_chunk, { row }) => ({ ...row }));
+
+  expect(
+    (await database.chunks.search(card, { about: [1, 0] }).toSQL()).sql,
+  ).toBe((await database.chunks.search({ about: [1, 0] }).toSQL()).sql);
+});
+
+test("a table named like one of a search's CTEs keeps its name", async () => {
+  const { chunks, notes } = tables();
+  const taken = () => table({ id: int.auto, label: text });
+  const calls: CompiledQuery[] = [];
+  const database = schema(
+    {
+      notes,
+      chunks,
+      search_fused: taken(),
+      search_about_words: taken(),
+      search_about_meaning_probe: taken(),
+      // The SQL name counts, and the next free name may be taken as well.
+      other: taken().named("search_fused_"),
+    },
+    {
+      executor: async (query) => {
+        calls.push(query);
+
+        return [{ id: 1 }];
+      },
+    },
+  );
+  const run = database.chunks.search((chunk) => ({ id: chunk.id }), {
+    about: { text: "keys", vector: [1, 0] },
+    where: { owner: "u" },
+  });
+  const { sql } = await run.toSQL();
+
+  // A CTE of a table's name would hide the table in the whole statement.
+  expect(
+    [...sql.matchAll(/"(search_\w+)" AS \(/g)].map((match) => match[1]),
+  ).toEqual([
+    "search_about_meaning_probe_",
+    "search_about_meaning_exact",
+    "search_about_meaning",
+    "search_fused__",
+    "search_about_words_",
+    "search_fused_2",
+  ]);
+  expect(sql).toContain('FROM "search_fused_2" AS "search_fused_2"\n');
+  expect(await run).toEqual([{ id: 1 }]);
+  expect(calls).toHaveLength(1);
+
+  // The application's own table is still read by its name.
+  await database.search_fused({ where: { id: 1 } });
+  expect(calls[1]!.sql).toContain('FROM "search_fused" AS "search_fused"');
 });
 
 test("a filtered search by meaning ranks few rows exactly and many through the index", async () => {

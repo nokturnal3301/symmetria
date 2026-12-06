@@ -165,6 +165,26 @@ export const queryJsonSemanticsTests = (): void => {
           { where: (records) => records.id.below(0) },
         ),
       ).toEqual([{ payload: Object.fromEntries(keys.map((key) => [key, 0])) }]);
+
+      // An object of any width is json in a plain read, which keeps a
+      // double's -0; built as jsonb, the wide ones read it as 0.
+      for (const width of [50, 51, 100, 101, 120]) {
+        const [row] = await database.records(
+          () => ({
+            payload: Object.fromEntries(
+              keys
+                .slice(0, width)
+                .map((key) => [key, sql<number>`'-0'::float8`]),
+            ),
+          }),
+          { where: (records) => records.id.is(1) },
+        );
+        const values = Object.values(row!.payload);
+
+        expect(values).toHaveLength(width);
+        expect(values.filter((value) => !Object.is(value, -0))).toEqual([]);
+      }
+
       expect(
         await database.records(
           (records) => ({
@@ -1336,6 +1356,151 @@ export const queryJsonSemanticsTests = (): void => {
           where: (note) => note.body.contains({ a: null, b: "NaN" }),
         }),
       ).toEqual([{ id: 5 }]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a prepared parameter or an expression inside a JSON value or a list is refused, never written or compared as {}", async () => {
+    const local = schema({
+      folders: { id: int, name: text, tags: text.array.nullable },
+      notes: ({ folders }) => ({
+        id: int,
+        body: jsonb<unknown>().nullable,
+        labels: text.array.nullable,
+        folder: folders.nullable,
+      }),
+    });
+    const { database, close } = await testDatabase({
+      url: process.env.SYMMETRIA_TEST_DATABASE_URL!,
+      schema: local,
+    });
+    const refused =
+      /cannot sit inside a list or a JSON value, which is bound whole as one parameter/;
+    const stored = () =>
+      database.notes(
+        (note) => ({ id: note.id, body: note.body, labels: note.labels }),
+        { orderBy: (note) => note.id.asc },
+      );
+
+    try {
+      await database.notes.insert([
+        { id: 1, body: { theme: "dark" }, labels: ["a", "b"] },
+        { id: 2, body: { theme: {} }, labels: ["{}"] },
+      ]);
+
+      // Before, these bound {"theme":{}} and [{}], and found row 2.
+      expect(() =>
+        prepare({ theme: text }, (p) =>
+          database.notes((note) => ({ id: note.id }), {
+            where: (note) => note.body.contains({ theme: p.theme }),
+          }),
+        ),
+      ).toThrow(refused);
+      expect(() =>
+        prepare({ label: text }, (p) =>
+          database.notes((note) => ({ id: note.id }), {
+            where: (note) => note.labels.overlaps([p.label] as never),
+          }),
+        ),
+      ).toThrow(refused);
+      // Before, these stored them.
+      expect(() =>
+        prepare({ theme: text }, (p) =>
+          database.notes.byId(1).update({ body: { theme: [p.theme] } }),
+        ),
+      ).toThrow(refused);
+      expect(() =>
+        prepare({ label: text }, (p) =>
+          database.notes.insert({ id: 3, labels: [p.label] as never }),
+        ),
+      ).toThrow(refused);
+      // A nested insert refuses it too, and keeps none of its rows.
+      await expect(
+        (async () =>
+          database.notes.insert({
+            id: 4,
+            body: { theme: sql`lower('A')` },
+            folder: { create: { id: 1, name: "inbox" } },
+          }))(),
+      ).rejects.toThrow(refused);
+      await expect(
+        (async () =>
+          database.notes.insert({
+            id: 5,
+            folder: {
+              create: { id: 2, name: "sent", tags: [sql`lower('A')`] as never },
+            },
+          }))(),
+      ).rejects.toThrow(refused);
+      expect(await database.folders.count()).toBe(0);
+      expect(await stored()).toEqual([
+        { id: 1, body: { theme: "dark" }, labels: ["a", "b"] },
+        { id: 2, body: { theme: {} }, labels: ["{}"] },
+      ]);
+
+      // The whole value is one parameter.
+      const themed = prepare(
+        { body: jsonb<unknown>(), labels: text.array },
+        (p) =>
+          database.notes((note) => ({ id: note.id }), {
+            where: (note) =>
+              note.body.contains(p.body).and(note.labels.overlaps(p.labels)),
+          }),
+      );
+
+      expect(
+        await themed.execute({ body: { theme: "dark" }, labels: ["b", "z"] }),
+      ).toEqual([{ id: 1 }]);
+      expect(
+        await themed.execute({ body: { theme: {} }, labels: ["{}"] }),
+      ).toEqual([{ id: 2 }]);
+
+      // A query or a table inside one is refused as well: JSON would leave
+      // it out of an object and write null for it in a list.
+      const folders = database.folders((folder) => ({ name: folder.name }));
+
+      for (const body of [
+        { folders },
+        [folders],
+        { table: database.folders },
+      ]) {
+        expect(() => database.notes.insert({ id: 3, body })).toThrow(refused);
+      }
+
+      expect(() =>
+        database.notes((note) => ({ id: note.id }), {
+          where: (note) => note.labels.contains([database.folders] as never),
+        }),
+      ).toThrow(refused);
+
+      // A value that writes itself through toJSON() is stored as that, and
+      // what it does not write is not read: this field fails until loaded.
+      class Theme {
+        name = "paper";
+
+        toJSON() {
+          return { theme: this.name };
+        }
+      }
+
+      Object.defineProperty(Theme.prototype, "author", {
+        enumerable: true,
+        get() {
+          throw new Error("author is not loaded");
+        },
+      });
+      await database.notes.insert({ id: 3, body: [new Theme()] });
+      expect(
+        await database.notes((note) => ({ id: note.id }), {
+          where: (note) => note.body.contains([new Theme()]),
+        }),
+      ).toEqual([{ id: 3 }]);
+      expect((await stored()).at(-1)).toEqual({
+        id: 3,
+        body: [{ theme: "paper" }],
+        labels: null,
+      });
     } finally {
       await close();
     }

@@ -23,8 +23,17 @@ const isJsonArray = (value: string): string =>
 const arrayLength: PostgresRenderer["arrayLength"] = (value, json) =>
   json ? `jsonb_array_length(${jsonArray(value)})` : `cardinality(${value})`;
 
+/**
+ * A function takes 100 arguments, 50 fields, so a wider object is built in
+ * pieces. jsonb pieces are concatenated. json has no concatenation, and
+ * pieces built as jsonb would read differently from a narrower object (a
+ * double's `-0` as `0`, a json column's text with its keys sorted), so json
+ * pieces are joined as text, `{…}` without the braces between them, which is
+ * the text one `json_build_object` of all the fields would write. `joined`
+ * is false for the form earlier versions sent (see `shapeRenderer`).
+ */
 const jsonObjectWith =
-  (keySql: (key: string) => string) =>
+  (keySql: (key: string) => string, joined = true) =>
   (entries: readonly JsonObjectEntry[], jsonOutput: boolean): string => {
     const fields = entries.map(({ key, value }) => `${keySql(key)}, ${value}`);
 
@@ -32,15 +41,31 @@ const jsonObjectWith =
       return `${jsonOutput ? "json_build_object" : "jsonb_build_object"}(${fields.join(", ")})`;
     }
 
+    const asText = jsonOutput && joined;
     const chunks: string[] = [];
 
     for (let position = 0; position < entries.length; position += 50) {
       chunks.push(
-        `jsonb_build_object(${fields.slice(position, position + 50).join(", ")})`,
+        `${asText ? "json_build_object" : "jsonb_build_object"}(${fields.slice(position, position + 50).join(", ")})`,
       );
     }
 
-    return `(${chunks.join(" || ")})${jsonOutput ? "::json" : ""}`;
+    if (!asText) {
+      return `(${chunks.join(" || ")})${jsonOutput ? "::json" : ""}`;
+    }
+
+    // Every piece but the last without its closing brace, every piece but
+    // the first without its opening one.
+    return `(${chunks
+      .map((chunk, index) => {
+        const text =
+          index < chunks.length - 1
+            ? `left(${chunk}::text, -1)`
+            : `${chunk}::text`;
+
+        return index ? `substr(${text}, 2)` : text;
+      })
+      .join(" || ', ' || ")})::json`;
   };
 
 const jsonObject = jsonObjectWith(sqlString);
@@ -262,7 +287,7 @@ export const shapeRenderer: PostgresRenderer = freeze({
   cast: castWith(shapeUnconstrained),
   arrayLength,
   jsonHas,
-  jsonObject: jsonObjectWith((key) => `'${key.replaceAll("'", "''")}'`),
+  jsonObject: jsonObjectWith((key) => `'${key.replaceAll("'", "''")}'`, false),
   jsonRows: (nested, many, jsonOutput) =>
     postgresRenderer.jsonRows(nested, many, jsonOutput),
 });

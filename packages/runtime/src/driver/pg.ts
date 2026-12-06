@@ -7,7 +7,12 @@ import type { CompiledQuery, ExecutionResult } from "../query/plan/types";
 import type { QueryProfiler } from "../observability/profiling";
 import { timestampFromText } from "../query/codecs";
 import { postgresParameters } from "./parameters";
-import { isConnectionError, sqlState } from "./errors";
+import {
+  isConnectionError,
+  refuseRolledBackCommit,
+  sqlState,
+  unanswered,
+} from "./errors";
 import {
   createPostgresDriver,
   type PostgresDriver,
@@ -159,9 +164,7 @@ const withJsonText = (values: unknown[]): unknown[] =>
  * errors keep their healthy connection.
  */
 const brokenConnection = (error: unknown): boolean =>
-  isConnectionError(error) ||
-  (!sqlState(error) &&
-    !(error instanceof Error && error.message.startsWith("symmetria:")));
+  isConnectionError(error) || unanswered(error);
 
 export const postgres = (
   connection: string | PostgresOptions,
@@ -261,12 +264,15 @@ export const postgres = (
     const client = await pool.connect();
     let released = false;
     let failure: Error | undefined;
-    // Set when a named statement failed with something that is not the
-    // server's answer: node-postgres gave up on its own (a value it could not
-    // convert while binding, a timeout). It may then count a name as prepared
-    // that the server no longer holds, and would bind to the missing
-    // statement from then on. The connection sends the rest of its statements
-    // unnamed and is closed when released.
+    // Set when a statement failed with something that is not the server's
+    // answer: node-postgres gave up on its own (a value it could not convert
+    // while binding, `query_timeout`). The server may not have got the
+    // statement, may be running it still or may have run it, BEGIN and COMMIT
+    // included, so nobody knows whether the session is inside a transaction;
+    // and node-postgres may count a name as prepared that the server no
+    // longer holds, and would bind to the missing statement from then on.
+    // The connection sends the rest of its statements unnamed and is closed
+    // when released.
     let unsynced: Error | undefined;
 
     // A server that ends the session reports why (57P01, 25P03), and the
@@ -286,14 +292,19 @@ export const postgres = (
       }
     };
 
-    /** Rethrows what a named statement failed with; see `unsynced`. */
-    const namedFailure = (error: unknown): never => {
-      if (!sqlState(error)) {
-        unsynced ??= error instanceof Error ? error : new Error(String(error));
-      }
+    /** Sends a statement, named or not; see `unsynced`. */
+    const send = (
+      statement: string | { name: string; text: string; values: unknown[] },
+      values?: unknown[],
+    ): Promise<QueryResult | QueryResult[]> =>
+      client.query(statement, values).catch((error: unknown) => {
+        if (!sqlState(error)) {
+          unsynced ??=
+            error instanceof Error ? error : new Error(String(error));
+        }
 
-      throw error;
-    };
+        throw error;
+      });
 
     return {
       execute: async (query) => {
@@ -308,24 +319,26 @@ export const postgres = (
           values.length && !unsynced ? statementName(query.sql) : undefined;
 
         if (!name) {
-          return result(await client.query(query.sql, values));
+          const answer = await send(query.sql, values);
+
+          refuseRolledBackCommit(query.sql, (answer as QueryResult).command);
+
+          return result(answer);
         }
 
         const bound = withJsonText(values);
 
         try {
-          return result(
-            await client.query({ name, text: query.sql, values: bound }),
-          );
+          return result(await send({ name, text: query.sql, values: bound }));
         } catch (error) {
           if (!staleStatement(error, query.sql, name)) {
-            return namedFailure(error);
+            throw error;
           }
 
           // Inside a transaction the error has aborted it: the server
           // refuses this too (25P02), the error stands, and the old statement
           // is freed with the connection.
-          const aborted = await client.query(`DEALLOCATE "${name}"`).then(
+          const aborted = await send(`DEALLOCATE "${name}"`).then(
             () => false,
             (refusal: unknown) => sqlState(refusal) === "25P02",
           );
@@ -340,10 +353,8 @@ export const postgres = (
 
           return result(
             await (renamed
-              ? client
-                  .query({ name: renamed, text: query.sql, values: bound })
-                  .catch(namedFailure)
-              : client.query(query.sql, bound)),
+              ? send({ name: renamed, text: query.sql, values: bound })
+              : send(query.sql, bound)),
           );
         }
       },

@@ -25,6 +25,7 @@ import type {
 import type { Preparable, PreparedQuery } from "../select/prepared";
 import type { ReturningTools, ReusableShape } from "../select/projections";
 import type { EqualityFilter, PredicateList } from "../select/types";
+import type { Inherited, Omissible } from "../../schema/infer";
 
 /**
  * An expression that stores what a column takes: a jsonb(schema) column or
@@ -39,7 +40,7 @@ type InputValues<Insert extends Record<string, unknown>> = {
     | Insert[ColumnName]
     | SelectedColumn<Exclude<Insert[ColumnName], undefined>>
     | StoredColumn<Exclude<Insert[ColumnName], undefined>>
-    | ({} extends Pick<Insert, ColumnName>
+    | (Omissible<Insert, ColumnName> extends true
         ? typeof DEFAULT_VALUE | undefined
         : never);
 };
@@ -49,7 +50,10 @@ export type UpdateValues<Insert extends Record<string, unknown>> = {
     | Exclude<Insert[ColumnName], undefined>
     | SelectedColumn<Exclude<Insert[ColumnName], undefined>>
     | StoredColumn<Exclude<Insert[ColumnName], undefined>>
-    | ({} extends Pick<Insert, ColumnName> ? typeof DEFAULT_VALUE : never)
+    | (Omissible<Insert, ColumnName> extends true
+        ? typeof DEFAULT_VALUE
+        : never)
+    | Inherited<ColumnName>
     | undefined;
 };
 type WritableColumnNames<Insert> = {
@@ -119,7 +123,9 @@ export type MutationOptions = {
 type FlatInsert<
   Insert extends Record<string, unknown>,
   RelationNames extends string,
-> = InputValues<Insert> & { [Name in RelationNames]?: undefined };
+> = InputValues<Insert> & {
+  [Name in RelationNames]?: Inherited<Name> | undefined;
+};
 
 /** `insert(object)` resolves to one row, `insert(array)` to an array; DO NOTHING may skip the row. */
 type MutationResult<

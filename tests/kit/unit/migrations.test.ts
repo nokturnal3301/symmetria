@@ -15,6 +15,7 @@ import {
   operatorClass,
   bool,
   sql,
+  not,
   varchar,
   numeric,
   interval,
@@ -88,6 +89,101 @@ test("migration snapshots normalize physical names, defaults and ordering withou
   expect(() => parseMigrationSnapshot({ ...snapshot, version: 2 })).toThrow(
     /version 1/,
   );
+});
+
+test("a Date as the default of a date column is its day in UTC, on every machine", () => {
+  // A customType() with a codec of its own gets its default as declared.
+  const received: unknown[] = [];
+  const kept = customType<Date[]>("date[]", {
+    encode: (days) => {
+      received.push(...days);
+
+      return `{${days.map((day) => day.toISOString().slice(0, 10)).join(",")}}`;
+    },
+    decode: (value) => value as Date[],
+  });
+  const noon = new Date("2024-02-29T12:00:00Z");
+
+  expect(
+    migrationSnapshot(
+      schema({
+        records: { id: int.auto, days: kept.default([noon]) },
+      }).$snapshot(),
+    ).tables[0]?.columns.find((column) => column.name === "days")?.default,
+  ).toBe("E'{2024-02-29}'");
+  expect(received.every((day) => day instanceof Date)).toBe(true);
+
+  // Also one over a base, whose encode hands the base's codec the days.
+  const based = customType<Date[]>("date[]", {
+    base: "date[]",
+    encode: (days) => days.map((day) => day.toISOString().slice(0, 10)),
+    decode: (value) => value as Date[],
+  });
+
+  expect(
+    migrationSnapshot(
+      schema({
+        records: { id: int.auto, days: based.default([noon]) },
+      }).$snapshot(),
+    ).tables[0]?.columns.find((column) => column.name === "days")?.default,
+  ).toBe(`E'{"2024-02-29"}'::date[]`);
+
+  // Past the types, which take text for a date. An instant late in the day
+  // is another day east of UTC, and was the day before in a session west of
+  // it while the default was cast through timestamptz. Each machine is a
+  // process of its own: the test runner's zone is UTC, where the local day
+  // is the UTC day, and stays untouched.
+  const script = `
+    import { schema, int, date } from ${JSON.stringify(`${import.meta.dir}/../../../packages/runtime/src/index.ts`)};
+    import { migrationSnapshot } from ${JSON.stringify(`${import.meta.dir}/../../../packages/kit/src/index.ts`)};
+
+    const defaults = (instant) => {
+      const value = new Date(instant);
+      const columns = migrationSnapshot(
+        schema({
+          records: {
+            id: int.auto,
+            on: date.default(value),
+            days: date.array.default([value]),
+          },
+        }).$snapshot(),
+      ).tables[0].columns;
+
+      return ["on", "days"].map(
+        (name) => columns.find((column) => column.name === name).default,
+      );
+    };
+
+    console.log(JSON.stringify(JSON.parse(process.argv.at(-1)).map(defaults)));
+  `;
+  const instants = [
+    "2024-02-29T00:00:00Z",
+    "2024-02-29T00:30:00Z",
+    "2024-02-29T23:30:00Z",
+    // Year 0 of a Date is 1 BC, and years past 9999 keep all their digits.
+    "0000-06-15T12:00:00Z",
+    "-000043-03-15T00:30:00Z",
+    "+010000-01-01T00:30:00Z",
+  ];
+
+  for (const machine of ["Pacific/Auckland", "America/Los_Angeles", "UTC"]) {
+    const child = Bun.spawnSync(
+      [process.execPath, "-e", script, JSON.stringify(instants)],
+      { env: { ...process.env, TZ: machine } },
+    );
+
+    expect([machine, JSON.parse(child.stdout.toString())]).toEqual([
+      machine,
+      [
+        ["E'2024-02-29'::date", `E'{"2024-02-29"}'::date[]`],
+        ["E'2024-02-29'::date", `E'{"2024-02-29"}'::date[]`],
+        ["E'2024-02-29'::date", `E'{"2024-02-29"}'::date[]`],
+        ["E'0001-06-15 BC'::date", `E'{"0001-06-15 BC"}'::date[]`],
+        ["E'0044-03-15 BC'::date", `E'{"0044-03-15 BC"}'::date[]`],
+        ["E'10000-01-01'::date", `E'{"10000-01-01"}'::date[]`],
+      ],
+    ]);
+  }
 });
 
 test("custom default codecs produce storage defaults in migration snapshots", () => {
@@ -1748,6 +1844,148 @@ test("spellings PostgreSQL treats as one value are no migration", () => {
       }).$snapshot(),
     ).up,
   ).toEqual([`ALTER TABLE "items" ALTER COLUMN "wait" SET DEFAULT E'2 hours'`]);
+});
+
+test("the spellings earlier releases wrote for a declaration are no migration", () => {
+  const orders = table({
+    id: int.auto,
+    price: numeric(10, 2),
+    discount: numeric,
+    quantity: int,
+    weight: real,
+    flags: bool.array.default([true, false]),
+  });
+  const checked = (
+    check: (
+      order: Parameters<Parameters<typeof orders.checks>[0]>[0],
+    ) => ReturnType<typeof sql<boolean>> | ReturnType<typeof order.price.above>,
+  ) =>
+    migrationSnapshot(
+      schema({
+        orders: orders.checks((order) => ({ k: check(order) })),
+      }).$snapshot(),
+    );
+  /** The same snapshot with the text of its check or of a default replaced. */
+  const respelled = (
+    snapshot: ReturnType<typeof migrationSnapshot>,
+    from: string,
+    to: string,
+  ) => {
+    const text = JSON.stringify(snapshot);
+
+    expect(text).toContain(JSON.stringify(from).slice(1, -1));
+
+    return JSON.parse(
+      text.replace(JSON.stringify(from).slice(1, -1), () =>
+        JSON.stringify(to).slice(1, -1),
+      ),
+    ) as typeof snapshot;
+  };
+
+  // Arithmetic over numeric values compared with a number: written bare
+  // until 2.3.0, in quotes since.
+  for (const [check, quoted, bare] of [
+    [
+      (order) => order.price.multiply(order.quantity).above("0"),
+      `> E'0'`,
+      "> 0",
+    ],
+    [(order) => order.price.plus(1).atMost("100"), `<= E'100'`, "<= 100"],
+    [
+      (order) => order.price.minus(order.discount).below("10.5"),
+      `< E'10.5'`,
+      "< 10.5",
+    ],
+    [(order) => order.price.divide(2).atLeast("-5"), `>= E'-5'`, ">= -5"],
+    [(order) => order.price.multiply(2).is("1e+21"), `= E'1e+21'`, "= 1e+21"],
+    // The same through isDistinctFrom(), of a numeric column too, and
+    // negated (IS NOT DISTINCT FROM).
+    [
+      (order) => order.price.multiply(order.quantity).isDistinctFrom("0"),
+      `IS DISTINCT FROM E'0'`,
+      "IS DISTINCT FROM 0",
+    ],
+    [
+      (order) => order.price.isDistinctFrom("1.5"),
+      `IS DISTINCT FROM E'1.5'`,
+      "IS DISTINCT FROM 1.5",
+    ],
+    [
+      (order) => not(order.price.minus(order.discount).isDistinctFrom("0")),
+      `IS DISTINCT FROM E'0'`,
+      "IS DISTINCT FROM 0",
+    ],
+    [
+      (order) => sql<boolean>`${order.price} IS NOT DISTINCT FROM '10'`,
+      "IS NOT DISTINCT FROM '10'",
+      "IS NOT DISTINCT FROM 10",
+    ],
+  ] as [Parameters<typeof checked>[0], string, string][]) {
+    const now = checked(check);
+    const then = respelled(now, quoted, bare);
+
+    expect([bare, diffSchemas(then, now).up]).toEqual([bare, []]);
+    expect([bare, diffSchemas(now, then).up]).toEqual([bare, []]);
+  }
+
+  // Another number is another check, as is the same text where the quoted
+  // number is not the bare one: arithmetic of a float compares a quoted
+  // number as a float and a bare one as a double.
+  const total = checked((order) =>
+    order.price.multiply(order.quantity).above("0"),
+  );
+
+  expect(diffSchemas(respelled(total, `> E'0'`, "> 1"), total).up).toHaveLength(
+    2,
+  );
+
+  const heavy = checked(
+    (order) => sql<boolean>`(${order.weight} * 2::real) > '0.1'`,
+  );
+
+  expect(
+    diffSchemas(respelled(heavy, "> '0.1'", "> 0.1"), heavy).up,
+  ).toHaveLength(2);
+
+  const light = checked(
+    (order) => sql<boolean>`${order.weight} IS DISTINCT FROM '0.1'`,
+  );
+
+  expect(
+    diffSchemas(respelled(light, "FROM '0.1'", "FROM 0.1"), light).up,
+  ).toHaveLength(2);
+
+  // A boolean array default: `t` and `f` until 2.3.0, as PostgreSQL prints
+  // them, `true` and `false` since.
+  const flagged = migrationSnapshot(schema({ orders }).$snapshot());
+  const letters = respelled(flagged, `E'{"true","false"}'`, `E'{"t","f"}'`);
+
+  expect(diffSchemas(letters, flagged).up).toEqual([]);
+  expect(diffSchemas(flagged, letters).up).toEqual([]);
+  expect(
+    diffSchemas(respelled(flagged, `E'{"true","false"}'`, `'{t,f}'`), flagged)
+      .up,
+  ).toEqual([]);
+  // Other values, and the letters in an array of text, are a change.
+  expect(
+    diffSchemas(
+      respelled(flagged, `E'{"true","false"}'`, `E'{"t","t"}'`),
+      flagged,
+    ).up,
+  ).toEqual([
+    `ALTER TABLE "orders" ALTER COLUMN "flags" SET DEFAULT E'{"true","false"}'::boolean[]`,
+  ]);
+
+  const words = migrationSnapshot(
+    schema({
+      items: { id: int.auto, tags: text.array.default(["true", "false"]) },
+    }).$snapshot(),
+  );
+
+  expect(
+    diffSchemas(respelled(words, `E'{"true","false"}'`, `E'{"t","f"}'`), words)
+      .up,
+  ).toHaveLength(1);
 });
 
 test("an array default is compared as PostgreSQL's array input reads it", () => {

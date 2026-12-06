@@ -11,6 +11,7 @@ import {
   postgresArrayLiteral,
   quoteIdentifier,
   timestampText,
+  utcDateText,
 } from "symmetria/internal";
 import type { SchemaSnapshot, IndexSnapshot, CheckSnapshot } from "symmetria";
 
@@ -180,6 +181,13 @@ const defaultValueSQL = (
       (Object.is(value, -0) || !Number.isFinite(value))
     ) {
       return `${quoteLiteral(Object.is(value, -0) ? "-0" : String(value))}::${sqlType}`;
+    }
+
+    if (value instanceof Date && sqlType === "date") {
+      // The calendar day of the instant in UTC, whatever machine generates
+      // the migration. Cast through timestamptz, the day would be the
+      // session's: the day before, west of UTC.
+      return `${quoteLiteral(utcDateText(value))}::date`;
     }
 
     if (value instanceof Date && /^timestamp(?:\(\d\))?$/.test(sqlType)) {
@@ -527,7 +535,7 @@ export const parseMigrationSnapshot = (input: unknown): MigrationSnapshot => {
             ? {}
             : {
                 embedding: {
-                  model: text(column.embedding.model),
+                  model: text((column.embedding ?? fail()).model),
                   sources: Array.isArray(column.embedding.sources)
                     ? column.embedding.sources.map(identifier)
                     : fail(),

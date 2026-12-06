@@ -78,6 +78,100 @@ export const scopeViolation = (error: unknown): unknown => {
   );
 };
 
+/**
+ * Whether a statement failed without the server's answer: the driver gave up
+ * on its own (node-postgres's `query_timeout`, a value it could not send) or
+ * lost the connection. The statement may not have run, may be running still
+ * or may have run, so what the session holds now, an open transaction
+ * included, is not known. Symmetria's own errors come before anything is sent.
+ */
+export const unanswered = (error: unknown): boolean =>
+  !sqlState(error) &&
+  !(error instanceof Error && error.message.startsWith("symmetria:"));
+
+/** White space as PostgreSQL reads it, or a `--` comment. */
+const SPACE = /[ \t\n\r\f\v]+|--[^\n\r]*/y;
+/** A word, or the semicolons in a row. */
+const WORD = /[A-Za-z_][\w$]*|;+/y;
+/** COMMIT, or END, with the words that may follow it, lower-cased and one space apart. */
+const COMMIT =
+  /^(?:commit|end)(?: (?:work|transaction))?(?: and(?: no)? chain)?$/;
+
+/** Where the white space and comments from `at` end; block comments nest. */
+const afterSpace = (sql: string, at: number): number => {
+  for (;;) {
+    SPACE.lastIndex = at;
+
+    if (SPACE.test(sql)) {
+      at = SPACE.lastIndex;
+    } else if (sql.startsWith("/*", at)) {
+      let depth = 1;
+
+      at += 2;
+
+      while (depth && at < sql.length) {
+        if (sql.startsWith("/*", at)) {
+          depth += 1;
+          at += 2;
+        } else if (sql.startsWith("*/", at)) {
+          depth -= 1;
+          at += 2;
+        } else {
+          at += 1;
+        }
+      }
+    } else {
+      return at;
+    }
+  }
+};
+
+/**
+ * Whether the text is one COMMIT statement and nothing else, however it is
+ * written: any case, `END`, `WORK` or `TRANSACTION`, `AND [NO] CHAIN`, with
+ * comments and semicolons. Empty statements before and after it are none
+ * (`;COMMIT;;` is answered with one tag); a second statement makes the text
+ * something else. Read once, from left to right.
+ */
+const isCommit = (sql: string): boolean => {
+  const words: string[] = [];
+  // Set by the semicolon that ends the statement.
+  let ended = false;
+
+  for (let at = afterSpace(sql, 0); at < sql.length; ) {
+    WORD.lastIndex = at;
+
+    const word = WORD.exec(sql)?.[0];
+
+    if (word?.startsWith(";")) {
+      ended = words.length > 0;
+    } else if (!word || ended || words.length === 5) {
+      // Not a word, a second statement, or more words than a COMMIT has.
+      return false;
+    } else {
+      words.push(word.toLowerCase());
+    }
+
+    at = afterSpace(sql, WORD.lastIndex);
+  }
+
+  return COMMIT.test(words.join(" "));
+};
+
+/**
+ * PostgreSQL answers the COMMIT of a transaction that a failed statement has
+ * aborted with the tag ROLLBACK and no error: nothing was committed, which
+ * the caller has to hear. A rollback, or several statements sent at once,
+ * have that tag too and are no COMMIT.
+ */
+export const refuseRolledBackCommit = (sql: string, tag: unknown): void => {
+  if (tag === "ROLLBACK" && isCommit(sql)) {
+    throw new Error(
+      "symmetria: the transaction was rolled back, not committed: a statement in it had failed, and PostgreSQL answers the COMMIT of such a transaction with ROLLBACK",
+    );
+  }
+};
+
 /** serialization_failure and deadlock_detected: the transaction can be re-run from the start. */
 export const isRetryableTransactionError = (error: unknown): boolean => {
   const state = sqlState(error);

@@ -2,15 +2,21 @@
  * Replays migrations against a scratch database and compares the resulting catalog with the expected snapshot.
  */
 import { randomUUID } from "node:crypto";
-import type { QueryExecutor } from "symmetria";
+import { setTimeout as delay } from "node:timers/promises";
+import { databaseError, type QueryExecutor } from "symmetria";
 import { postgres, type Driver } from "symmetria/driver";
 import { quoteIdentifier } from "symmetria/internal";
 import { readCatalog } from "./catalog";
 import { canonicalJSON } from "./snapshot";
 import { detectDrift, formatDriftFindings, undeclaredTables } from "./drift";
-import { executeSQL, type ExecutionOptions } from "./execution";
+import {
+  addErrorNote,
+  executeSQL,
+  MigrationExecutionError,
+  type ExecutionOptions,
+} from "./execution";
 import { loadMigrationState, type MigrationState } from "./files";
-import { migrator } from "./runner";
+import { migrator, REFUSED_STATES } from "./runner";
 import {
   credentialsSpilled,
   parsePostgresUrl,
@@ -53,6 +59,33 @@ export type VerifyOptions = ExecutionOptions & {
 
 /** node-postgres's message when a connection was not accepted in time. */
 const CONNECT_TIMEOUT = "Connection terminated due to connection timeout";
+
+/** How many times the drop of a scratch database is sent before it is reported as left behind. */
+const DROP_ATTEMPTS = 4;
+
+/**
+ * How often, and how far apart, the clean-up looks for a scratch database
+ * whose creation lost its connection: the statement can reach the server
+ * after the connection is gone (a proxy or a slow link still delivers it),
+ * so the first look may find nothing yet. About two seconds in all.
+ */
+const UNSURE_LOOKS = 5;
+const UNSURE_INTERVAL_MS = 500;
+
+/**
+ * A connection lost under way, after which the pool opens a new one: not a
+ * server that refuses connections or does not answer, which the next try
+ * would only wait for again.
+ */
+const connectionLost = (error: unknown): boolean => {
+  const reason = databaseError(error);
+
+  return (
+    reason?.kind === "connection" &&
+    !REFUSED_STATES.has(reason.sqlState) &&
+    reason.message !== CONNECT_TIMEOUT
+  );
+};
 
 /**
  * The server a connection URL points at, as `host:port` or as its socket
@@ -127,14 +160,96 @@ const disposableDatabase = async <Result>(
   const text = trimUrl(url);
   const admin = postgres({ url: text, max: 1, ...connecting });
   const name = `symmetria_verify_${randomUUID().replaceAll("-", "")}`;
-  let created = false;
+  const creation = `CREATE DATABASE ${quoteIdentifier(name)} TEMPLATE template0`;
+  // "unsure" when the connection was lost while CREATE DATABASE ran: the
+  // server may have created it, or may still be creating it.
+  let created: boolean | "unsure" = false;
   let driver: Driver | undefined;
+  let failure: { error: unknown } | undefined;
+
+  /**
+   * Drops the scratch database. A connection lost since it was created, or
+   * while the drop is sent, is replaced by the pool, so the drop is sent again
+   * a few times; IF EXISTS, as the server may have run a drop whose answer
+   * was lost. When the database cannot be dropped, the error names it.
+   *
+   * With the outcome of CREATE DATABASE unknown, the statement may still be
+   * running on the server, or still be on its way there, and would finish
+   * after a drop that found nothing. So each look ends the session running
+   * it (its statement holds this run's own random name), then drops the
+   * database; once either was seen nothing more can appear. While neither
+   * shows up the look is repeated, and when the time is over the error says
+   * that the database may still appear.
+   */
+  const drop = async (): Promise<void> => {
+    const server = serverAddress(text) ?? "the verification server";
+    const unsure = created === "unsure";
+    const dropping = `DROP DATABASE IF EXISTS ${quoteIdentifier(name)} WITH (FORCE)`;
+    /** Whether the database is gone for good: always, unless it may still appear. */
+    const look = async (): Promise<boolean> => {
+      if (!unsure) {
+        await executeSQL(admin.execute, dropping);
+
+        return true;
+      }
+
+      const creating = await executeSQL(
+        admin.execute,
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query = $1",
+        [creation],
+      );
+      const existing = await executeSQL(
+        admin.execute,
+        "SELECT 1 FROM pg_database WHERE datname = $1",
+        [name],
+      );
+
+      await executeSQL(admin.execute, dropping);
+
+      return creating.rows.length > 0 || existing.rows.length > 0;
+    };
+    let lost = 0;
+    let looks = 0;
+
+    while (true) {
+      try {
+        if (await look()) {
+          return;
+        }
+      } catch (error) {
+        lost += 1;
+
+        if (lost < DROP_ATTEMPTS && connectionLost(error)) {
+          await delay(lost * 100);
+          continue;
+        }
+
+        throw new Error(
+          `symmetria: the verification database ${quoteIdentifier(name)} could not be dropped and ${unsure ? "may be left (the connection was lost while it was created)" : "is left"} on ${server}: ${error instanceof Error ? error.message : String(error)}. Drop it by hand: DROP DATABASE ${unsure ? "IF EXISTS " : ""}${quoteIdentifier(name)} WITH (FORCE)`,
+          { cause: error },
+        );
+      }
+
+      looks += 1;
+
+      if (looks === UNSURE_LOOKS) {
+        throw new Error(
+          `symmetria: the verification database ${quoteIdentifier(name)} may still appear on ${server}: the connection was lost while it was created, and neither it nor the session creating it was seen within ${((UNSURE_LOOKS - 1) * UNSURE_INTERVAL_MS) / 1000} seconds. If it appears, drop it by hand: ${dropping}`,
+        );
+      }
+
+      await delay(UNSURE_INTERVAL_MS);
+    }
+  };
 
   try {
-    await executeSQL(
-      admin.execute,
-      `CREATE DATABASE ${quoteIdentifier(name)} TEMPLATE template0`,
-    );
+    try {
+      await executeSQL(admin.execute, creation);
+    } catch (error) {
+      created = connectionLost(error) && "unsure";
+      throw error;
+    }
+
     created = true;
     const target = new URL(address.url);
     target.pathname = `/${name}`;
@@ -164,30 +279,53 @@ const disposableDatabase = async <Result>(
     return await callback(driver);
   } catch (error) {
     // The driver's own error names neither the server nor the limit.
-    throw connectionTimeoutMs &&
-      error instanceof Error &&
-      error.message === CONNECT_TIMEOUT
-      ? Object.assign(
-          new Error(
-            `symmetria: no connection to the verification server: ${serverAddress(text) ?? "it"} did not answer within ${connectionTimeoutMs}ms`,
-          ),
-          { code: "ETIMEDOUT" },
-        )
-      : error;
+    failure = {
+      error:
+        connectionTimeoutMs &&
+        error instanceof Error &&
+        error.message === CONNECT_TIMEOUT
+          ? Object.assign(
+              new Error(
+                `symmetria: no connection to the verification server: ${serverAddress(text) ?? "it"} did not answer within ${connectionTimeoutMs}ms`,
+              ),
+              { code: "ETIMEDOUT" },
+            )
+          : error,
+    };
+
+    throw failure.error;
   } finally {
-    try {
-      await driver?.close();
-    } finally {
-      try {
-        if (created) {
-          await executeSQL(
-            admin.execute,
-            `DROP DATABASE ${quoteIdentifier(name)} WITH (FORCE)`,
-          );
-        }
-      } finally {
-        await admin.close();
-      }
+    // Each step runs whatever the one before it did, and what fails here
+    // never replaces the failure above.
+    const failed: unknown[] = [];
+    const attempt = (step: () => Promise<unknown> | undefined) =>
+      Promise.resolve()
+        .then(step)
+        .catch((error: unknown) => {
+          failed.push(error);
+        });
+
+    await attempt(() => driver?.close());
+    let left: Error | undefined;
+
+    if (created) {
+      await drop().catch((error: Error) => {
+        left = error;
+      });
+    }
+
+    await attempt(() => admin.close());
+
+    if (!failure && (left ?? failed[0]) !== undefined) {
+      throw left ?? failed[0];
+    }
+
+    // The failure stays the error and also says which database is left: as
+    // a line of a migration's error, and as the outer error of any other.
+    if (left && failure!.error instanceof MigrationExecutionError) {
+      addErrorNote(failure!.error, left.message.replace(/^symmetria: /, ""));
+    } else if (left) {
+      throw new Error(left.message, { cause: failure!.error });
     }
   }
 };

@@ -17,6 +17,8 @@ import {
   many,
   customType,
   createDatabase,
+  jsonb,
+  coalesce,
   type Decimal,
 } from "../../../packages/runtime/src";
 import { testDatabase } from "../../support/postgres";
@@ -37,7 +39,12 @@ const samples = table({
   hosts: inet.array.default([]),
   ranks: smallint.array,
 });
-const model = schema({ owners, samples });
+const preferences = table({
+  id: int.auto,
+  settings: jsonb<{ theme: string } | null>().default(null),
+  draft: jsonb<{ theme: string }>().nullable.default(null),
+});
+const model = schema({ owners, samples, preferences });
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
 describe.skipIf(!databaseUrl)("first-class column types on PostgreSQL", () => {
@@ -176,6 +183,23 @@ describe.skipIf(!databaseUrl)("first-class column types on PostgreSQL", () => {
         },
       ),
     ).toEqual([{ year: 2024 }]);
+  });
+
+  test("a null default of a non-nullable JSON column stores JSON null, as a written null does", async () => {
+    await database.preferences.insert([{}, { settings: null, draft: null }]);
+
+    const stored = await isolated.driver.execute({
+      sql: "SELECT settings::text AS settings, draft IS NULL AS draft FROM preferences ORDER BY id",
+      parameters: [],
+    });
+
+    expect(Array.isArray(stored) ? stored : stored.rows).toEqual([
+      { settings: "null", draft: true },
+      { settings: "null", draft: true },
+    ]);
+    expect(
+      await database.preferences({ where: { settings: null } }).count(),
+    ).toBe(2);
   });
 
   test("keyset pages order by date columns in both directions", async () => {
@@ -405,5 +429,130 @@ describe.skipIf(!databaseUrl)("customType() spellings and base types", () => {
         }),
       })),
     ).toEqual([{ entries: [{ id: 1 }] }]);
+  });
+});
+
+describe.skipIf(!databaseUrl)("arrays of jsonb(schema)", () => {
+  type Stored = { at: string; count: string };
+  type Read = { at: Date; count: bigint };
+  // Stores text, reads a Date and a bigint, as a transforming schema does.
+  const event = {
+    "~standard": {
+      version: 1 as const,
+      vendor: "test",
+      validate: (
+        value: unknown,
+      ): { value: Read } | { issues: { message: string }[] } => {
+        const input = value as Partial<Stored> | null;
+
+        return typeof input?.at === "string" && typeof input.count === "string"
+          ? { value: { at: new Date(input.at), count: BigInt(input.count) } }
+          : { issues: [{ message: "not a stored event" }] };
+      },
+      types: undefined as
+        | { readonly input: Stored; readonly output: Read }
+        | undefined,
+    },
+  };
+  const books = table({ id: int.auto, logs: many });
+  const logs = table({
+    id: int.auto,
+    book: one(books.logs),
+    history: jsonb(event).array,
+    drafts: jsonb(event).array.nullable,
+  });
+  const eventModel = schema({ books, logs });
+  let isolated: Awaited<ReturnType<typeof testDatabase<typeof eventModel>>>;
+
+  beforeAll(async () => {
+    isolated = await testDatabase({
+      url: databaseUrl!,
+      schema: eventModel,
+      prefix: "symmetria_events",
+      max: 1,
+    });
+  });
+
+  afterAll(async () => {
+    await isolated?.close();
+  });
+
+  test("an element by its index reads through the schema, a path inside it the stored JSON", async () => {
+    const { database } = isolated;
+    const first = { at: "2026-01-01T00:00:00Z", count: "7" };
+    const second = { at: "2026-02-01T00:00:00Z", count: "8" };
+    const read = (stored: Stored): Read => ({
+      at: new Date(stored.at),
+      count: BigInt(stored.count),
+    });
+
+    await database.books.insert({
+      logs: { create: [{ history: [first, second], drafts: null }] },
+    });
+
+    const [top] = await database.logs((log) => ({
+      item: log.history.path(0),
+      at: log.history.path(0, "at"),
+      inside: log.history.path(1).path("count"),
+      beyond: log.history.path(9),
+      draft: log.drafts.path(0),
+      fallback: coalesce(log.drafts.path(0), second),
+    }));
+    // The types say the same: a Date is read off the element without a cast.
+    const year: number | undefined = top!.item?.at.getUTCFullYear();
+
+    expect(top).toEqual({
+      item: read(first),
+      at: first.at,
+      inside: "8",
+      beyond: null,
+      draft: null,
+      fallback: read(second),
+    });
+    expect(year).toBe(2026);
+
+    // Through a CTE, its nested object and a collection's rows alike.
+    const kept = database
+      .logs((log) => ({
+        id: log.id,
+        history: log.history,
+        item: log.history.path(1),
+        box: { history: log.history },
+      }))
+      .cte("kept");
+
+    expect(
+      await kept((row) => ({
+        item: row.history.path(0),
+        at: row.history.path(0, "at"),
+        kept: row.item,
+        boxed: row.box.path("history", 1),
+        boxedAt: row.box.path("history", 1, "at"),
+      })),
+    ).toEqual([
+      {
+        item: read(first),
+        at: first.at,
+        kept: read(second),
+        boxed: read(second),
+        boxedAt: second.at,
+      },
+    ]);
+    expect(
+      await database.books((book) => {
+        const rows = book.logs((log) => ({ history: log.history }));
+
+        return {
+          item: rows.path(0, "history", 0),
+          at: rows.path(0, "history", 0, "at"),
+        };
+      }),
+    ).toEqual([{ item: read(first), at: first.at }]);
+    // The element compares as it is stored.
+    expect(
+      await database.logs((log) => ({ id: log.id }), {
+        where: (log) => log.history.path(1).is(second),
+      }),
+    ).toEqual([{ id: 1 }]);
   });
 });

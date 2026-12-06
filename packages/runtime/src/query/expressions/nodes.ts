@@ -58,6 +58,8 @@ export type ColumnTraits = {
   readonly stored?: unknown;
   readonly numeric?: "float" | "json" | "raw";
   readonly fields?: { readonly [name: string]: ColumnTraits };
+  /** The traits of one element of an array of `jsonb(schema)`. */
+  readonly element?: ColumnTraits;
 };
 export type FloatTraits = { readonly numeric: "float" };
 
@@ -131,8 +133,10 @@ export type ValueNode =
        */
       readonly readOnce?: true;
       /**
-       * `NULLIF(value, 'null'::jsonb)` around the operand in `parts[1]`, where
-       * earlier versions compared the operand bare. A shape and schema DDL
+       * A JSON null guard around the operand in `parts[1]`
+       * (`NULLIF(value, 'null'::jsonb)`, and the `COALESCE(…)` set() keeps a
+       * JSON null with), where earlier versions used the operand bare. A
+       * shape and schema DDL
        * render the operand alone, as those versions did, so page cursors they
        * issued stay valid and existing checks and indexes do not change.
        */

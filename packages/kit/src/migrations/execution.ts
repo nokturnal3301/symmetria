@@ -3,6 +3,7 @@
  * and wraps failures with SQLSTATE details.
  */
 import { setTimeout as delay } from "node:timers/promises";
+import { types } from "node:util";
 import { normalizeResult } from "symmetria/internal";
 import { sqlState, type QueryExecutor } from "symmetria";
 import type {
@@ -183,7 +184,7 @@ export class MigrationExecutionError extends Error {
     const detail = serverField(cause, "detail");
     const hint = serverField(cause, "hint");
     super(
-      `symmetria: migration "${migration}" failed (${direction}, statement ${statement}${state ? `, SQLSTATE ${state}` : ""}): ${cause instanceof Error ? cause.message : String(cause)}${detail ? `\nDETAIL: ${detail}` : ""}${hint ? `\nHINT: ${hint}` : ""}\n\nSQL:\n${sql}`,
+      `symmetria: migration "${migration}" failed (${direction}, statement ${statement}${state ? `, SQLSTATE ${state}` : ""}): ${reason(cause)}${detail ? `\nDETAIL: ${detail}` : ""}${hint ? `\nHINT: ${hint}` : ""}\n\nSQL:\n${sql}`,
       { cause },
     );
     this.name = "MigrationExecutionError";
@@ -214,8 +215,24 @@ export const addErrorNote = (error: unknown, note: string): void => {
     : `${error.message}\n${note}`;
 };
 
-const reason = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+/**
+ * What was thrown, as text. It never throws itself: a thrown value can be
+ * one without text (an object without a prototype, a message that fails when
+ * read), and the error being reported must not be lost to it.
+ */
+export const reason = (error: unknown): string => {
+  try {
+    // An error of any realm, as a listener defined in a `node:vm` context
+    // throws.
+    return String(
+      error instanceof Error || types.isNativeError(error)
+        ? error.message
+        : error,
+    );
+  } catch {
+    return "a value that cannot be shown as text";
+  }
+};
 
 export const executeSQL = async (
   executor: QueryExecutor,
@@ -239,6 +256,40 @@ export const applyStatements = async (
   /** Runs before each statement, such as to set the session's lock timeout for it. */
   prepare?: (statement: ParsedStatement) => Promise<void>,
 ): Promise<void> => {
+  /**
+   * Tells the listener, which is synchronous: what it throws reaches the
+   * caller of this function, and what it returns is neither awaited nor
+   * started. A promise it returns (an `async` listener) gets a handler
+   * (`rejected`, or one that drops the failure), so that it can never end the
+   * process as an unhandled rejection. The handler is attached with the
+   * built-in `then`, never the value's own: a Symmetria read is a promise
+   * whose `then` sends it, and a write or query is an object with such a
+   * `then`, and a listener that returns one has not asked for it to run.
+   * Returns whether the listener returned a promise.
+   */
+  const notify = (
+    event: MigrationEvent,
+    rejected: (error: unknown) => void = () => {},
+  ): boolean => {
+    const returned: unknown = options.onEvent?.(event);
+
+    try {
+      // A promise of any realm (a listener defined in a `node:vm` context),
+      // which `instanceof` would miss.
+      if (types.isPromise(returned)) {
+        Promise.prototype.then.call(returned, undefined, rejected);
+
+        return true;
+      }
+    } catch {
+      // A value that cannot even be looked at (a revoked proxy), or a
+      // promise that cannot take a handler (its `constructor` fails when
+      // read), is left as the listener made it.
+    }
+
+    return false;
+  };
+
   for (const [position, statement] of parseMigrationSQL(
     migration[direction],
   ).entries()) {
@@ -250,7 +301,7 @@ export const applyStatements = async (
       sql,
     };
     const started = performance.now();
-    options.onEvent?.({ ...event, type: "statement-start" });
+    notify({ ...event, type: "statement-start" });
 
     try {
       await prepare?.(statement);
@@ -264,16 +315,47 @@ export const applyStatements = async (
         sql,
         cause,
       );
-      options.onEvent?.({
-        ...event,
-        type: "statement-error",
-        durationMs: performance.now() - started,
-        ...(error.sqlState ? { sqlState: error.sqlState } : {}),
-      });
+      // The listener is told of a failure the run already ends with: what it
+      // throws here is added to that error, which stays the one the caller
+      // and the journal get. Before or after a statement, where nothing has
+      // failed, a listener that throws stops the run with its own error.
+      let leaving = false;
+      const failed = (thrown: unknown): void => {
+        if (!leaving) {
+          addErrorNote(
+            error,
+            `The onEvent listener threw when told of this failure: ${reason(thrown)}`,
+          );
+        }
+      };
+      let returned = false;
+
+      try {
+        returned = notify(
+          {
+            ...event,
+            type: "statement-error",
+            durationMs: performance.now() - started,
+            ...(error.sqlState ? { sqlState: error.sqlState } : {}),
+          },
+          failed,
+        );
+      } catch (thrown) {
+        failed(thrown);
+      }
+
+      // A promise the listener returned that has failed already is heard of
+      // within this turn; one that fails later is no longer noted.
+      if (returned) {
+        await Promise.resolve();
+      }
+
+      leaving = true;
+
       throw error;
     }
 
-    options.onEvent?.({
+    notify({
       ...event,
       type: "statement-end",
       durationMs: performance.now() - started,

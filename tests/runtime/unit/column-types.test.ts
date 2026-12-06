@@ -17,6 +17,10 @@ import {
   numeric,
   prepare,
   customType,
+  jsonb,
+  bigint,
+  bool,
+  sql,
 } from "../../../packages/runtime/src";
 import { codecFor } from "../../../packages/runtime/src/query/codecs";
 import { postgresArrayLiteral } from "../../../packages/runtime/src/query/compile/postgres/values";
@@ -143,6 +147,156 @@ test("binary values render as hex in array literals and defaults", () => {
       ?.default,
   ).toBe("'\\x0102'::bytea");
   expect(diffSchemas(saved, snapshot)).toMatchObject({ up: [], down: [] });
+});
+
+test("a null default of a non-nullable JSON column is JSON null, as a written null is", () => {
+  const notes = table({
+    id: int.auto,
+    settings: jsonb<{ theme: string } | null>().default(null),
+    draft: jsonb<{ theme: string }>().nullable.default(null),
+    label: text.nullable.default(null),
+  });
+  const model = schema({ notes });
+  const defaults = Object.fromEntries(
+    model
+      .$snapshot()
+      .tables[0]!.columns.map((column) => [column.name, column.default]),
+  );
+  const ddl = createSchemaSQL(model.$snapshot())
+    .map((statement) => statement.sql)
+    .join("\n");
+
+  // In a snapshot a null value is SQL NULL, so JSON null is written as SQL.
+  expect(defaults.settings).toEqual({ kind: "sql", sql: "E'null'::jsonb" });
+  expect(defaults.draft).toEqual({ kind: "value", value: null });
+  expect(defaults.label).toEqual({ kind: "value", value: null });
+  expect(ddl).toContain(`"settings" jsonb DEFAULT E'null'::jsonb NOT NULL`);
+  expect(ddl).toContain(`"draft" jsonb DEFAULT NULL,`);
+  expect(model.notes.insert({}).toSQL().sql).toEndWith("DEFAULT VALUES");
+
+  // A snapshot saved while the default was DEFAULT NULL gets the declared one.
+  const snapshot = migrationSnapshot(model.$snapshot());
+  const saved = structuredClone(snapshot);
+
+  saved.tables[0]!.columns.find(
+    (column) => column.name === "settings",
+  )!.default = "NULL";
+  expect(diffSchemas(saved, snapshot).up).toEqual([
+    `ALTER TABLE "notes" ALTER COLUMN "settings" SET DEFAULT E'null'::jsonb`,
+  ]);
+
+  // Declared before `.nullable`, the null is the nullable column's SQL NULL.
+  expect(
+    schema({
+      notes: table({ id: int.auto, settings: jsonb().default(null).nullable }),
+    }).$snapshot().tables[0]!.columns[1]!.default,
+  ).toEqual({ kind: "value", value: null });
+
+  // A jsonb(schema) checks the null as it checks a written one.
+  const strict = {
+    "~standard": {
+      version: 1 as const,
+      vendor: "test",
+      validate: (value: unknown) =>
+        value === null
+          ? { issues: [{ message: "an object is expected" }] }
+          : { value },
+    },
+  };
+
+  expect(() =>
+    schema({
+      notes: table({
+        id: int.auto,
+        settings: jsonb(strict).default(null as never),
+      }),
+    }),
+  ).toThrow(
+    'symmetria: the default of "notes.settings" is not a value the column takes (invalid jsonb value: an object is expected)',
+  );
+});
+
+test("a value default is checked as a write of the same value is", () => {
+  const declare = (column: unknown) => () =>
+    schema({ rows: table({ id: int.auto, value: column as typeof text }) });
+  const refused = (reason: string) =>
+    `symmetria: the default of "rows.value" is not a value the column takes (${reason}`;
+
+  // Past the types: what a write refuses is refused when the schema is built.
+  for (const [column, reason] of [
+    [text.default((() => "x") as never), "a function cannot be bound"],
+    [text.default(Symbol("x") as never), "a symbol cannot be bound"],
+    [
+      text.default(new Date(0) as never),
+      "the column is text and takes a string, received an object",
+    ],
+    [
+      text.default(null as never),
+      "the column is not nullable, so its default cannot be null",
+    ],
+    [
+      int.default(1.5),
+      "integer values are integers from -2147483648 to 2147483647, received 1.5",
+    ],
+    [int.default(2 ** 31), "integer values are integers"],
+    [smallint.default(40000), "smallint values are integers"],
+    [bigint.default(1.5 as never), "bigint columns accept bigint values"],
+    [
+      bool.default("yes" as never),
+      'boolean values are true or false, received "yes"',
+    ],
+    [numeric.default("abc" as never), "numeric values are decimal text"],
+    [date.default(5 as never), "date values are text"],
+    [
+      timestamptz.default(new Date(Number.NaN)),
+      "timestamptz values must be valid Dates",
+    ],
+    [bytea.default("abc" as never), "bytea columns accept Uint8Array values"],
+    [jsonb().default(Number.NaN), "a json or jsonb value cannot hold NaN"],
+    [jsonb().default((() => 1) as never), "a function cannot be bound"],
+    [int.array.default([1.5]), "integer values are integers"],
+    [int.array.default([1, null as never]), "integer[] columns cannot store"],
+  ] as const) {
+    expect(declare(column)).toThrow(refused(reason));
+  }
+
+  // What a write takes stays a default, as it was declared.
+  const kept = schema({
+    rows: table({
+      id: int.auto,
+      count: int.default("5" as never),
+      big: bigint.default(5 as never),
+      price: numeric.default("NaN"),
+      born: date.default("2024-02-29"),
+      at: timestamptz.default(new Date("2024-06-30T18:15:00.000Z")),
+      later: timestamptz.default("2024-06-30T18:15:00Z" as never),
+      content: bytea.default(Buffer.from([1, 2])),
+      meta: jsonb().default({ list: [1, null] }),
+      tags: text.array.default(["a"]),
+      label: text.nullable.default(null),
+      // Declared before `.nullable`: the column that results is nullable.
+      note: text.default(null as never).nullable,
+      made: timestamptz.default(sql`now()`),
+    }),
+  })
+    .$snapshot()
+    .tables[0]!.columns.map((column) => [column.name, column.default]);
+
+  expect(Object.fromEntries(kept)).toEqual({
+    id: { kind: "sql", sql: "identity" },
+    count: { kind: "value", value: "5" },
+    big: { kind: "value", value: 5 },
+    price: { kind: "value", value: "NaN" },
+    born: { kind: "value", value: "2024-02-29" },
+    at: { kind: "value", value: new Date("2024-06-30T18:15:00.000Z") },
+    later: { kind: "value", value: "2024-06-30T18:15:00Z" },
+    content: { kind: "value", value: Buffer.from([1, 2]) },
+    meta: { kind: "value", value: { list: [1, null] } },
+    tags: { kind: "value", value: ["a"] },
+    label: { kind: "value", value: null },
+    note: { kind: "value", value: null },
+    made: { kind: "sql", sql: "now()" },
+  });
 });
 
 test("type normalization treats time precision and aliases alike", () => {

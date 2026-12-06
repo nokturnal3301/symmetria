@@ -167,7 +167,19 @@ const valueKey = (text: string, sqlType: string): string | undefined => {
     // Elements of a box are apart by a semicolon; the other types' by a comma.
     const elements = arrayElements(text, sqlType === "box[]" ? ";" : ",");
 
-    return elements && JSON.stringify(elements);
+    // PostgreSQL prints the elements of a boolean array as `t` and `f`, and
+    // snapshots saved by earlier versions hold them so; the schema writes
+    // `true` and `false`.
+    return (
+      elements &&
+      JSON.stringify(
+        sqlType === "boolean[]"
+          ? elements.map((element) =>
+              element === "t" ? "true" : element === "f" ? "false" : element,
+            )
+          : elements,
+      )
+    );
   }
 
   if (sqlType === "json") {

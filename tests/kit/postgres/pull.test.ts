@@ -21,6 +21,7 @@ import {
   index,
   int,
   interval,
+  jsonb,
   many,
   numeric,
   one,
@@ -28,6 +29,7 @@ import {
   text,
   timestamp,
   timestamptz,
+  tsvector,
   uuid,
   varchar,
   time,
@@ -1377,6 +1379,118 @@ describe.skipIf(!url)("pull round trip", () => {
       });
     }));
 
+  test("conditions over json and jsonb columns stay SQL, and the rebuilt checks hold for the same rows", () =>
+    sandbox(async ({ driver, directory, namespace, run }) => {
+      await run(`CREATE TABLE events (
+        id integer PRIMARY KEY,
+        payload jsonb,
+        extra jsonb,
+        body json,
+        kept jsonb NOT NULL DEFAULT '{}',
+        tags jsonb[],
+        note text,
+        CONSTRAINT events_payload_check CHECK (payload IS NOT NULL),
+        CONSTRAINT events_extra_check CHECK (extra IS NULL OR note IS NOT NULL),
+        CONSTRAINT events_body_check CHECK (body IS DISTINCT FROM NULL),
+        CONSTRAINT events_kept_check CHECK (kept IS NOT NULL),
+        CONSTRAINT events_differ_check CHECK (payload <> kept),
+        CONSTRAINT events_same_check CHECK (NOT (extra IS DISTINCT FROM extra)),
+        CONSTRAINT events_among_check CHECK (payload NOT IN (extra, kept)),
+        CONSTRAINT events_equal_check CHECK (kept = kept),
+        CONSTRAINT events_tags_check CHECK (tags IS NOT NULL),
+        CONSTRAINT events_note_check CHECK (note <> '')
+      )`);
+      await run(
+        "CREATE INDEX events_with_payload_idx ON events (id) WHERE payload IS NOT NULL",
+      );
+
+      const pulled = await pullSchema({
+        execute: driver.execute,
+        module: runtime,
+      });
+
+      for (const line of [
+        // is(null) and isNot(null) read JSON null as NULL: another condition.
+        "payload: sql<boolean>`(${events.payload} IS NOT NULL)`,",
+        "extra: sql<boolean>`((${events.extra} IS NULL) OR (${events.note} IS NOT NULL))`,",
+        "body: sql<boolean>`(${events.body} IS NOT NULL)`,",
+        "kept: sql<boolean>`(${events.kept} IS NOT NULL)`,",
+        "differ: sql<boolean>`(${events.payload} <> ${events.kept})`,",
+        "same: sql<boolean>`(NOT (${events.extra} IS DISTINCT FROM ${events.extra}))`,",
+        "among: sql<boolean>`((${events.payload} <> ${events.extra}) AND (${events.payload} <> ${events.kept}))`,",
+        "equal: sql<boolean>`(${events.kept} = ${events.kept})`,",
+        "withPayload: index(events.id).where(sql<boolean>`${events.payload} IS NOT NULL`),",
+        // An array of jsonb is no JSON value, and other types are as before.
+        "tags: events.tags.isNot(null),",
+        'note: events.note.isNot(""),',
+      ]) {
+        expect(pulled.source).toContain(line);
+      }
+
+      const path = join(directory, "events.ts");
+      await writeFile(path, pulled.source);
+      const { appSchema } = await import(pathToFileURL(path).href);
+      expect(
+        await detectDrift({
+          execute: driver.execute,
+          snapshot: appSchema.$snapshot(),
+        }),
+      ).toEqual([]);
+
+      await rebuilt(namespace, appSchema, async (second) => {
+        for (const [row, expected] of [
+          ["(1, '{}', NULL, '{}', '[]', '{}', NULL)", "accepted"],
+          // A stored JSON null is a value: the original takes it where it
+          // asks for one, and refuses it where it asks for NULL.
+          ["(2, 'null', NULL, 'null', '[]', '{}', NULL)", "accepted"],
+          [
+            "(3, '{}', 'null', '{}', '[]', '{}', NULL)",
+            "violates check constraint",
+          ],
+          ["(4, '{}', 'null', '{}', '[]', '{}', 'x')", "accepted"],
+          [
+            "(5, NULL, NULL, '{}', '[]', '{}', NULL)",
+            "violates check constraint",
+          ],
+          [
+            "(6, '{}', NULL, '{}', '{}', '{}', NULL)",
+            "violates check constraint",
+          ],
+        ] as const) {
+          const insert = `INSERT INTO events (id, payload, extra, body, kept, tags, note) VALUES ${row}`;
+
+          expect([row, await outcome(run, insert)]).toEqual([row, expected]);
+          expect([row, await outcome(second, insert)]).toEqual([row, expected]);
+        }
+      });
+
+      // A domain over jsonb is read as JSON too, through its `base`.
+      await run("CREATE DOMAIN document AS jsonb");
+      await run(
+        "CREATE TABLE papers (id integer PRIMARY KEY, doc document, CONSTRAINT papers_doc_check CHECK (doc IS NOT NULL))",
+      );
+
+      const again = await pullSchema({
+        execute: driver.execute,
+        module: runtime,
+      });
+
+      expect(again.source).toContain(
+        "doc: sql<boolean>`(${papers.doc} IS NOT NULL)`,",
+      );
+
+      await writeFile(join(directory, "papers.ts"), again.source);
+      const papers = await import(
+        pathToFileURL(join(directory, "papers.ts")).href
+      );
+      expect(
+        await detectDrift({
+          execute: driver.execute,
+          snapshot: papers.appSchema.$snapshot(),
+        }),
+      ).toEqual([]);
+    }));
+
   test("ignoreTables leaves tables out of pull; foreign keys to them stay columns", () =>
     sandbox(async ({ directory, address, driver, run }) => {
       await run(`CREATE TYPE legacy_state AS ENUM ('on', 'off')`);
@@ -1553,6 +1667,174 @@ describe.skipIf(!url)("pull round trip", () => {
       );
       expect(pulled.warnings).toEqual([]);
       expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
+      expect(
+        await detectDrift({ execute: context.driver.execute, snapshot }),
+      ).toEqual([]);
+    }));
+
+  test("a full-text search over uuid, numeric, inet, time, char and domain columns pulls back as its declaration", () =>
+    sandbox(async (context) => {
+      for (const statement of [
+        "CREATE DOMAIN nickname AS varchar(20)",
+        "CREATE DOMAIN address AS inet",
+        "CREATE DOMAIN tag AS char(4)",
+      ]) {
+        await context.run(statement);
+      }
+
+      const strings = {
+        encode: (value: string): unknown => value,
+        decode: (value: unknown): string => value as string,
+      };
+      const declared = schema({
+        notes: table({
+          id: int.auto,
+          title: text,
+          label: varchar(40).nullable,
+          code: uuid.nullable,
+          price: numeric(10, 2).nullable,
+          address: inet.nullable,
+          at: time.nullable,
+          fixed: customType<string>("char(5)", strings).nullable,
+          mac: customType<string>("macaddr", strings).nullable,
+          nick: customType<string>("nickname", { base: "varchar(20)" })
+            .nullable,
+          host: customType<string>("address", { base: "inet" }).nullable,
+          tag: customType<string>("tag", strings).nullable,
+          lexemes: tsvector.nullable,
+        }).search((note) => ({
+          // One search per type, so each stored document is read by itself.
+          byLabel: { words: fullText(note.label) },
+          byCode: { words: fullText(note.code) },
+          byPrice: { words: fullText(note.price) },
+          byAddress: { words: fullText(note.address) },
+          byAt: { words: fullText(note.at) },
+          byFixed: { words: fullText(note.fixed) },
+          byMac: { words: fullText(note.mac) },
+          byNick: { words: fullText(note.nick) },
+          byHost: { words: fullText(note.host) },
+          byTag: { words: fullText(note.tag) },
+          about: {
+            words: fullText(
+              {
+                A: [note.title, note.lexemes],
+                B: [note.code, note.address],
+                D: [note.price, note.nick],
+              },
+              { language: "english" },
+            ),
+          },
+        })),
+      });
+      const { pulled, tables, snapshot } = await roundTrip(
+        context,
+        declared,
+        "typed-search",
+      );
+
+      for (const line of [
+        "byLabel: { words: fullText(notes.label) },",
+        "byCode: { words: fullText(notes.code) },",
+        "byPrice: { words: fullText(notes.price) },",
+        "byAddress: { words: fullText(notes.address) },",
+        "byAt: { words: fullText(notes.at) },",
+        "byFixed: { words: fullText(notes.fixed) },",
+        "byMac: { words: fullText(notes.mac) },",
+        "byNick: { words: fullText(notes.nick) },",
+        "byHost: { words: fullText(notes.host) },",
+        "byTag: { words: fullText(notes.tag) },",
+        'about: { words: fullText({ A: [notes.title, notes.lexemes], B: [notes.code, notes.address], D: [notes.price, notes.nick] }, { language: "english" }) },',
+      ]) {
+        expect(pulled.source).toContain(line);
+      }
+
+      // Only the columns without a builder are listed, no generated column.
+      expect(pulled.warnings.map((warning) => warning.column)).toEqual([
+        "fixed",
+        "mac",
+        "nick",
+        "host",
+        "tag",
+      ]);
+      expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
+      expect(diffSchemas(tables, declared.$snapshot()).up).toEqual([]);
+      expect(
+        await detectDrift({ execute: context.driver.execute, snapshot }),
+      ).toEqual([]);
+      expect(await typeErrors({ "typed-search.ts": pulled.source })).toBe("");
+    }));
+
+  test("a full-text search over numbers, booleans, bytes and JSON pulls back as its declaration", () =>
+    sandbox(async (context) => {
+      await context.run("CREATE DOMAIN document AS jsonb");
+
+      const values = {
+        encode: (value: unknown): unknown => value,
+        decode: (value: unknown): unknown => value,
+      };
+      const declared = schema({
+        figures: table({
+          id: int.auto,
+          title: text,
+          count: int,
+          big: bigint.nullable,
+          ratio: doublePrecision.nullable,
+          flag: bool.nullable,
+          bytes: customType<unknown>("bytea", values).nullable,
+          data: jsonb<unknown>().nullable,
+          kept: jsonb<unknown>(),
+          raw: customType<unknown>("json", values).nullable,
+          doc: customType<unknown>("document", { base: "jsonb" }).nullable,
+        }).search((figure) => {
+          // fullText() reads these types too; its parameter is typed for text.
+          const part = (column: unknown) => column as typeof figure.title;
+
+          return {
+            byCount: { words: fullText(part(figure.count)) },
+            byBig: { words: fullText(part(figure.big)) },
+            byRatio: { words: fullText(part(figure.ratio)) },
+            byFlag: { words: fullText(part(figure.flag)) },
+            byBytes: { words: fullText(part(figure.bytes)) },
+            byData: { words: fullText(part(figure.data)) },
+            byKept: { words: fullText(part(figure.kept)) },
+            byRaw: { words: fullText(part(figure.raw)) },
+            byDoc: { words: fullText(part(figure.doc)) },
+            about: {
+              words: fullText({
+                A: figure.title,
+                C: [part(figure.data), part(figure.count)],
+              }),
+            },
+          };
+        }),
+      });
+      const { pulled, tables, snapshot } = await roundTrip(
+        context,
+        declared,
+        "value-search",
+      );
+
+      for (const line of [
+        "byCount: { words: fullText(figures.count) },",
+        "byBig: { words: fullText(figures.big) },",
+        "byRatio: { words: fullText(figures.ratio) },",
+        "byFlag: { words: fullText(figures.flag) },",
+        "byBytes: { words: fullText(figures.bytes) },",
+        "byData: { words: fullText(figures.data) },",
+        "byKept: { words: fullText(figures.kept) },",
+        "byRaw: { words: fullText(figures.raw) },",
+        "byDoc: { words: fullText(figures.doc) },",
+        "about: { words: fullText({ A: figures.title, C: [figures.data, figures.count] }) },",
+      ]) {
+        expect(pulled.source).toContain(line);
+      }
+
+      expect(pulled.warnings.map((warning) => warning.column)).toEqual([
+        "raw",
+        "doc",
+      ]);
+      expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
+      expect(diffSchemas(tables, declared.$snapshot()).up).toEqual([]);
       expect(
         await detectDrift({ execute: context.driver.execute, snapshot }),
       ).toEqual([]);
@@ -1753,6 +2035,83 @@ describe.skipIf(!url)("pull round trip", () => {
           .map((warning) => warning.table)
           .sort(),
       ).toEqual(["notes", "posts"]);
+      // The plain column that stands for the document would replace it.
+      expect(
+        pulled.warnings.find((warning) => warning.table === "notes")?.message,
+      ).toBe(
+        '"notes.about_words" is a generated column; the schema declares a plain column, so a migration from this module would drop the stored documents and add an empty column that nothing fills',
+      );
+      expect(pulled.source).toContain(
+        "aboutWords: tsvector.nullable, // pull: generated column; the expression is not declared: a migration from this module would rebuild the column empty",
+      );
+    }));
+
+  test("a stored document in another spelling than fullText() writes stays a column: a search would drift at once", () =>
+    sandbox(async ({ driver, directory, run }) => {
+      const part = (value: string, weight: string) =>
+        `setweight(to_tsvector('simple', ${value}), '${weight}')`;
+      // The same words, stored as other expressions than fullText() writes
+      // for these columns; `drift` compares the expression PostgreSQL prints.
+      const documents = {
+        cast_words: part("coalesce((title)::varchar, '')", "A"),
+        text_words: part("coalesce((code)::text, '')", "A"),
+        right_words: `${part("coalesce(title, '')", "A")} || (${part("coalesce(body, '')", "B")} || ${part("coalesce(code, '')", "C")})`,
+        // As fullText() writes it.
+        about_words: `${part("coalesce(title, '')", "A")} || ${part("coalesce(body, '')", "B")} || ${part("coalesce(code, '')", "C")}`,
+      };
+
+      await run(
+        `CREATE TABLE notes (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title text, body text, code varchar(20), ${Object.entries(
+          documents,
+        )
+          .map(
+            ([name, expression]) =>
+              `${name} tsvector GENERATED ALWAYS AS (${expression}) STORED`,
+          )
+          .join(", ")})`,
+      );
+
+      for (const name of Object.keys(documents)) {
+        await run(
+          `CREATE INDEX notes_${name}_idx ON notes USING gin (${name})`,
+        );
+      }
+
+      const pulled = await pullSchema({
+        execute: driver.execute,
+        module: runtime,
+        searchModule: resolve("packages/runtime/src/entries/search.ts"),
+      });
+
+      expect(pulled.source).toContain(
+        "about: { words: fullText({ A: notes.title, B: notes.body, C: notes.code }) },",
+      );
+      expect(pulled.source.match(/fullText\(/g)).toHaveLength(1);
+      expect(
+        pulled.warnings
+          .filter((warning) => warning.code === "generated-column")
+          .map((warning) => warning.column),
+      ).toEqual(["cast_words", "text_words", "right_words"]);
+
+      // What is declared as a search is the stored expression itself: the
+      // only drift is the three columns the warnings announced.
+      const path = join(directory, "spellings.ts");
+      await writeFile(path, pulled.source);
+      const { appSchema } = await import(pathToFileURL(path).href);
+      expect(
+        (
+          await detectDrift({
+            execute: driver.execute,
+            snapshot: appSchema.$snapshot(),
+          })
+        )
+          .map((finding) => `${finding.kind} ${finding.column}`)
+          .sort(),
+      ).toEqual([
+        "default-mismatch cast_words",
+        "default-mismatch right_words",
+        "default-mismatch text_words",
+      ]);
     }));
 
   test("UNLOGGED tables and identity sequence options are reported", () =>

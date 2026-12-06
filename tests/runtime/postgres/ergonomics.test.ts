@@ -120,6 +120,45 @@ describe.skipIf(!url)("ergonomic query and mutation APIs", () => {
       expect(await db.users.byId(hidden.id).delete().returning(card)).toEqual([
         { id: hidden.id, label: "HIDDEN" },
       ]);
+
+      // A shape's `row` tool is the written row's own columns, as in a query.
+      const plus = model.users.shape((user, { row, sql }) => ({
+        ...row,
+        label: sql.of(text)`upper(${user.name})`,
+      }));
+      const whole = model.users.shape((_user, { row }) => ({ ...row }));
+      const eve = await db.users
+        .insert({
+          tenant: 3,
+          name: "Eve",
+          email: "eve",
+          posts: {
+            create: [
+              { title: "only", views: 1n, createdAt: new Date("2026-03-01Z") },
+            ],
+          },
+        })
+        .returning(plus);
+
+      expect(eve).toEqual({
+        id: eve.id,
+        tenant: 3,
+        name: "Eve",
+        email: "eve",
+        label: "EVE",
+      });
+      expect(await db.users(plus, { where: { id: eve.id } })).toEqual([eve]);
+      expect(
+        await db.users
+          .insert({ tenant: 3, name: "Flo", email: "flo" })
+          .returning(whole),
+      ).toEqual({ id: eve.id + 1, tenant: 3, name: "Flo", email: "flo" });
+      expect(
+        await db.users.byId(eve.id).update({ name: "Eva" }).returning(plus),
+      ).toEqual([{ ...eve, name: "Eva", label: "EVA" }]);
+      expect(await db.users.by.email("flo").delete().returning(whole)).toEqual([
+        { id: eve.id + 1, tenant: 3, name: "Flo", email: "flo" },
+      ]);
     } finally {
       await fixture.close();
     }

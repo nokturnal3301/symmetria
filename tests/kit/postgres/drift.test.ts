@@ -472,6 +472,38 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
     }
   });
 
+  test("a nullable column declared with default(null) has no drift: PostgreSQL stores no DEFAULT NULL", async () => {
+    const model = schema({
+      items: table({
+        id: int.auto,
+        note: text.nullable.default(null),
+        active: bool.nullable.default(null),
+        kept: text.nullable.default("x"),
+      }),
+    });
+    const fixture = await testDatabase({ url: databaseUrl!, schema: model });
+    const drift = () =>
+      detectDrift({
+        execute: fixture.driver.execute,
+        snapshot: model.$snapshot(),
+        schemaName: fixture.namespace,
+      });
+
+    try {
+      expect(await drift()).toEqual([]);
+      // A default the database really lacks is still reported.
+      await fixture.driver.execute({
+        sql: `ALTER TABLE "items" ALTER COLUMN "kept" DROP DEFAULT`,
+        parameters: [],
+      });
+      expect((await drift()).map((finding) => finding.kind)).toEqual([
+        "default-mismatch",
+      ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("DEFAULT CURRENT_TIMESTAMP is .now, and another default is still drift", async () => {
     const model = schema({
       events: { id: int.auto, at: timestamptz.now, later: timestamptz.now },

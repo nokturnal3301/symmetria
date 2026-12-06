@@ -22,6 +22,7 @@ import {
   interval,
   jsonb,
   not,
+  or,
   sql,
 } from "../../../packages/runtime/src";
 import { postgres as pg } from "../../../packages/runtime/src/entries/pg";
@@ -409,6 +410,165 @@ describe.skipIf(!databaseUrl)(
       );
       expect(await ids(sized({ size: null }))).toEqual([1, 2]);
       expect(await ids(sized({ size: 3 }))).toEqual([3]);
+    });
+
+    test("a parameter compared with a literal or with another parameter is compared as its type, not as text", async () => {
+      // With no column beside them the two values had no type, and
+      // PostgreSQL compared them as text: 100 below 20, 1.0 unlike 1.00.
+      // One helper for every type: the columns differ, the answer is read.
+      const holds = (parameters: any, values: any, condition: any) =>
+        prepare(parameters, (p) =>
+          database.things((thing) => ({ id: thing.id }), {
+            where: () => condition(p),
+          }),
+        ).exists(values);
+      type P = any;
+
+      for (const [parameters, values, condition, expected] of [
+        [{ n: int }, { n: 100 }, (p: P) => p.n.below(20), false],
+        [{ n: int }, { n: 9 }, (p: P) => p.n.below(10), true],
+        [
+          { n: int, m: int },
+          { n: 9, m: 10 },
+          (p: P) => p.n.atLeast(p.m),
+          false,
+        ],
+        [{ n: int }, { n: -1 }, (p: P) => p.n.atMost(1), true],
+        [{ n: int }, { n: 100 }, (p: P) => p.n.between(20, 200), true],
+        [{ n: int }, { n: 100 }, (p: P) => p.n.in([20, 100.0]), true],
+        [
+          { n: bigint },
+          { n: 9007199254740993n },
+          (p: P) => p.n.above(9007199254740992n),
+          true,
+        ],
+        [{ n: bigint }, { n: 100n }, (p: P) => p.n.below(20n), false],
+        [{ n: numeric(10, 2) }, { n: "1.0" }, (p: P) => p.n.is("1.00"), true],
+        [
+          { n: numeric(10, 2) },
+          { n: "1e3" },
+          (p: P) => p.n.isNot("1000"),
+          false,
+        ],
+        [{ n: numeric(10, 2) }, { n: "100" }, (p: P) => p.n.below("20"), false],
+        // The scale of the declared type is not applied to the values.
+        [
+          { n: numeric(10, 2) },
+          { n: "1.001" },
+          (p: P) => p.n.is("1.002"),
+          false,
+        ],
+        [
+          { n: numeric(10, 2) },
+          { n: "1.0" },
+          (p: P) => p.n.notIn(["1.00"]),
+          false,
+        ],
+        [{ n: doublePrecision }, { n: 100 }, (p: P) => p.n.below(20), false],
+        [{ n: real }, { n: 100 }, (p: P) => p.n.below(20), false],
+        [
+          { id: uuid },
+          { id: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" },
+          (p: P) => p.id.is("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"),
+          true,
+        ],
+        [
+          { a: inet },
+          { a: "10.0.0.2" },
+          (p: P) => p.a.below("10.0.0.10"),
+          true,
+        ],
+        [
+          { a: interval },
+          { a: "2 days" },
+          (p: P) => p.a.below("10 days"),
+          true,
+        ],
+        [{ a: interval }, { a: "1 day" }, (p: P) => p.a.is("24 hours"), true],
+        [
+          { at: timestamptz },
+          { at: new Date("2026-01-01T00:00:00Z") },
+          (p: P) => p.at.isDistinctFrom(new Date("2026-01-01T00:00:00Z")),
+          false,
+        ],
+        // A parameter that may be null, bound to a value and to null.
+        [
+          { n: int, m: int.nullable },
+          { n: 5, m: 5 },
+          (p: P) => p.n.is(p.m),
+          true,
+        ],
+        [
+          { n: int, m: int.nullable },
+          { n: 5, m: null },
+          (p: P) => p.n.is(p.m),
+          false,
+        ],
+        [
+          { n: int, m: int.nullable },
+          { n: 5, m: null },
+          (p: P) => p.n.isNot(p.m),
+          true,
+        ],
+        // A text or an enum compared with one that may be null used to
+        // fail with "could not determine data type of parameter".
+        [
+          { t: text, u: text.nullable },
+          { t: "a", u: "a" },
+          (p: P) => p.t.is(p.u),
+          true,
+        ],
+        [
+          { t: text, u: text.nullable },
+          { t: "a", u: null },
+          (p: P) => p.t.is(p.u),
+          false,
+        ],
+        [
+          { t: text, u: text.nullable },
+          { t: "a", u: null },
+          (p: P) => p.t.isNot(p.u),
+          true,
+        ],
+        [
+          { t: varchar(5), u: varchar(5).nullable },
+          { t: "abc", u: "abd" },
+          (p: P) => p.t.isNot(p.u),
+          true,
+        ],
+        [
+          { s: stage, u: stage.nullable },
+          { s: "draft", u: null },
+          (p: P) => p.s.isNot(p.u),
+          true,
+        ],
+        [
+          { s: stage, u: stage.nullable },
+          { s: "draft", u: "draft" },
+          (p: P) => p.s.isNot(p.u),
+          false,
+        ],
+        // Under not() and beside another condition.
+        [{ n: int }, { n: 100 }, (p: P) => not(p.n.below(20)), true],
+        // Texts are compared as texts, as before.
+        [{ t: text }, { t: "100" }, (p: P) => p.t.below("20"), true],
+        [{ t: varchar(5) }, { t: "abc" }, (p: P) => p.t.is("abc"), true],
+      ] as const) {
+        expect(await holds(parameters, values, condition)).toBe(expected);
+      }
+
+      // The write the wrong answer made dangerous: 100 is not below 20, so
+      // no row is changed.
+      const write = prepare({ n: int, id: int }, (p) =>
+        database.things
+          .update({ note: "changed" })
+          .where((thing) => or(p.n.below(20), thing.id.is(p.id))),
+      );
+
+      expect(await write({ n: 100, id: -1 })).toEqual({ affectedRows: 0 });
+      expect(
+        await database.things({ where: { note: "changed" } }).count(),
+      ).toBe(0);
     });
 
     test("a prepared numeric or bigint parameter reads the same inside a nested result as at the top level", async () => {

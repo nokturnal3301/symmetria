@@ -130,18 +130,21 @@ test("dateTrunc() rejects unknown units, other types and zones a value has no us
   ).toThrow("symmetria: dateTrunc() timeZone must be a zone name");
 });
 
-test("set() compiles jsonb_set with bound keys and the value as JSON text", () => {
+test("set() compiles jsonb_set with bound keys and the value as JSON text", async () => {
+  // A document that is JSON null is read as NULL inside jsonb_set(), which
+  // fails on a scalar, and comes back as it is, as SQL NULL does.
   expect(
     model.users
       .update(({ settings }) => ({ settings: settings.set("theme", "dark") }))
       .where((user) => user.id.is(1))
       .toSQL(),
   ).toEqual({
-    sql: `UPDATE "users" AS "users" SET "settings" = jsonb_set("users"."settings", ARRAY[$1::text], $2::text::jsonb, true)\nWHERE "users"."id" = $3`,
+    sql: `UPDATE "users" AS "users" SET "settings" = COALESCE(jsonb_set(NULLIF("users"."settings", 'null'::jsonb), ARRAY[$1::text], $2::text::jsonb, true), "users"."settings")\nWHERE "users"."id" = $3`,
     parameters: ["theme", '"dark"', 1],
   });
 
-  // Paths, array positions, chained calls, JSON null and objects.
+  // Paths, array positions, chained calls, JSON null and objects. A chain
+  // reads the document twice, however long it is.
   expect(
     model.users
       .update(({ settings }) => ({
@@ -155,7 +158,7 @@ test("set() compiles jsonb_set with bound keys and the value as JSON text", () =
       .returning((user) => ({ settings: user.settings }))
       .toSQL(),
   ).toEqual({
-    sql: `UPDATE "users" AS "users" SET "settings" = jsonb_set((jsonb_set((jsonb_set((jsonb_set("users"."settings", ARRAY[$1::text, $2::text], $3::text::jsonb, true)), ARRAY[$4::text, $5::text], $6::text::jsonb, true)), ARRAY[$7::text], ('null'::jsonb), true)), ARRAY[$8::text], $9::text::jsonb, true)\nWHERE "users"."id" = $10\nRETURNING "users"."settings" AS "settings"`,
+    sql: `UPDATE "users" AS "users" SET "settings" = COALESCE(jsonb_set((jsonb_set((jsonb_set((jsonb_set(NULLIF("users"."settings", 'null'::jsonb), ARRAY[$1::text, $2::text], $3::text::jsonb, true)), ARRAY[$4::text, $5::text], $6::text::jsonb, true)), ARRAY[$7::text], ('null'::jsonb), true)), ARRAY[$8::text], $9::text::jsonb, true), "users"."settings")\nWHERE "users"."id" = $10\nRETURNING "users"."settings" AS "settings"`,
     parameters: [
       "notifications",
       "email",
@@ -180,7 +183,7 @@ test("set() compiles jsonb_set with bound keys and the value as JSON text", () =
       .all()
       .toSQL(),
   ).toEqual({
-    sql: `UPDATE "users" AS "users" SET "settings" = jsonb_set("users"."settings", ARRAY[$1::text], COALESCE(to_jsonb("users"."name"), 'null'::jsonb), true), "draft" = jsonb_set("users"."draft", ARRAY[$2::text], COALESCE(to_jsonb((((((COALESCE(NULLIF(("users"."draft" #> ARRAY[$3::text]), 'null'::jsonb), $4::text::jsonb) #>> '{}')))::double precision) + $5::text::double precision)), 'null'::jsonb), true)`,
+    sql: `UPDATE "users" AS "users" SET "settings" = COALESCE(jsonb_set(NULLIF("users"."settings", 'null'::jsonb), ARRAY[$1::text], COALESCE(to_jsonb("users"."name"), 'null'::jsonb), true), "users"."settings"), "draft" = COALESCE(jsonb_set(NULLIF("users"."draft", 'null'::jsonb), ARRAY[$2::text], COALESCE(to_jsonb((((((COALESCE(NULLIF(("users"."draft" #> ARRAY[$3::text]), 'null'::jsonb), $4::text::jsonb) #>> '{}')))::double precision) + $5::text::double precision)), 'null'::jsonb), true), "users"."draft")`,
     parameters: ["note", "step", "step", "0", 1],
   });
 
@@ -193,7 +196,7 @@ test("set() compiles jsonb_set with bound keys and the value as JSON text", () =
       .where((user) => user.id.is(parameters.id)),
   );
   expect(rename.toSQL({ id: 7, note: 'say "hi"' })).toEqual({
-    sql: `UPDATE "users" AS "users" SET "settings" = jsonb_set("users"."settings", ARRAY[$1::text], COALESCE($2::text::jsonb, 'null'::jsonb), true)\nWHERE "users"."id" = $3`,
+    sql: `UPDATE "users" AS "users" SET "settings" = COALESCE(jsonb_set(NULLIF("users"."settings", 'null'::jsonb), ARRAY[$1::text], COALESCE($2::text::jsonb, 'null'::jsonb), true), "users"."settings")\nWHERE "users"."id" = $3`,
     parameters: ["note", '"say \\"hi\\""', 7],
   });
 
@@ -203,7 +206,47 @@ test("set() compiles jsonb_set with bound keys and the value as JSON text", () =
       .users((user) => ({ preview: user.settings.set("theme", "light") }))
       .toSQL().sql,
   ).toBe(
-    `SELECT jsonb_set("users"."settings", ARRAY[$1::text], $2::text::jsonb, true) AS "preview"\nFROM "users" AS "users"`,
+    `SELECT COALESCE(jsonb_set(NULLIF("users"."settings", 'null'::jsonb), ARRAY[$1::text], $2::text::jsonb, true), "users"."settings") AS "preview"\nFROM "users" AS "users"`,
+  );
+
+  // A document made by coalesce() is read twice, too.
+  expect(
+    model
+      .users((user) => ({
+        next: coalesce(user.draft, { step: 0 }).set("step", 1),
+      }))
+      .toSQL(),
+  ).toEqual({
+    sql: `SELECT COALESCE(jsonb_set(NULLIF(COALESCE(NULLIF("users"."draft", 'null'::jsonb), $1::text::jsonb), 'null'::jsonb), ARRAY[$2::text], $3::text::jsonb, true), COALESCE(NULLIF("users"."draft", 'null'::jsonb), $4::text::jsonb)) AS "next"\nFROM "users" AS "users"`,
+    parameters: ['{"step":0}', "step", "1", '{"step":0}'],
+  });
+
+  // The cursor 3.7.1 issued for a page that selects a set(): its fingerprint
+  // is the SQL of the query's shape, which keeps the bare jsonb_set().
+  const paged = schema(
+    { users: { id: int, settings: jsonb<Settings>() } },
+    {
+      executor: async () =>
+        [1, 2, 3].map((id) => ({ id, __symmetria_cursor_0: id })),
+    },
+  );
+
+  expect(
+    String(
+      (
+        await paged
+          .users(
+            (user) => ({
+              id: user.id,
+              preview: user.settings.set("theme", "light").set("note", null),
+            }),
+            { orderBy: (user) => user.id.asc },
+          )
+          .page({ size: 2 })
+      ).nextCursor,
+    ),
+  ).toBe(
+    "eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6IjY4ZDc4MGY0Yzg3ZDVjYjc5MjUzYzA2YWMwOTBjMjI1NzJiZDQ0ODRhYzBjZjVmYTEyOTFkNWZhZTQ1MmZkNjciLCJ2YWx1ZXMiOlsyXX0",
   );
 });
 

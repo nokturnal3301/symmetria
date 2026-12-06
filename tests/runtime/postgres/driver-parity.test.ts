@@ -772,6 +772,92 @@ describe.skipIf(!url)("named prepared statements on node-postgres", () => {
       }
     },
   );
+
+  // node-postgres stops waiting for a statement after `query_timeout`; the
+  // statement stays with the server, and what is sent after it waits behind it.
+  for (const prepare of [true, false]) {
+    test.skipIf(transactionPooling)(
+      `with query_timeout, a nested transaction whose rollback could not be sent fails the transaction around it (prepare: ${prepare})`,
+      async () => {
+        const logs = schema({ logs: { id: int.auto, message: text } });
+        const fixture = await testDatabase({
+          url: url!,
+          schema: logs,
+          driver: pg,
+          max: 2,
+          prefix: "symmetria_prepared",
+        });
+        const impatient = pg({
+          url: `${url!}${url!.includes("?") ? "&" : "?"}options=${encodeURIComponent(`-c search_path=${fixture.namespace}`)}`,
+          max: 1,
+          prepare,
+          query_timeout: 500,
+        });
+        const database = createDatabase({ schema: logs, driver: impatient });
+        // What every other connection sees.
+        const stored = async () =>
+          (
+            await fixture.database.logs((log) => ({ message: log.message }))
+          ).map((row) => row.message);
+        // Held by another session until the test lets go of it.
+        const lock = Math.floor(Math.random() * 2 ** 31);
+
+        try {
+          const { nested, outer } = await fixture.driver.session(
+            async (holder) => {
+              await rows(holder, "SELECT pg_advisory_lock($1)", [lock]);
+
+              let nested: unknown;
+              const outer = await database
+                .$transaction(async (tx) => {
+                  await tx.logs.insert({ message: "outer" });
+                  // Caught, as after any failed nested transaction.
+                  nested = await tx
+                    .$transaction(async (step) => {
+                      await step.logs.insert({ message: "nested, first" });
+                      // Waits for the lock, past its own time and that of
+                      // the rollback to the savepoint, which waits behind
+                      // it and is never sent.
+                      await step.logs(
+                        () => ({
+                          waited: sql<string>`pg_advisory_xact_lock(${lock})::text`,
+                        }),
+                        { limit: 1 },
+                      );
+                      await step.logs.insert({ message: "nested, last" });
+                    })
+                    .catch((error: unknown) => error);
+
+                  // The statement ends now, so what the transaction sends
+                  // last reaches the server: a COMMIT would keep the
+                  // nested transaction's first row.
+                  await rows(holder, "SELECT pg_advisory_unlock($1)", [lock]);
+
+                  return "committed";
+                })
+                .catch((error: unknown) => error);
+
+              return { nested, outer };
+            },
+          );
+
+          expect(nested).toMatchObject({
+            message: "Query read timeout",
+            cause: { message: "Query read timeout" },
+          });
+          expect(outer).toBe(nested);
+          expect(await stored()).toEqual([]);
+
+          // The pool goes on with a new connection.
+          await database.logs.insert({ message: "next" });
+          expect(await stored()).toEqual(["next"]);
+        } finally {
+          await impatient.close();
+          await fixture.close();
+        }
+      },
+    );
+  }
 });
 
 // A pooler in transaction mode refuses start-up parameters it does not know.

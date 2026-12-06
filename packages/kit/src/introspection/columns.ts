@@ -1,9 +1,10 @@
-import { sqlKey } from "symmetria";
+import { customType, schema, sqlKey, table as declareTable } from "symmetria";
+import { fullText, type SearchParts } from "symmetria/search";
 import { normalizeSqlType } from "../migrations/drift";
-import { expressionKey } from "../migrations/expressions";
 import {
   conventionalNames,
   isReservedColumnKey,
+  quoteSql,
   quoteString,
   sqlString,
 } from "./names";
@@ -36,26 +37,171 @@ export type ColumnTools = {
   indexFor: (columnName: string, unique: boolean) => boolean;
 };
 
-/** One `setweight(to_tsvector(…, COALESCE(column, '')), 'W')` of a stored document, as PostgreSQL prints it. */
-const DOCUMENT_PART =
-  /setweight\(to_tsvector\('((?:[^']|'')*)'(?:::regconfig)?, \(?COALESCE\(("(?:[^"]|"")+"|[a-z_][a-z0-9_$]*), ''::[a-z ]+\)(?:\)::text)?\), '([ABCD])'::"char"\)/g;
+const IDENTIFIER = String.raw`"(?:[^"]|"")+"|[a-z_][a-z0-9_$]*`;
+
+/**
+ * One part of a stored document, as PostgreSQL prints it:
+ * `setweight(to_tsvector('simple'::regconfig, COALESCE(title, ''::text)), 'A'::"char")`
+ * for a text column; the column under a cast (`(code)::text`) or inside
+ * `abbrev()`, the COALESCE under a cast to text, `'{}'` for JSON; and
+ * `setweight(column, 'A'::"char")` for a column that is a tsvector already.
+ * Which of these spellings a column of a given type takes is `partReading`'s.
+ */
+const DOCUMENT_PART = new RegExp(
+  String.raw`setweight\((?:to_tsvector\((?<language>'(?:[^']|'')*')(?:::regconfig)?, (?<outer>\()?COALESCE\((?<abbrev>abbrev\()?(?:\((?<inner>${IDENTIFIER})\)::(?<cast>[^,')]+)|(?<bare>${IDENTIFIER}))(?<closed>\))?, (?<empty>'(?:\{\})?')::(?<type>[^)']+)\)(?<asText>\)::text)?\)|(?<vector>${IDENTIFIER})), '(?<weight>[ABCD])'::"char"\)`,
+  "g",
+);
+/** Types whose values PostgreSQL reads as text by itself where a function takes text. */
+const READ_AS_TEXT = /^(?:text|character varying|bpchar|name|citext)$/;
+
+/** A type as PostgreSQL names it inside an expression: without modifiers, `char(n)` as `bpchar`. */
+const printedType = (type: string): string => {
+  const name = normalizeSqlType(type).replace(/\(.*\)/, "");
+
+  return name === "character" ? "bpchar" : name;
+};
+
+/**
+ * How a stored part reads its column, in `fullText()`'s terms: `plain` (as it
+ * is), `text` (through `::text`), `abbrev`, `json`, or a `vector` taken
+ * whole. Undefined unless the part is spelled exactly as PostgreSQL prints
+ * that reading for a column of this type: any other spelling (a cast to
+ * `varchar` on a text column, `::text` written on a varchar one) is another
+ * stored expression, which `drift` would report against the search.
+ * `base` is a domain's base type; PostgreSQL shows a domain's value under a
+ * cast to it.
+ */
+const partReading = (
+  part: Record<string, string | undefined>,
+  type: string,
+  base: string | undefined,
+): "plain" | "text" | "abbrev" | "json" | "vector" | undefined => {
+  const own = printedType(base ?? type);
+  const cast = part.cast === undefined ? undefined : printedType(part.cast);
+  const literal = part.type === undefined ? undefined : printedType(part.type);
+  const itself = base === undefined ? cast === undefined : cast === own;
+  const asText = part.asText !== undefined;
+
+  if (
+    (part.outer !== undefined) !== asText ||
+    (part.abbrev !== undefined) !== (part.closed !== undefined)
+  ) {
+    return undefined;
+  }
+
+  if (part.vector !== undefined) {
+    return "vector";
+  }
+
+  if (part.abbrev !== undefined) {
+    return itself && literal === "text" && !asText ? "abbrev" : undefined;
+  }
+
+  if (part.empty === "'{}'") {
+    return itself && /^jsonb?$/.test(own) && literal === own && !asText
+      ? "json"
+      : undefined;
+  }
+
+  if (itself) {
+    // Only text needs no cast to be parsed; the others are cast to it.
+    return READ_AS_TEXT.test(own) &&
+      literal === own &&
+      asText === (own !== "text")
+      ? "plain"
+      : undefined;
+  }
+
+  return cast === "text" && literal === "text" && !asText ? "text" : undefined;
+};
 
 const unquote = (identifier: string): string =>
   identifier.startsWith('"')
     ? identifier.slice(1, -1).replaceAll('""', '"')
     : identifier;
 
+/** Values as the driver delivers them, for a column that is declared and never read. */
+const UNREAD = {
+  encode: (value: unknown): unknown => value,
+  decode: (value: unknown): unknown => value,
+};
+
+/**
+ * The document `fullText()` stores for a search over columns of the given
+ * types, written by the schema DSL itself, so that every type is read the
+ * way the pulled declaration will read it: text as it is, a uuid or a
+ * number through its text, an inet through `abbrev()`, JSON as JSON, a
+ * tsvector as it is, a customType() by its `base`. Undefined when
+ * `fullText()` refuses a column (a date, an array).
+ */
+const storedDocument = (
+  key: string,
+  language: string,
+  casing: TableFacts["casing"],
+  parts: readonly {
+    weight: PulledSearch["parts"][number]["weight"];
+    column: string;
+    sqlType: string;
+    base?: string | undefined;
+  }[],
+): string | undefined => {
+  const names = [...new Set(parts.map((part) => part.column))];
+  const member = (name: string) => `part${names.indexOf(name)}`;
+
+  try {
+    const declared = schema(
+      {
+        documents: declareTable(
+          Object.fromEntries(
+            parts.map((part) => [
+              member(part.column),
+              customType<unknown>(
+                part.sqlType,
+                part.base === undefined ? UNREAD : { base: part.base },
+              ).named(part.column),
+            ]),
+          ),
+        ).search((row) => ({
+          [key]: {
+            words: fullText(
+              Object.fromEntries(
+                (["A", "B", "C", "D"] as const).flatMap((weight) => {
+                  const columns = parts.flatMap((part) =>
+                    part.weight === weight ? [row[member(part.column)]] : [],
+                  );
+
+                  return columns.length ? [[weight, columns]] : [];
+                }),
+              ) as SearchParts,
+              { language },
+            ),
+          },
+        })),
+      },
+      { casing },
+    );
+
+    return declared
+      .$snapshot()
+      .tables[0]?.columns.find((entry) => entry.name === `${key}Words`)
+      ?.generated;
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * The full-text search whose document `column` stores: a generated tsvector
  * column keyed `<search>Words`, computed exactly as `fullText()` computes it
- * from the table's own text columns, with the GIN index `.search()` creates
- * under its conventional name. Undefined for any other generated column,
- * which stays a plain column with a warning.
+ * from the table's own columns, with the GIN index `.search()` creates under
+ * its conventional name. Undefined for any other generated column, which
+ * stays a plain column with a warning.
  */
 export const fullTextSearch = (
   column: CatalogColumn,
   key: string,
   table: TableFacts,
+  tools: Pick<ColumnTools, "ownsEnum" | "enumValues" | "domainBase">,
 ): (PulledSearch & { index: string }) | undefined => {
   if (
     !table.generated.has(column.column_name) ||
@@ -70,59 +216,100 @@ export const fullTextSearch = (
     return undefined;
   }
 
-  const found = [...column.default.matchAll(DOCUMENT_PART)].map((match) => ({
-    language: match[1]!.replaceAll("''", "'"),
-    column: unquote(match[2]!),
-    weight: match[3] as PulledSearch["parts"][number]["weight"],
-  }));
-  const language = found[0]?.language;
-  const sources = found.map((part) =>
-    table.columns.find((entry) => entry.column_name === part.column),
-  );
+  const found = [...column.default.matchAll(DOCUMENT_PART)].map((match) => {
+    const part = match.groups!;
+    const source = table.columns.find(
+      (entry) =>
+        entry.column_name ===
+        unquote((part.inner ?? part.bare ?? part.vector)!),
+    );
+
+    if (
+      !source ||
+      table.generated.has(source.column_name) ||
+      table.references.has(source.column_name) ||
+      source.enum_name !== null
+    ) {
+      return undefined;
+    }
+
+    // The column as `pull` declares it; the warnings belong to its own turn.
+    const { type, array } = columnType(
+      source,
+      table,
+      { ...tools, warn: () => {} },
+      [],
+    );
+    const reading = array
+      ? undefined
+      : partReading(part, source.data_type, tools.domainBase(source.data_type));
+
+    if (!reading) {
+      return undefined;
+    }
+
+    // A tsvector part is stored without the language.
+    const language = part.language?.slice(1, -1).replaceAll("''", "'");
+    const name = quoteSql(source.column_name);
+    const value =
+      reading === "text"
+        ? `${name}::text`
+        : reading === "abbrev"
+          ? `abbrev(${name})`
+          : name;
+
+    return {
+      language,
+      column: source.column_name,
+      weight: part.weight as PulledSearch["parts"][number]["weight"],
+      stored: match[0],
+      // The part as fullText() writes it for that reading.
+      written:
+        language === undefined
+          ? `setweight(${name}, '${part.weight}')`
+          : `setweight(to_tsvector(${sqlString(language)}, coalesce(${value}, ${reading === "json" ? "'{}'" : "''"})), '${part.weight}')`,
+      ...(type.kind === "custom"
+        ? { sqlType: type.sqlType, base: type.base }
+        : { sqlType: source.data_type }),
+    };
+  });
+  const language = found.find((part) => part?.language !== undefined)?.language;
 
   if (
     language === undefined ||
-    found.some((part) => part.language !== language) ||
-    sources.some(
-      (source) =>
-        !source ||
-        table.generated.has(source.column_name) ||
-        table.references.has(source.column_name) ||
-        source.enum_name !== null ||
-        !/^(?:text|character varying(?:\(\d+\))?)$/.test(
-          normalizeSqlType(source.data_type),
-        ),
-    )
+    found.some(
+      (part) =>
+        !part || (part.language !== undefined && part.language !== language),
+    ) ||
+    // The whole expression is these parts joined as PostgreSQL prints `||`,
+    // grouped from the left, `((a || b) || c)`; anything else is another
+    // stored expression.
+    column.default !==
+      "(".repeat(found.length - 1) +
+        found
+          .map((part, position) =>
+            position === 0 ? part!.stored : ` || ${part!.stored})`,
+          )
+          .join("")
   ) {
     return undefined;
   }
 
-  // fullText() writes the parts by weight, A first; PostgreSQL adds the cast
-  // to text a varchar column needs.
+  // fullText() writes the parts by weight, A first.
   const parts = (["A", "B", "C", "D"] as const).flatMap((weight) =>
-    found.flatMap((part, position) =>
-      part.weight === weight ? [{ part, source: sources[position]! }] : [],
-    ),
+    found.flatMap((part) => (part?.weight === weight ? [part] : [])),
   );
-  const expected = parts
-    .map(({ part, source }) => {
-      const value = `coalesce("${part.column.replaceAll('"', '""')}", '')`;
-
-      return `setweight(to_tsvector(${sqlString(language)}, ${normalizeSqlType(source.data_type) === "text" ? value : `(${value})::text`}), '${part.weight}')`;
-    })
-    .join(" || ");
-  const types = new Map(
-    table.columns.map((entry) => [entry.column_name, entry.data_type]),
-  );
-  const same = (() => {
-    try {
-      return (
-        expressionKey(column.default, types) === expressionKey(expected, types)
-      );
-    } catch {
-      return false;
-    }
-  })();
+  // What fullText() writes for these columns as `pull` declares them, with
+  // its two spellings of the cast to text as one, is the stored document
+  // read back: the database would hold this very expression for the search.
+  const same =
+    storedDocument(
+      key.slice(0, -"Words".length),
+      language,
+      table.casing,
+      parts,
+    )?.replace(/\(("(?:[^"]|"")+")\)::text/g, "$1::text") ===
+    found.map((part) => part!.written).join(" || ");
   // `.search()` declares the index under the column's key.
   const index = conventionalNames.index(table.sqlName, key, table.casing);
   const indexed = table.indexes.some(
@@ -167,7 +354,7 @@ export const fullTextSearch = (
   return {
     key: key.slice(0, -"Words".length),
     language,
-    parts: parts.map(({ part }) => ({
+    parts: parts.map((part) => ({
       weight: part.weight,
       member: members.get(part.column)!,
     })),
@@ -233,12 +420,18 @@ export const columnMember = (
   }
 
   if (table.generated.has(column.column_name)) {
-    comments.push("generated column; the expression is not declared");
+    // A stored document that is not declared as its search: the plain column
+    // that stands for it would replace it.
+    const document = normalizeSqlType(column.data_type) === "tsvector";
+
+    comments.push(
+      `generated column; the expression is not declared${document ? ": a migration from this module would rebuild the column empty" : ""}`,
+    );
     tools.warn({
       code: "generated-column",
       table: table.sqlName,
       column: column.column_name,
-      message: `"${table.sqlName}.${column.column_name}" is a generated column; the schema declares a plain column`,
+      message: `"${table.sqlName}.${column.column_name}" is a generated column; the schema declares a plain column${document ? ", so a migration from this module would drop the stored documents and add an empty column that nothing fills" : ""}`,
     });
 
     return member;
@@ -256,7 +449,7 @@ export const columnMember = (
 export const columnType = (
   column: CatalogColumn,
   table: TableFacts,
-  tools: ColumnTools,
+  tools: Pick<ColumnTools, "ownsEnum" | "enumValues" | "domainBase" | "warn">,
   comments: string[],
 ): { type: ColumnType; array: boolean } => {
   const normalized = normalizeSqlType(column.data_type);

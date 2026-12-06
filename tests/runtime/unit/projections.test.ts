@@ -175,6 +175,57 @@ test("object projections preserve nested values and decode bigint and timestamps
   });
 });
 
+test("an object of more than 50 fields is built as json too, in pieces joined as text", async () => {
+  const model = schema(
+    { points: { id: int, value: int } },
+    {
+      executor: async () =>
+        [1, 2, 3].map((id) => ({ id, __symmetria_cursor_0: id })),
+    },
+  );
+  const boxes = (width: number, options: { distinct?: boolean } = {}) =>
+    model.points(
+      (point) => ({
+        id: point.id,
+        box: Object.fromEntries(
+          Array.from({ length: width }, (_, index) => [
+            `f${index}`,
+            point.value,
+          ]),
+        ),
+      }),
+      { ...options, orderBy: (point) => point.id.asc },
+    );
+  // The fields of each piece, left out of the text compared below.
+  const pieces = (width: number, options?: { distinct?: boolean }) =>
+    boxes(width, options)
+      .toSQL()
+      .sql.split("\n")[0]!
+      .replace(/(?:'f\d+', "points"\."value"(?:, )?)+/g, "…");
+
+  // A function takes 100 arguments: 50 fields.
+  expect(pieces(50)).toBe(
+    'SELECT "points"."id" AS "id", json_build_object(…) AS "box"',
+  );
+  // jsonb pieces would read a double's -0 as 0 and sort the keys of a json
+  // column; the json pieces lose their braces where they meet.
+  expect(pieces(51)).toBe(
+    `SELECT "points"."id" AS "id", (left(json_build_object(…)::text, -1) || ', ' || substr(json_build_object(…)::text, 2))::json AS "box"`,
+  );
+  expect(pieces(101)).toBe(
+    `SELECT "points"."id" AS "id", (left(json_build_object(…)::text, -1) || ', ' || substr(left(json_build_object(…)::text, -1), 2) || ', ' || substr(json_build_object(…)::text, 2))::json AS "box"`,
+  );
+  // Where PostgreSQL compares the object it is jsonb, as before.
+  expect(pieces(101, { distinct: true })).toBe(
+    'SELECT DISTINCT "points"."id" AS "id", (jsonb_build_object(…) || jsonb_build_object(…) || jsonb_build_object(…)) AS "box"',
+  );
+  // The cursor 3.7.1 issued for a page that selects such an object: its
+  // fingerprint is the SQL of the query's shape, which keeps the jsonb pieces.
+  expect(String((await boxes(101).page({ size: 2 })).nextCursor)).toBe(
+    "eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6IjAyMmVjODNhYTY3M2I4N2ZlNDYzOTI3MGQ5YTI0YzE5MTM3MzkyMWE0Yzg3MzVkMDFiNjg1MjA4MmU1NzdiNWEiLCJ2YWx1ZXMiOlsyXX0",
+  );
+});
+
 test("decoding preserves special projection keys without mutating driver rows", async () => {
   const stored = JSON.parse(`{
     "__proto__": "9007199254740993",

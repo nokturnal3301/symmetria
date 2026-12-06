@@ -47,10 +47,11 @@ import {
   type IndexDefinition,
   type CreateIndexesOptions,
 } from "./indexes";
-import type {
-  ConnectionHold,
-  TransactionDriver,
-  TransactionOptions,
+import {
+  CLOSE_REFUSAL,
+  type ConnectionHold,
+  type TransactionDriver,
+  type TransactionOptions,
 } from "../query/plan/types";
 import { SCHEMA_BIND } from "./binding";
 import { computedFields, type ComputedCallback } from "./computed";
@@ -478,6 +479,7 @@ const createTableHandle = (
               searchesOf(tableSnapshot),
               scoped,
               ordered,
+              (name) => snapshot.tables.some((entry) => entry.sqlName === name),
             ),
             {
               reindex: createReindex(queryTable, tableSnapshot, embedded),
@@ -735,6 +737,17 @@ const bindDatabase = (
                 throw new Error(
                   "symmetria: $close() was called inside a $transaction() of the same database; close it after the transaction ends",
                 );
+              }
+
+              // The driver says at once whether it would refuse a close
+              // started here (inside one of its sessions or transactions),
+              // also when it is wrapped. Asked before anything is closed: a
+              // refused $close() ends no stream. A driver without the method
+              // is closed unasked.
+              const refusal = driver?.[CLOSE_REFUSAL]?.();
+
+              if (refusal) {
+                throw refusal;
               }
 
               // The driver refuses new work from the call on, so nothing
@@ -1093,6 +1106,17 @@ const createSchema = <
     tableSearches.set(table, tableSearch.get(table.name) ?? []);
 
     if (tableSearch.get(table.name)?.length) {
+      const ranked = searchesOf(table).filter(
+        (search) => search.words?.kind === "bm25",
+      );
+
+      // pg_search refuses a second bm25 index on a table when it is created.
+      if (ranked.length > 1) {
+        throw new Error(
+          `symmetria: table "${table.name}" declares ${ranked.length} searches with bm25(), ${ranked.map((search) => `"${search.name}"`).join(" and ")}, and pg_search allows one bm25 index per table; give one search all the columns, bm25([...]), or declare the others with fullText(), which has no such limit`,
+        );
+      }
+
       embeddingColumns.set(
         table,
         searchesOf(table).flatMap((search) =>

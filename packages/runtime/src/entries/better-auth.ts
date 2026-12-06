@@ -11,7 +11,15 @@ import {
   type CleanedWhere,
   type DBAdapterDebugLogOption,
 } from "better-auth/adapters";
-import { and, coalesce, not, or } from "../query/expressions";
+import {
+  and,
+  COLUMN_EXPRESSION,
+  coalesce,
+  createExpression,
+  not,
+  or,
+} from "../query/expressions";
+import { asText } from "../query/expressions/arithmetic";
 
 export type SymmetriaAdapterOptions = {
   /** Tables are keyed in the plural (`users`, `sessions`). */
@@ -49,8 +57,28 @@ type Field = {
 const escapeLike = (value: unknown): string =>
   String(value).replace(/[\\%_]/g, (character) => `\\${character}`);
 
+/** A table's column keys, each with its labels when the column is an enum. */
+type Labels = ReadonlyMap<string, readonly string[] | undefined>;
+
+/** The operators that test equality, whose answer is the same on an enum and on its text. */
+const EQUALITY: ReadonlySet<string> = new Set(["eq", "ne", "in", "not_in"]);
+
 /** A where clause whose field is already the table's key. */
-type KeyedWhere = CleanedWhere & { readonly key: string };
+type KeyedWhere = CleanedWhere & {
+  readonly key: string;
+  readonly model: string;
+  /** The column is an enum that this clause compares as its text. */
+  readonly textual: boolean;
+};
+
+/**
+ * An enum column as its text. better-auth's own adapters keep a field declared
+ * as a list of literals in a text column, so it sorts and compares by spelling,
+ * not by the order the labels were declared in, and a value that is none of the
+ * labels matches no row where the enum itself would refuse it as an input.
+ */
+const textOf = (column: Loose): Loose =>
+  createExpression(asText(column[COLUMN_EXPRESSION]));
 
 /** `target[key]`, unless it is only what every object inherits (`constructor`). */
 const member = (target: Loose, key: string): Loose => {
@@ -108,7 +136,8 @@ const comparable = (
 const none = (column: Loose) => column.in([]);
 
 const predicate = (row: Loose, clause: KeyedWhere) => {
-  const column = columnOf(row, clause.key, clause.field);
+  const own = columnOf(row, clause.key, clause.field);
+  const column = clause.textual ? textOf(own) : own;
   const { value } = clause;
   const missing = value === undefined || value === null;
   const insensitive =
@@ -116,7 +145,8 @@ const predicate = (row: Loose, clause: KeyedWhere) => {
   const pattern = (text: string) =>
     insensitive ? column.ilike(text) : column.like(text);
 
-  switch (clause.operator) {
+  // better-auth fills in `eq`; a clause handed over without one means it too.
+  switch (clause.operator ?? "eq") {
     case "ne":
       if (value === null) {
         return column.isNot(null);
@@ -169,7 +199,7 @@ const predicate = (row: Loose, clause: KeyedWhere) => {
       return missing ? none(column) : pattern(`${escapeLike(value)}%`);
     case "ends_with":
       return missing ? none(column) : pattern(`%${escapeLike(value)}`);
-    default:
+    case "eq":
       if (value === null) {
         return column.is(null);
       }
@@ -179,6 +209,12 @@ const predicate = (row: Loose, clause: KeyedWhere) => {
         : insensitive
           ? column.ilike(escapeLike(value))
           : column.is(value);
+    default:
+      // A later better-auth may add operators; read as equality, one would
+      // match (and in a write, change) other rows than it names.
+      throw new Error(
+        `symmetria: better-auth's where on "${clause.model}" uses the operator "${String(clause.operator)}", which this adapter does not know; it knows eq, ne, lt, lte, gt, gte, in, not_in, contains, starts_with and ends_with`,
+      );
   }
 };
 
@@ -289,6 +325,16 @@ const identifierOf = (name: string): string => {
 
   return TAKEN.has(named) ? `${named}Table` : named;
 };
+
+/**
+ * A key as an object literal declares it: as it is when it is a JavaScript
+ * name, quoted otherwise (`"first-name"`); better-auth takes any text as the
+ * key of a field.
+ */
+const propertyOf = (key: string): string =>
+  /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(key)
+    ? key
+    : JSON.stringify(key);
 
 /** The relation a reference field becomes: `userId` → `user`, `requestedBy` stays. */
 const relationOf = (key: string): string =>
@@ -478,14 +524,14 @@ export const authSchemaSource = (
               ? `.inverse(${JSON.stringify(`${name}By${relation[0]!.toUpperCase()}${relation.slice(1)}`)})`
               : "";
 
-          return `  ${relation}: ${self ? "self" : identifier(target)}${by}${keyColumn}${nullable ? ".nullable" : ""}${unique ? ".unique" : ".index"}${action ? `.onDelete.${action}` : ""}${inverse},`;
+          return `  ${propertyOf(relation)}: ${self ? "self" : identifier(target)}${by}${keyColumn}${nullable ? ".nullable" : ""}${unique ? ".unique" : ".index"}${action ? `.onDelete.${action}` : ""}${inverse},`;
         }
 
         const claim = nullable ? "maybe" : "one";
 
         builders.add(claim);
 
-        return `  ${relation}: ${claim}(${identifier(target)})${action ? `.${action}` : ""}${unique ? ".unique" : ""}${by}${keyColumn},`;
+        return `  ${propertyOf(relation)}: ${claim}(${identifier(target)})${action ? `.${action}` : ""}${unique ? ".unique" : ""}${by}${keyColumn},`;
       }
 
       let type: string;
@@ -510,7 +556,7 @@ export const authSchemaSource = (
           : "";
       const indexed = (field.index === true || single.has(key)) && !unique;
 
-      return `  ${key}: ${type}${sqlName ? `.named(${JSON.stringify(sqlName)})` : ""}${field.required === false ? ".nullable" : ""}${unique ? ".unique" : ""}${indexed ? ".index" : ""}${literal},`;
+      return `  ${propertyOf(key)}: ${type}${sqlName ? `.named(${JSON.stringify(sqlName)})` : ""}${field.required === false ? ".nullable" : ""}${unique ? ".unique" : ""}${indexed ? ".index" : ""}${literal},`;
     });
 
     if (composite.length) {
@@ -525,7 +571,15 @@ export const authSchemaSource = (
         ? `}).indexes((${name}) => ({\n${composite
             .map(
               (definition) =>
-                `  ${definition.fields.join("_").replace(/_(\w)/g, (_match, letter: string) => letter.toUpperCase())}: index(${definition.fields.map((field) => `${name}.${columnKey(field)}`).join(", ")})${definition.unique ? ".unique" : ""},`,
+                `  ${propertyOf(definition.fields.join("_").replace(/_(\w)/g, (_match, letter: string) => letter.toUpperCase()))}: index(${definition.fields
+                  .map((field) => {
+                    const key = columnKey(field);
+
+                    return propertyOf(key) === key
+                      ? `${name}.${key}`
+                      : `${name}[${JSON.stringify(key)}]`;
+                  })
+                  .join(", ")})${definition.unique ? ".unique" : ""},`,
             )
             .join("\n")}\n}));`
         : "});",
@@ -566,16 +620,22 @@ export const symmetriaAdapter = (
 ) => {
   // What better-auth hands the adapter, kept for the adapters built around a transaction.
   let authOptions: BetterAuthOptions | undefined;
-  // Each table's column keys, read once: they tell a reference written as a
-  // relation (`requestedById`) from one written as a plain column
-  // (`requestedBy`), as modules that earlier versions of `auth generate`
-  // wrote declare it, so those modules keep working.
-  let columns: ReadonlyMap<string, ReadonlySet<string>> | undefined;
-  const columnsOf = (model: string): ReadonlySet<string> | undefined => {
+  // Each table's column keys, read once, each with the labels of an enum
+  // column. The keys tell a reference written as a relation (`requestedById`)
+  // from one written as a plain column (`requestedBy`), as modules that
+  // earlier versions of `auth generate` wrote declare it, so those modules
+  // keep working.
+  let columns: ReadonlyMap<string, Labels> | undefined;
+  const columnsOf = (model: string): Labels | undefined => {
     columns ??= new Map(
       ((db as Loose).$snapshot?.()?.tables ?? []).map((table: Loose) => [
         table.name,
-        new Set(table.columns.map((column: Loose) => column.name)),
+        new Map(
+          table.columns.map((column: Loose) => [
+            column.name,
+            column.enumerationValues,
+          ]),
+        ),
       ]),
     );
 
@@ -619,6 +679,15 @@ export const symmetriaAdapter = (
 
           return handle;
         };
+        // better-auth's fields of a model, by key.
+        const fieldsOf = (model: string): Record<string, Loose> => {
+          try {
+            return schema[getDefaultModelName(model)]?.fields ?? {};
+          } catch {
+            // Not one of better-auth's models.
+            return {};
+          }
+        };
         // A reference field the table holds as a relation's key column
         // `<field>Id`: `requestedBy` is the relation `requestedBy` and the
         // column `requestedById`. (`userId` is the relation `user` and keeps
@@ -629,16 +698,9 @@ export const symmetriaAdapter = (
 
           if (!keys) {
             const present = columnsOf(model);
-            let fields: Record<string, Loose> = {};
-
-            try {
-              fields = schema[getDefaultModelName(model)]?.fields ?? {};
-            } catch {
-              // Not one of better-auth's models.
-            }
 
             keys = new Map(
-              Object.entries(fields).flatMap(([key, field]) =>
+              Object.entries(fieldsOf(model)).flatMap(([key, field]) =>
                 field.references &&
                 present &&
                 !present.has(key) &&
@@ -652,9 +714,31 @@ export const symmetriaAdapter = (
 
           return keys;
         };
-        // better-auth hands over rows and clauses by each field's database
-        // name (`fields: { emailVerified: "email_verified" }`); the tables are
-        // keyed by its field names (`emailVerified`) with that SQL name.
+        // The tables are keyed by better-auth's field names (`emailVerified`).
+        // It hands over rows and clauses by each field's database name
+        // instead (`fields: { emailVerified: "email_verified" }`), and that
+        // name may be another field's key: under
+        // `fields: { image: "name", name: "full_name" }` the value sent as
+        // `name` is the picture. So a database name is looked up among the
+        // database names, and is a key only when no field is stored under it.
+        const storedNames = new Map<string, ReadonlyMap<string, string>>();
+        const fieldOfStored = (model: string, name: string): string => {
+          let names = storedNames.get(model);
+
+          if (!names) {
+            names = new Map(
+              Object.entries(fieldsOf(model)).map(([key, field]) => [
+                field.fieldName || key,
+                key,
+              ]),
+            );
+            storedNames.set(model, names);
+          }
+
+          return names.get(name) ?? name;
+        };
+        // The table's key of a field named as better-auth's own code names it
+        // (a select, a sort): by its key, or failing that its database name.
         const keyOf = (model: string, field: string): string => {
           let key: string;
 
@@ -676,27 +760,18 @@ export const symmetriaAdapter = (
             return undefined;
           }
         };
+        // The values of a write under the table's keys.
         const keyed = (model: string, data: Record<string, unknown>) =>
           Object.fromEntries(
-            Object.entries(data).map(([field, value]) => [
-              keyOf(model, field),
-              value,
-            ]),
+            Object.entries(data).map(([name, value]) => {
+              // A value outside an enum column's labels is PostgreSQL's to
+              // refuse: the database may hold a label this schema lacks.
+              return [keyOf(model, fieldOfStored(model, name)), value];
+            }),
           );
         // A key of the table that is one of better-auth's fields (`name`, `userId`).
-        const isField = (model: string, key: string): boolean => {
-          if (key === "id") {
-            return true;
-          }
-
-          try {
-            const fields = schema[getDefaultModelName(model)]?.fields;
-
-            return fields !== undefined && Object.hasOwn(fields, key);
-          } catch {
-            return false;
-          }
-        };
+        const isField = (model: string, key: string): boolean =>
+          key === "id" || Object.hasOwn(fieldsOf(model), key);
         // The better-auth field a key of the table holds, if any.
         const fieldOf = (model: string, key: string): string | undefined => {
           if (isField(model, key)) {
@@ -753,14 +828,52 @@ export const symmetriaAdapter = (
           model: string,
           clauses: readonly CleanedWhere[] | undefined,
         ): KeyedWhere[] =>
-          (clauses ?? []).map((clause) => ({
-            ...clause,
-            key: keyOf(model, clause.field),
-            value: comparable(
-              typeOf(model, clause.field),
+          (clauses ?? []).map((clause) => {
+            const field = fieldOfStored(model, clause.field);
+            const key = keyOf(model, field);
+            const value = comparable(
+              typeOf(model, field),
               clause.value,
-            ) as CleanedWhere["value"],
-          }));
+            ) as CleanedWhere["value"];
+            const labels = columnsOf(model)?.get(key);
+
+            return {
+              ...clause,
+              model,
+              key,
+              value,
+              // An enum column compares as its text, except where the answer
+              // is the same and the enum's own comparison can use an index:
+              // equality with values that are all labels of it.
+              textual:
+                labels !== undefined &&
+                !(
+                  EQUALITY.has(clause.operator ?? "eq") &&
+                  [value]
+                    .flat()
+                    .every(
+                      (item) =>
+                        item === null ||
+                        item === undefined ||
+                        labels.includes(item as string),
+                    )
+                ),
+            };
+          });
+        // better-auth's sort: by the column, and by an enum column's text.
+        const ordering = (
+          model: string,
+          sortBy: { field: string; direction: "asc" | "desc" },
+        ) => {
+          const key = keyOf(model, sortBy.field);
+
+          return columnsOf(model)?.get(key)
+            ? (row: Loose) =>
+                textOf(columnOf(row, key, sortBy.field))[
+                  sortBy.direction === "desc" ? "descending" : "ascending"
+                ]
+            : { [key]: sortBy.direction };
+        };
         // A read of the whole row, or of the fields better-auth selects.
         const read = (
           model: string,
@@ -790,6 +903,29 @@ export const symmetriaAdapter = (
           clauses?.length
             ? mutation.where(filter(where(model, clauses)))
             : mutation.all();
+        // The condition of a write to one row, as better-auth's SQL adapters
+        // write it: the first row the filter finds, and the filter itself,
+        // which the write tests against the row as it then is. A concurrent
+        // change that breaks the filter leaves the row alone, and of two
+        // concurrent writers of one row the second sees the first's result.
+        const single = (
+          handle: Loose,
+          model: string,
+          clauses: readonly CleanedWhere[] | undefined,
+        ) => {
+          const keyedWhere = where(model, clauses);
+          const condition = keyedWhere.length ? filter(keyedWhere) : undefined;
+
+          return (target: Loose) => [
+            ...(condition ? [condition(target)] : []),
+            columnOf(target, "id", "id").in(
+              handle((first: Loose) => ({ id: first.id }), {
+                where: condition,
+                limit: 1,
+              }),
+            ),
+          ];
+        };
         // A filter that holds for every row (`not_in` an empty list, `ne`
         // null on a required field) is refused like a missing where().
         const refusing = async (
@@ -843,9 +979,7 @@ export const symmetriaAdapter = (
                 where: filter(where(model, clauses)),
                 limit,
                 offset,
-                orderBy: sortBy
-                  ? { [keyOf(model, sortBy.field)]: sortBy.direction }
-                  : undefined,
+                orderBy: sortBy ? ordering(model, sortBy) : undefined,
               })
             ).map((row: Record<string, unknown>) => fielded(model, row)),
 
@@ -890,62 +1024,40 @@ export const symmetriaAdapter = (
               )
             ).affectedRows,
 
-          // One row at most: the DELETE by key decides which of two
-          // concurrent callers gets it.
+          // One row at most, deleted and returned in one statement while
+          // the filter holds for it: the DELETE decides which of two
+          // concurrent callers gets the row, and the other gets null.
           consumeOne: async ({ model, where: clauses }) => {
-            const found = await table(model)({
-              where: filter(where(model, clauses)),
-              limit: 1,
-            }).first();
-
-            if (!found) {
-              return null;
-            }
-
-            const [row] = await table(model)
-              .byId(found.id)
+            const handle = table(model);
+            const [row] = await handle
               .delete()
+              .where(single(handle, model, clauses))
               .returning();
 
             return fielded(model, row ?? null) as never;
           },
 
-          // One row, as better-auth's SQL adapters change it: the first the
-          // filter finds, written only while the filter still holds for it,
-          // so a concurrent change that breaks the filter leaves it alone. A
-          // NULL counter counts from 0, as better-auth's own fallback does.
+          // One row, changed while the filter holds for it. A NULL counter
+          // counts from 0, as better-auth's own fallback does.
           incrementOne: async ({ model, where: clauses, increment, set }) => {
             const handle = table(model);
-            const keyedWhere = where(model, clauses);
-            const condition = keyedWhere.length
-              ? filter(keyedWhere)
-              : undefined;
             const [row] = await handle
               .update((current: Loose) => ({
                 ...keyed(model, set ?? {}),
                 ...Object.fromEntries(
-                  Object.entries(increment).map(([field, delta]) => {
-                    const key = keyOf(model, field);
+                  Object.entries(increment).map(([name, delta]) => {
+                    const key = keyOf(model, fieldOfStored(model, name));
 
                     return [
                       key,
-                      (coalesce as Loose)(
-                        columnOf(current, key, field),
-                        0,
-                      ).plus(delta),
+                      (coalesce as Loose)(columnOf(current, key, name), 0).plus(
+                        delta,
+                      ),
                     ];
                   }),
                 ),
               }))
-              .where((target: Loose) => [
-                ...(condition ? [condition(target)] : []),
-                columnOf(target, "id", "id").in(
-                  handle((first: Loose) => ({ id: first.id }), {
-                    where: condition,
-                    limit: 1,
-                  }),
-                ),
-              ])
+              .where(single(handle, model, clauses))
               .returning();
 
             return fielded(model, row ?? null) as never;

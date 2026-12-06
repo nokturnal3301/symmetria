@@ -26,6 +26,32 @@ const DESTRUCTIVE_LINE = /^--\s*symmetria:\s*destructive:\s*(.*)/;
  */
 export const CAUTION_NOTE = "-- symmetria: caution:";
 const CAUTION_LINE = /^--\s*symmetria:\s*caution:\s*(.*)/;
+/**
+ * The comment generate writes before a statement that builds a CHECK or an
+ * index again only because its condition reads JSON null as NULL, which the
+ * release that wrote the earlier one did not: the SQL alone does not say why
+ * an unchanged declaration is rebuilt, or that rows the earlier condition
+ * accepted can now be refused. Lint of the saved file says it in place of
+ * what it finds in the statement, at the level it found (a caution when it
+ * found nothing); the note never lowers a rating, and counts for nothing on
+ * a statement lint rates destructive.
+ */
+export const JSON_NULL_NOTE = "-- symmetria: json null:";
+const JSON_NULL_LINE = /^--\s*symmetria:\s*json null:\s*(.*)/;
+/** The sentence of that note, which generate and lint of the schema print too. */
+export const jsonNullMessage = (
+  what: "CHECK constraint" | "Index" | "Unique index",
+  name: string,
+): string =>
+  `${what} "${name}" is built again: its condition differs from the earlier one only in reading JSON null as NULL (NULLIF(…, 'null'::jsonb)), as is(null), isNot(), notIn(), isDistinctFrom() and range comparisons of a JSON value do since Symmetria 3.2.0 and 3.4.0. ${
+    what === "CHECK constraint"
+      ? "A row that holds JSON null where the earlier condition accepted it makes the migration fail."
+      : what === "Unique index"
+        ? "Rows that hold JSON null there enter or leave the index, and the build fails when the rows it then covers hold duplicates."
+        : "Rows that hold JSON null there enter or leave the index."
+  }`;
+export const JSON_NULL_ADVICE =
+  "Find the rows that hold JSON null there and fix them before the migration runs, or keep the earlier condition by writing it with sql.";
 
 /**
  * The text of the first note of a kind among a statement's comment lines:
@@ -1896,15 +1922,57 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
     },
   );
   const notedStatements = new Set(noted.map((note) => note.statement));
+  // A JSON null note says why its statement builds a check or an index
+  // again: it stands in place of what lint finds there, at the highest level
+  // found, unless that is destructive. A note without text says nothing and
+  // stands in for nothing.
+  const jsonNullNotes = new Map<number, string>();
+
+  statements.forEach(({ lineComments }, position) => {
+    const note = noteText(lineComments, JSON_NULL_LINE)?.trim();
+
+    if (note) {
+      jsonNullNotes.set(position + 1, note);
+    }
+  });
+
+  const highest = new Map<number, SQLFinding["level"]>();
+
+  for (const { statement, level } of jsonNullNotes.size ? findings : []) {
+    if (
+      jsonNullNotes.has(statement) &&
+      levelOrder[level] < levelOrder[highest.get(statement) ?? "caution"]
+    ) {
+      highest.set(statement, level);
+    }
+  }
+
+  const explained = [...jsonNullNotes].flatMap(
+    ([statement, note]): SQLFinding[] =>
+      highest.get(statement) === "destructive"
+        ? []
+        : [
+            {
+              level: highest.get(statement) ?? "caution",
+              table: name,
+              statement,
+              message: `Statement ${statement}: ${note}`,
+              advice: JSON_NULL_ADVICE,
+            },
+          ],
+  );
+  const explainedStatements = new Set(explained.map((note) => note.statement));
 
   // A caution note (on a shape generate writes it on) replaces what lint finds
   // in its statement, which SQL alone would rate higher.
   return [
     ...noted,
     ...[
+      ...explained,
       ...findings.filter(
         (finding) =>
           !cautioned.has(finding.statement) &&
+          !explainedStatements.has(finding.statement) &&
           // The note says what is lost; the statement's own rating repeats it.
           !(
             finding.level === "destructive" &&

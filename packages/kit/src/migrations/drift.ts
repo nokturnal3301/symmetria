@@ -397,7 +397,12 @@ export const detectDrift = async (
       }
 
       // A generated column keeps its expression where a default would be.
-      const expected = column.generated ?? column.default;
+      // `DEFAULT NULL` is no default: PostgreSQL does not store it.
+      const expected =
+        column.generated ??
+        (column.default !== undefined && /^\s*NULL\s*$/i.test(column.default)
+          ? undefined
+          : column.default);
       // `DEFAULT CURRENT_TIMESTAMP` is `.now`: both are the transaction's
       // start, which PostgreSQL prints in the spelling it was written in.
       const transactionStart = (text: string | null | undefined): boolean =>

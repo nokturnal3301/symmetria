@@ -394,9 +394,12 @@ Exports: `defineMigrationConfig`, `migrationSnapshot`, `parseMigrationSnapshot`,
 `MigrationExecutionError` and `migrator`, with their associated types.
 `pullSchema({ execute, ignoreTables })` returns the generated source, the
 declared tables and the review warnings without touching the file system.
-`loadMigrationState` returns `{ migrations, snapshot }`; only the current schema
-snapshot is stored. Generated and squashed migrations include their new
-snapshot.
+`loadMigrationState` returns `{ migrations, snapshot, undo? }`: the SQL chain,
+the current schema snapshot and `undo: { migration, snapshot }`, the snapshot
+from before the latest migration, which `generate` keeps in the journal so that
+`discard` can take that migration back (absent after a squash or a discard). No
+other earlier snapshot is stored. Generated and squashed migrations include
+their new snapshot.
 
 ```ts
 import { postgres } from "symmetria/driver";

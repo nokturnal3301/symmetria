@@ -10,7 +10,7 @@ import {
   type TransactionOptions,
 } from "../query/plan/types";
 import type { PostgresConnection } from "./pool";
-import { scopeViolation } from "./errors";
+import { scopeViolation, unanswered } from "./errors";
 import { createPendingTasks } from "./pending";
 import {
   callerInside,
@@ -28,7 +28,7 @@ const transactionStatements = (): TransactionStatements<PostgresConnection> => {
 
   return {
     execute: (connection, query) => connection.execute(query),
-    savepoint: async (connection, callback) => {
+    savepoint: async (connection, callback, unrolled) => {
       const name = `symmetria_savepoint_${++nextSavepoint}`;
       await execute(connection, `SAVEPOINT ${name}`);
 
@@ -42,12 +42,16 @@ const transactionStatements = (): TransactionStatements<PostgresConnection> => {
           await execute(connection, `ROLLBACK TO SAVEPOINT ${name}`);
           await execute(connection, `RELEASE SAVEPOINT ${name}`);
         } catch (rollbackError) {
-          throw Object.assign(
+          const failed = Object.assign(
             rollbackError instanceof Error
               ? rollbackError
               : new Error(String(rollbackError)),
             { cause: error },
           );
+
+          unrolled(failed);
+
+          throw failed;
         }
 
         throw error;
@@ -56,19 +60,35 @@ const transactionStatements = (): TransactionStatements<PostgresConnection> => {
   };
 };
 
+/**
+ * `pooled` says the connection was taken from the pool for this transaction
+ * alone; a session's connection is the session's, with whatever it holds.
+ */
 export const runTransaction = async <Result>(
   connection: PostgresConnection,
   callback: (driver: TransactionDriver) => Promise<Result>,
   options?: TransactionOptions,
+  pooled = false,
 ): Promise<Result> => {
   const settings = transactionOptionsSQL(options);
-
-  await connection.execute({
-    sql: `BEGIN${settings ? ` ${settings}` : ""}`,
-    parameters: [],
-  });
+  // Set when the server itself refused the BEGIN: nothing was opened, and a
+  // ROLLBACK would end a transaction the session had opened by hand. A BEGIN
+  // that failed without the server's answer may have opened the transaction
+  // all the same: it is rolled back like a failed callback.
+  let refused = false;
 
   try {
+    await connection
+      .execute({
+        sql: `BEGIN${settings ? ` ${settings}` : ""}`,
+        parameters: [],
+      })
+      .catch((error: unknown) => {
+        refused = !unanswered(error);
+
+        throw error;
+      });
+
     const result = await transactionScope(
       connection,
       transactionStatements(),
@@ -78,6 +98,19 @@ export const runTransaction = async <Result>(
 
     return result;
   } catch (error) {
+    if (refused) {
+      // The pool's connection is not as the pool left it: inside a
+      // transaction block, open or aborted, or ended by the server. It is
+      // closed, so the next transaction gets another one.
+      if (pooled) {
+        connection.release(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
+
+      throw error;
+    }
+
     try {
       await connection.execute({ sql: "ROLLBACK", parameters: [] });
     } catch (rollbackError) {
@@ -142,9 +175,14 @@ type TransactionStatements<Connection> = {
     connection: Connection,
     query: CompiledQuery,
   ) => Promise<ExecutionResult>;
+  /**
+   * `unrolled` hears of a savepoint whose rollback failed or could not be
+   * sent: what the transaction holds of the savepoint's work is not known.
+   */
   readonly savepoint: <Result>(
     connection: Connection,
     callback: (connection: Connection) => Promise<Result>,
+    unrolled: (error: unknown) => void,
   ) => Promise<Result>;
 };
 
@@ -332,8 +370,14 @@ const transactionScope = async <Connection, Result>(
 
         try {
           return await runInFrame(frame, () =>
-            statements.savepoint(connection, (reserved) =>
-              transactionScope(reserved, statements, callback),
+            statements.savepoint(
+              connection,
+              (reserved) => transactionScope(reserved, statements, callback),
+              // Whatever this scope's callback catches, nothing more runs
+              // in it and it does not commit.
+              (error) => {
+                failure ??= { error };
+              },
             ),
           );
         } finally {

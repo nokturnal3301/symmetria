@@ -6,6 +6,7 @@ import {
   codecFor,
   encodeValue,
   cloneParameter,
+  writesAsBuiltIn,
   type RuntimeCodec,
 } from "../codecs";
 import {
@@ -128,6 +129,243 @@ export const readColumn = (value: SelectedColumn): ExpressionDescription => {
   return value[COLUMN_EXPRESSION];
 };
 
+/**
+ * A `customType()` with an `encode` of its own decides what its values are,
+ * lists and objects among them: what is bound is what it writes.
+ */
+const encodesItself = (codec: RuntimeCodec): boolean =>
+  codec.sqlType !== undefined && !writesAsBuiltIn(codec);
+
+const isJsonCast = (codec: RuntimeCodec | undefined): boolean =>
+  codec?.parameterCast === "jsonb" || codec?.parameterCast === "json";
+
+const NOTHING = {};
+
+/**
+ * Whether a list and a plain object are read and written as the language
+ * defines them: nothing added an enumerable property to `Object.prototype`,
+ * which `for…in` would read too, nor a `toJSON()` to `Array.prototype`.
+ */
+const plainIsBare = (): boolean => {
+  for (const _inherited in NOTHING) {
+    return false;
+  }
+
+  return typeof (Array.prototype as { toJSON?: unknown }).toJSON !== "function";
+};
+
+/** How many lists and objects a search opens inside each other by calls. */
+const MAX_CALL_DEPTH = 200;
+
+/**
+ * The lists and objects a search has opened, kept once the first is met, for
+ * a value that may hold itself: each is then opened once, so a value whose
+ * objects refer to each other costs one look at each.
+ */
+type Opened = { objects: Set<object> | undefined };
+
+/**
+ * Of the search under way: `plainIsBare()`, asked once, and the lists and
+ * objects that lie deeper than the calls go. They are searched from that
+ * stack, so that the depth of a value never ends a search.
+ *
+ * `budget` is how many lists, objects, items and keys the search may still
+ * read. A value that was encoded holds a known number of them; one whose
+ * getters answer with new objects each time they are read holds no end of
+ * them, and the search of it ends here, as a part that cannot be read does.
+ */
+let bare = true;
+let deeper: object[] | undefined;
+let budget = 0;
+
+/**
+ * More lists, objects, items and keys than a JSON text of this length can
+ * hold (each takes a character at least), with room for what a codec left
+ * out of the text; and for a value bound as it is, more items than a
+ * statement carries.
+ */
+const searchBudget = (encoded: unknown): number =>
+  typeof encoded === "string" ? 1_000_000 + encoded.length : 10_000_000;
+
+/** Whether a list or object is opened for the first time in this search. */
+const firstLook = (value: object, opened: Opened): boolean => {
+  const objects = (opened.objects ??= new Set());
+
+  if (objects.has(value)) {
+    return false;
+  }
+
+  objects.add(value);
+
+  return true;
+};
+
+const itemsHoldHandle = (
+  items: readonly unknown[],
+  opened: Opened | undefined,
+  depth: number,
+): boolean => {
+  budget -= items.length;
+
+  if (budget < 0) {
+    return false;
+  }
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+
+    if (
+      typeof item === "object"
+        ? item !== null && holdsHandle(item, opened, depth)
+        : typeof item === "function" && QUERY_PLAN in item
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+/**
+ * Whether a list or a JSON value is or holds, at any depth, a column, an
+ * expression, a prepared parameter, a condition, an ordering, a query or a
+ * table: the list or object is bound whole, as one parameter, and the handle
+ * inside it would be written as `{}` or `null`.
+ *
+ * It opens what is written and nothing else. A value with a `toJSON()` is
+ * written as that returns, so it is not opened. A list and a plain object are
+ * read as they are and are no handles themselves: a handle is an instance.
+ * Of any other object (a class instance) only the own data properties are
+ * read, through their descriptors, so none of its accessors runs. The two
+ * common shapes come first: a bulk insert runs this for every jsonb value.
+ *
+ * A part that cannot be read (a proxy whose trap throws, a getter that fails
+ * when it is read again) ends the search of that part only: the rest of the
+ * value is still searched. `opened` is given for a value that may hold
+ * itself; one written as JSON text holds itself nowhere.
+ */
+const holdsHandle = (
+  value: object,
+  opened: Opened | undefined,
+  depth: number,
+): boolean => {
+  if (budget <= 0) {
+    return false;
+  }
+
+  budget -= 1;
+
+  if (depth > MAX_CALL_DEPTH) {
+    (deeper ??= []).push(value);
+
+    return false;
+  }
+
+  try {
+    const prototype = Object.getPrototypeOf(value);
+
+    if (bare && prototype === Array.prototype) {
+      return (
+        (!opened || firstLook(value, opened)) &&
+        itemsHoldHandle(value as unknown[], opened, depth + 1)
+      );
+    }
+
+    if (prototype === null || (bare && prototype === Object.prototype)) {
+      if (
+        typeof (value as { toJSON?: unknown }).toJSON === "function" ||
+        (opened && !firstLook(value, opened))
+      ) {
+        return false;
+      }
+
+      for (const key in value) {
+        budget -= 1;
+
+        if (budget < 0) {
+          return false;
+        }
+
+        const item = (value as Record<string, unknown>)[key];
+
+        if (
+          typeof item === "object"
+            ? item !== null && holdsHandle(item, opened, depth + 1)
+            : typeof item === "function" && QUERY_PLAN in item
+        ) {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    if (
+      COLUMN_EXPRESSION in value ||
+      PREDICATE_EXPRESSION in value ||
+      ORDERING_EXPRESSION in value
+    ) {
+      return true;
+    }
+
+    // Bytes hold numbers only.
+    if (
+      ArrayBuffer.isView(value) ||
+      typeof (value as { toJSON?: unknown }).toJSON === "function" ||
+      (opened && !firstLook(value, opened))
+    ) {
+      return false;
+    }
+
+    return itemsHoldHandle(
+      Object.keys(value).map(
+        (key) => Object.getOwnPropertyDescriptor(value, key)?.value,
+      ),
+      opened,
+      depth + 1,
+    );
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The search of a whole value; `opened` as for `holdsHandle`. It throws
+ * nothing. A search inside a search (a getter of the value that builds a
+ * query) leaves the outer one as it was.
+ */
+const valueHoldsHandle = (
+  value: object,
+  opened: Opened | undefined,
+  allowed: number,
+): boolean => {
+  const outerBare = bare;
+  const outerDeeper = deeper;
+  const outerBudget = budget;
+
+  bare = plainIsBare();
+  deeper = undefined;
+  budget = allowed;
+
+  let found = holdsHandle(value, opened, 0);
+
+  while (!found && deeper !== undefined) {
+    const part = (deeper as object[]).pop();
+
+    if (part === undefined) {
+      break;
+    }
+
+    found = holdsHandle(part, opened, 0);
+  }
+
+  bare = outerBare;
+  deeper = outerDeeper;
+  budget = outerBudget;
+
+  return found;
+};
+
 export const valueNode = (value: unknown, codec?: RuntimeCodec): ValueNode => {
   if (value && typeof value === "object" && COLUMN_EXPRESSION in value) {
     const node = (value as SelectedColumn)[COLUMN_EXPRESSION].node;
@@ -158,6 +396,34 @@ export const valueNode = (value: unknown, codec?: RuntimeCodec): ValueNode => {
 
   // Literal shapes instead of spreads: a bulk insert builds one node per value.
   const encoded = cloneParameter(encodeValue(value, codec));
+
+  // A list or an object that is bound as it is, or as its JSON text, may
+  // hold a handle; a text its codec wrote in another way holds none, and a
+  // customType() that encodes its values itself has had its say.
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    (typeof encoded === "string"
+      ? isJsonCast(codec)
+      : typeof encoded === "object" && encoded !== null) &&
+    !(
+      codec &&
+      (encodesItself(codec) || (codec.element && encodesItself(codec.element)))
+    )
+  ) {
+    if (
+      valueHoldsHandle(
+        value,
+        typeof encoded === "string" ? undefined : { objects: undefined },
+        searchBudget(encoded),
+      )
+    ) {
+      throw new Error(
+        "symmetria: a prepared parameter, a column or an expression cannot sit inside a list or a JSON value, which is bound whole as one parameter (it would be written as {}); pass the whole list or object as one parameter instead: prepare({ labels: text.array, meta: jsonb() }, …)",
+      );
+    }
+  }
+
   const cast = codec?.parameterCast;
   const sqlType = codec?.sqlType;
 
@@ -879,6 +1145,28 @@ export const jsonSetValue = (value: unknown): ValueNode => {
   return freeze({ kind: "coalesce", values: freeze([node, JSON_NULL]) });
 };
 
+/** What opens the SQL of a `set()`: the changed document, or the document as it is. */
+const SET_OR_KEPT = "COALESCE(";
+
+/**
+ * The parts of an earlier `set()` that the next one in a chain goes on from:
+ * its `jsonb_set(…)` and the document the chain started with. Inside the next
+ * `jsonb_set(…)` the earlier one stands in parentheses, as raw SQL does.
+ */
+const earlierSet = (
+  node: ValueNode,
+): { updated: ValueNode; document: ValueNode } | undefined =>
+  node.kind === "raw" && node.wraps && node.parts[0] === SET_OR_KEPT
+    ? {
+        updated: freeze({
+          kind: "raw" as const,
+          parts: (node.parts[1] as Extract<ValueNode, { kind: "raw" }>).parts,
+          sqlType: "jsonb",
+        }),
+        document: node.parts[3] as ValueNode,
+      }
+    : undefined;
+
 export const HANDLE_MEMO = Symbol("symmetria.query.memo");
 
 export type HandleMemo = {
@@ -956,26 +1244,46 @@ export class ColumnHandle {
     }
 
     const keys = jsonPathKeys(Array.isArray(path) ? path : [path]);
+    const earlier = earlierSet(description.node);
 
-    // The keys are bound like those of path(); only the template's text is SQL.
+    // `COALESCE(jsonb_set(NULLIF(document, 'null'::jsonb), …), document)`:
+    // jsonb_set() fails on a scalar, and a document that is JSON null is no
+    // more a place to set a key in than one that is SQL NULL, so it is read
+    // as NULL there and the document comes back as it is. A chain reads the
+    // document twice, however long it is. Both wrappers are marked `wraps`,
+    // so a page cursor's shape and schema DDL keep the bare jsonb_set() that
+    // earlier versions wrote. The keys are bound like those of path(); only
+    // the template's text is SQL.
     return createExpression({
       ...description,
       node: freeze({
         kind: "raw",
         parts: freeze([
-          "jsonb_set(",
-          description.node,
-          ", ARRAY[",
-          ...keys.flatMap((key, position) => [
-            ...(position ? [", "] : []),
-            freeze({ kind: "parameter" as const, value: String(key) }),
-            "::text",
-          ]),
-          "], ",
-          jsonSetValue(value),
-          ", true)",
+          SET_OR_KEPT,
+          freeze({
+            kind: "raw" as const,
+            parts: freeze([
+              "jsonb_set(",
+              earlier?.updated ?? jsonNullAsNull(description, true),
+              ", ARRAY[",
+              ...keys.flatMap((key, position) => [
+                ...(position ? [", "] : []),
+                freeze({ kind: "parameter" as const, value: String(key) }),
+                "::text",
+              ]),
+              "], ",
+              jsonSetValue(value),
+              ", true)",
+            ]),
+            sqlType: "jsonb",
+            delimited: true as const,
+          }),
+          ", ",
+          earlier?.document ?? description.node,
+          ")",
         ]),
         sqlType: "jsonb",
+        wraps: true,
       }),
     });
   }

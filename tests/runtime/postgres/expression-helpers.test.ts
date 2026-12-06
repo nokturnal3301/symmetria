@@ -298,4 +298,103 @@ describe.skipIf(!databaseUrl)("dateTrunc() and set() on PostgreSQL", () => {
       { note: "prepared" },
     ]);
   });
+
+  test("a document that is JSON null stays JSON null, as a NULL column stays NULL; another scalar fails", async () => {
+    // JSON null reaches a nullable column from SQL, and is what JS null is
+    // stored as in a NOT NULL one.
+    await isolated.driver.execute({
+      sql: `INSERT INTO users (name, settings, draft, created_at, born) VALUES ('Null', 'null', 'null', now(), '2000-01-01')`,
+      parameters: [],
+    });
+    const kinds = async () => {
+      const result = await isolated.driver.execute({
+        sql: `SELECT name, jsonb_typeof(settings) AS settings, jsonb_typeof(draft) AS draft FROM users WHERE name IN ('Bob', 'Null') ORDER BY name`,
+        parameters: [],
+      });
+
+      return Array.isArray(result) ? result : result.rows;
+    };
+    const before = await kinds();
+
+    expect(before).toEqual([
+      { name: "Bob", settings: "object", draft: "object" },
+      { name: "Null", settings: "null", draft: "null" },
+    ]);
+
+    try {
+      // It failed with PostgreSQL's "cannot set path in scalar".
+      expect(
+        await database.users(
+          (user) => ({
+            draft: user.draft.set("step", 2),
+            chained: user.draft.set("step", 2).set("label", "x"),
+            settings: user.settings.set("theme", "dark"),
+            step: user.draft.set("step", 2).path("step"),
+          }),
+          { where: { name: "Null" } },
+        ),
+        // The NOT NULL column's type has no null: SQL wrote this one.
+      ).toEqual([
+        { draft: null, chained: null, settings: null as never, step: null },
+      ]);
+      expect(
+        await database.users((user) => ({ name: user.name }), {
+          where: (user) => user.draft.set("step", 2).is(null),
+        }),
+      ).toEqual([{ name: "Null" }]);
+
+      // An UPDATE of every such row changes the objects and keeps the nulls.
+      const written = await database.users
+        .update(({ draft, settings }) => ({
+          draft: draft.set("step", 7).set("label", "seven"),
+          settings: settings.set("theme", "dark"),
+        }))
+        .where((user) => user.name.in(["Bob", "Null"]))
+        .returning((user) => ({ name: user.name, draft: user.draft }));
+
+      expect(written.sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+        { name: "Bob", draft: { step: 7, label: "seven" } },
+        { name: "Null", draft: null },
+      ]);
+      expect(await kinds()).toEqual(before);
+
+      const stepped = prepare({ step: int }, (parameters) =>
+        database.users
+          .update(({ draft }) => ({
+            draft: draft.set("step", parameters.step),
+          }))
+          .where((user) => user.name.is("Null"))
+          .returning((user) => ({ draft: user.draft })),
+      );
+
+      expect(await stepped.execute({ step: 8 })).toEqual([{ draft: null }]);
+      expect(await kinds()).toEqual(before);
+
+      // A JSON string or number is no place for a key, and still says so.
+      await isolated.driver.execute({
+        sql: `INSERT INTO users (name, settings, draft, created_at, born) VALUES ('Text', '"text"', '5', now(), '2000-01-01')`,
+        parameters: [],
+      });
+      await expect(
+        database
+          .users((user) => ({ draft: user.draft.set("step", 2) }), {
+            where: { name: "Text" },
+          })
+          .execute(),
+      ).rejects.toThrow("cannot set path in scalar");
+      await expect(
+        database.users
+          .update(({ settings }) => ({
+            settings: settings.set("theme", "dark"),
+          }))
+          .where((user) => user.name.is("Text"))
+          .execute(),
+      ).rejects.toThrow("cannot set path in scalar");
+    } finally {
+      await isolated.driver.execute({
+        sql: `DELETE FROM users WHERE name IN ('Null', 'Text')`,
+        parameters: [],
+      });
+    }
+  });
 });

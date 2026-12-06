@@ -7,6 +7,7 @@ import { serveProfiler } from "./http";
 import { cloneParameter } from "../query/codecs";
 import { postgresRenderer } from "../query/compile/postgres/render";
 import {
+  CLOSE_REFUSAL,
   CONNECTION_CLAIM,
   normalizeResult,
   type CompiledQuery,
@@ -366,6 +367,9 @@ export const createProfiler = (
     Object.freeze({
       ...(CONNECTION_CLAIM in driver
         ? { [CONNECTION_CLAIM]: driver[CONNECTION_CLAIM] }
+        : {}),
+      ...(CLOSE_REFUSAL in driver
+        ? { [CLOSE_REFUSAL]: driver[CLOSE_REFUSAL] }
         : {}),
       execute: wrapExecutor(driver.execute, driver.execute),
       close: driver.close,

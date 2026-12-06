@@ -324,17 +324,68 @@ const literalSpellings = (sql: string): string => {
 };
 
 /**
+ * A tree with each `NULLIF(x, 'null'::jsonb)` replaced by its `x`: the call
+ * the schema puts around a JSON value to read JSON null as NULL.
+ */
+const withoutJsonNull = (node: unknown): unknown => {
+  if (Array.isArray(node)) {
+    return node.map(withoutJsonNull);
+  }
+
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+
+  const {
+    kind,
+    name,
+    arguments: values,
+  } = node as {
+    kind?: unknown;
+    name?: unknown;
+    arguments?: readonly SqlExpression[];
+  };
+  const second = values?.[1];
+
+  return kind === "call" &&
+    String(name).toLowerCase() === "nullif" &&
+    values?.length === 2 &&
+    second?.kind === "cast" &&
+    second.type === "jsonb" &&
+    second.value.kind === "constant" &&
+    !second.value.numeric &&
+    second.value.value === "null"
+    ? withoutJsonNull(values[0])
+    : Object.fromEntries(
+        Object.entries(node).map(([key, value]) => [
+          key,
+          withoutJsonNull(value),
+        ]),
+      );
+};
+
+/**
  * The comparison key of a CHECK expression, index predicate or key expression:
  * two expressions with equal keys are the same expression. SQL the parser does
  * not model is compared by its text, with whitespace collapsed and literals in
- * one spelling.
+ * one spelling. `plainJsonNull` leaves out the calls that read JSON null as
+ * NULL (see withoutJsonNull): two expressions equal only then differ in
+ * nothing else.
  */
 export const expressionKey = (
   sql: string,
   columns?: ReadonlyMap<string, string>,
+  plainJsonNull = false,
 ): string => {
   try {
-    return printKey(simplifyExpression(parseExpression(sql), columns));
+    const tree = parseExpression(sql);
+
+    return printKey(
+      simplifyExpression(
+        plainJsonNull ? (withoutJsonNull(tree) as SqlExpression) : tree,
+        columns,
+      ),
+    );
   } catch (error) {
     if (error instanceof UnsupportedExpression) {
       return literalSpellings(sql).replace(/\s+/g, " ").trim();
@@ -368,6 +419,7 @@ export const readExpression = (
 export const indexKeyKey = (
   key: string,
   columns?: ReadonlyMap<string, string>,
+  plainJsonNull = false,
 ): string => {
   const ordering = /(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$/i.exec(
     key,
@@ -376,5 +428,5 @@ export const indexKeyKey = (
   const nulls = ordering[2]?.toUpperCase();
   const defaultNulls = descending ? "FIRST" : "LAST";
 
-  return `${expressionKey(key.slice(0, ordering.index), columns)}${descending ? " DESC" : ""}${nulls && nulls !== defaultNulls ? ` NULLS ${nulls}` : ""}`;
+  return `${expressionKey(key.slice(0, ordering.index), columns, plainJsonNull)}${descending ? " DESC" : ""}${nulls && nulls !== defaultNulls ? ` NULLS ${nulls}` : ""}`;
 };

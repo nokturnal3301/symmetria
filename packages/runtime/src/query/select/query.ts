@@ -10,6 +10,7 @@ import {
   quoteIdentifier,
   rowDecoder,
 } from "../compile";
+import { batchCollectors } from "../plan/batching";
 import { derivedBinding } from "../plan/derived";
 import { queryOccurrence } from "../plan/occurrence";
 import { executePage } from "./pagination";
@@ -829,9 +830,15 @@ export const createQueryFactory = (
             names,
           );
         },
-        async execute(this: QueryHandle) {
-          return (await executePlan(runnable(this[QUERY_STATE]), executor))
-            .rows;
+        execute(this: QueryHandle) {
+          const state = this[QUERY_STATE];
+          const rows = async () =>
+            (await executePlan(runnable(state), executor)).rows;
+
+          // Inside a $batch() it is one of the batch's reads; see deferredRead.
+          return executor && batchCollectors.has(executor)
+            ? deferredRead(rows, executor)
+            : rows();
         },
         [Symbol.toStringTag]: QUERY_TAG,
         then(

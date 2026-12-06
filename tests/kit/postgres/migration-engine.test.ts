@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { createContext, runInContext } from "node:vm";
 import {
   schema,
   table,
@@ -1578,6 +1579,340 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
             expect((await runner().status()).at(-1)?.running).toBeUndefined();
           }
         }
+      }),
+    30000,
+  );
+
+  // A none migration needs a session, which a transaction pooler does not give.
+  test.skipIf(transactionPooling)(
+    "a listener that throws when told of a failed statement does not replace the migration's error",
+    () =>
+      sandbox(async ({ directory, runner }) => {
+        await generateMigration({
+          directory,
+          name: "initial",
+          snapshot: schema({ records: { id: int.auto } }).$snapshot(),
+        });
+        await runner().migrate();
+
+        // Before or after a statement nothing has failed yet: a listener
+        // that throws there stops the run with its own error.
+        const added = (await generateMigration({
+          directory,
+          name: "note",
+          snapshot: schema({
+            records: { id: int.auto, note: text.nullable },
+          }).$snapshot(),
+        }))!;
+
+        for (const point of ["statement-start", "statement-end"] as const) {
+          await expect(
+            runner({
+              onEvent: (event) => {
+                if (event.type === point) {
+                  throw new Error(`stopped at ${point}`);
+                }
+              },
+            }).migrate(),
+          ).rejects.toThrow(`stopped at ${point}`);
+          expect((await runner().status()).at(-1)).toEqual({
+            id: added.id,
+            status: "pending",
+          });
+        }
+
+        await runner().migrate();
+
+        for (const transaction of ["batch", "none"] as const) {
+          const failing = (await generateMigration({
+            directory,
+            name: `failing_${transaction}`,
+            empty: true,
+            transaction,
+          }))!;
+          const up = join(directory, failing.id, "up.sql");
+
+          await writeFile(
+            up,
+            `ALTER TABLE records ADD COLUMN ${transaction} text;\nSELECT 1 / 0;\n`,
+          );
+
+          const events: string[] = [];
+          const error = await runner({
+            // A logger or a metrics client that fails.
+            onEvent: (event) => {
+              events.push(`${event.statement}:${event.type}`);
+
+              if (event.type === "statement-error") {
+                throw new Error("the logger is down");
+              }
+            },
+          })
+            .migrate()
+            .then(
+              () => undefined,
+              (failure: unknown) => failure as MigrationExecutionError,
+            );
+
+          expect(events).toEqual([
+            "1:statement-start",
+            "1:statement-end",
+            "2:statement-start",
+            "2:statement-error",
+          ]);
+          // The statement's failure, with what the listener threw as a line.
+          expect(error).toBeInstanceOf(MigrationExecutionError);
+          expect(error).toMatchObject({
+            migration: failing.id,
+            statement: 2,
+            sqlState: "22012",
+          });
+          expect(error!.message).toBe(
+            `symmetria: migration "${failing.id}" failed (up, statement 2, SQLSTATE 22012): division by zero\nThe onEvent listener threw when told of this failure: the logger is down\n\nSQL:\nSELECT 1 / 0`,
+          );
+
+          if (transaction === "batch") {
+            expect((await runner().status()).at(-1)).toEqual({
+              id: failing.id,
+              status: "pending",
+            });
+            await writeFile(up, "SELECT 1;\n");
+            await runner().migrate();
+          } else {
+            // The journal records why the migration stopped, not the listener.
+            expect((await runner().status()).at(-1)).toMatchObject({
+              id: failing.id,
+              status: "incomplete",
+              statement: 1,
+              error: expect.stringMatching(
+                /^symmetria: migration "\w+" failed \(up, statement 2, SQLSTATE 22012\): division by zero\n/,
+              ),
+            });
+          }
+        }
+      }),
+    30000,
+  );
+
+  test.skipIf(transactionPooling)(
+    "a promise an onEvent listener returns is never left unhandled, and what a listener throws always has a text",
+    () =>
+      sandbox(async ({ directory, runner }) => {
+        // What the process would hear of as an unhandled rejection.
+        const unhandled: unknown[] = [];
+        const hear = (error: unknown) => {
+          unhandled.push(error);
+        };
+
+        process.on("unhandledRejection", hear);
+
+        try {
+          const initial = (await generateMigration({
+            directory,
+            name: "initial",
+            snapshot: schema({ records: { id: int.auto } }).$snapshot(),
+          }))!;
+          const seen: string[] = [];
+
+          // The listener is synchronous: a promise it returns is not awaited,
+          // so one that fails at every event changes nothing in the run.
+          expect(
+            await runner({
+              onEvent: async (event) => {
+                seen.push(event.type);
+
+                throw new Error("the logger is down");
+              },
+            }).migrate(),
+          ).toEqual([initial.id]);
+          expect(seen).toEqual(["statement-start", "statement-end"]);
+
+          const failing = (await generateMigration({
+            directory,
+            name: "failing",
+            empty: true,
+          }))!;
+
+          await writeFile(
+            join(directory, failing.id, "up.sql"),
+            "SELECT 1;\nSELECT 1 / 0;\n",
+          );
+
+          const message = async (
+            onEvent: NonNullable<MigratorOptions["onEvent"]>,
+          ) => {
+            const error = await runner({ onEvent })
+              .migrate()
+              .then(
+                () => undefined,
+                (failure: unknown) => failure,
+              );
+
+            expect(error).toBeInstanceOf(MigrationExecutionError);
+
+            return (error as Error).message;
+          };
+          const FAILED = `symmetria: migration "${failing.id}" failed (up, statement 2, SQLSTATE 22012): division by zero`;
+          const SQL = "\n\nSQL:\nSELECT 1 / 0";
+          const atError = (fail: () => unknown) => (event: { type: string }) =>
+            event.type === "statement-error" ? fail() : undefined;
+
+          // A promise that has failed by the time the listener returns is
+          // noted like a throw.
+          expect(
+            await message(
+              atError(() => Promise.reject(new Error("the logger is down"))),
+            ),
+          ).toBe(
+            `${FAILED}\nThe onEvent listener threw when told of this failure: the logger is down${SQL}`,
+          );
+          // A promise of another realm, as a listener defined in a node:vm
+          // context returns, is a promise too.
+          expect(
+            await message(
+              atError(
+                runInContext(
+                  '() => Promise.reject(new Error("the logger is down"))',
+                  createContext({}),
+                ),
+              ),
+            ),
+          ).toBe(
+            `${FAILED}\nThe onEvent listener threw when told of this failure: the logger is down${SQL}`,
+          );
+          // One that fails later is not waited for: the error is on its way.
+          expect(
+            await message(
+              atError(async () => {
+                await Bun.sleep(5);
+
+                throw new Error("too late");
+              }),
+            ),
+          ).toBe(`${FAILED}${SQL}`);
+          // A thrown value without text does not take the error's place.
+          expect(
+            await message(
+              atError(() => {
+                throw Object.create(null);
+              }),
+            ),
+          ).toBe(
+            `${FAILED}\nThe onEvent listener threw when told of this failure: a value that cannot be shown as text${SQL}`,
+          );
+
+          // Past the late failure above and the turn in which a rejection
+          // nobody handles is reported.
+          await Bun.sleep(50);
+          expect(unhandled).toEqual([]);
+        } finally {
+          process.off("unhandledRejection", hear);
+        }
+      }),
+    30000,
+  );
+
+  test(
+    "the runner never starts or awaits what an onEvent listener returns",
+    () =>
+      sandbox(async ({ directory, runner, other, rows }) => {
+        const logs = schema({ log: { id: int.auto, line: text } });
+
+        await generateMigration({
+          directory,
+          name: "initial",
+          snapshot: logs.$snapshot(),
+        });
+        await runner().migrate();
+
+        // An application's database on a pool of its own; every statement
+        // it sends is counted.
+        let sent = 0;
+        const app = createDatabase({
+          schema: logs,
+          driver: {
+            ...other,
+            execute: (query) => {
+              sent += 1;
+
+              return other.execute(query);
+            },
+          },
+        });
+        let started = 0;
+
+        // Each of these runs when something calls its own `then`: a write, a
+        // query and a read are lazy, and so is a hand-made thenable.
+        for (const [what, returned] of [
+          ["a write", (type: string) => app.log.insert({ line: type })],
+          ["a query", () => app.log((log) => ({ line: log.line }))],
+          ["a read", () => app.log.count()],
+          [
+            "a thenable",
+            () => ({
+              then: () => {
+                started += 1;
+
+                throw new Error("started");
+              },
+            }),
+          ],
+          [
+            "a promise whose own then fails",
+            () =>
+              Object.assign(Promise.resolve(), {
+                then: () => {
+                  started += 1;
+
+                  throw new Error("started");
+                },
+              }),
+          ],
+          [
+            "a promise whose constructor cannot be read",
+            () =>
+              Object.defineProperty(Promise.resolve(), "constructor", {
+                get: () => {
+                  throw new Error("no constructor");
+                },
+              }),
+          ],
+          [
+            "a value that cannot be looked at",
+            () => {
+              const { proxy, revoke } = Proxy.revocable({}, {});
+
+              revoke();
+
+              return proxy;
+            },
+          ],
+        ] as const) {
+          const three = (await generateMigration({
+            directory,
+            name: "three",
+            empty: true,
+          }))!;
+
+          await writeFile(
+            join(directory, three.id, "up.sql"),
+            "SELECT 1;\nSELECT 2;\nSELECT 3;\n",
+          );
+          // The run ends as it does without a listener, at every event.
+          expect([
+            what,
+            await runner({ onEvent: (event) => returned(event.type) })
+              .migrate()
+              .catch((error: Error) => error.message),
+          ]).toEqual([what, [three.id]]);
+        }
+
+        // Time for anything that was started to arrive.
+        await Bun.sleep(100);
+        expect({ sent, started }).toEqual({ sent: 0, started: 0 });
+        expect(await rows("SELECT count(*)::int AS n FROM log")).toEqual([
+          { n: 0 },
+        ]);
       }),
     30000,
   );

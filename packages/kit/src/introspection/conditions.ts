@@ -48,7 +48,10 @@ export type ScopeColumn = {
   readonly value: ValueKind;
 };
 
-/** The columns a condition can name, by SQL name. */
+/**
+ * The columns a declared condition can name, by SQL name. A condition that
+ * names any other column stays `sql`.
+ */
 export type ConditionScope = ReadonlyMap<string, ScopeColumn>;
 
 /** A condition in the DSL, with the functions it imports (`and`, `or`, `not`). */

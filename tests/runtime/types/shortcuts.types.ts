@@ -11,6 +11,13 @@ import {
   count,
   maximum,
   sql,
+  one,
+  many,
+  jsonb,
+  defaultValue,
+  type Decimal,
+  type InferInsert,
+  type InferUpdate,
 } from "../../../packages/runtime/src";
 
 type AreEqual<Actual, Expected> = [Actual] extends [Expected]
@@ -167,10 +174,10 @@ const model = schema({ users, posts, logs });
     AreEqual<
       typeof running,
       {
-        views: `${number}` | null;
+        views: Decimal | null;
         seen: number;
         top: bigint | null;
-        plain: `${number}` | null;
+        plain: Decimal | null;
       }[]
     >
   >;
@@ -185,7 +192,7 @@ const model = schema({ users, posts, logs });
     views: sum(post.views),
   }));
   type Totals = Expect<
-    AreEqual<typeof totals, { posts: number; views: `${number}` | null }>
+    AreEqual<typeof totals, { posts: number; views: Decimal | null }>
   >;
 }
 
@@ -262,6 +269,133 @@ const model = schema({ users, posts, logs });
   });
   // @ts-expect-error a bare table does not execute
   model.users.execute();
+}
+
+{
+  // Every object inherits `constructor`, `toString` and the other members of
+  // Object.prototype. Columns, relations and JSON keys with those names leave
+  // the object forms as they are for objects that do not name them.
+  const teams = table({ id: int.auto, name: text, toString: many });
+  const results = table({
+    id: int.auto,
+    constructor: text,
+    valueOf: one(teams.toString),
+    points: int,
+    hasOwnProperty: text.nullable,
+    toLocaleString: text.default("en"),
+    isPrototypeOf: int.nullable,
+    propertyIsEnumerable: bool.default(false),
+    meta: jsonb<{ driver: string; constructor: string }>().nullable,
+  });
+  const racing = schema({ teams, results });
+
+  racing.results({ where: { points: 25 } });
+  racing.results({ where: () => ({ points: 25 }) });
+  racing.results({ where: { constructor: "Ferrari", hasOwnProperty: null } });
+  racing.results({ orderBy: { id: "asc" } });
+  racing.results({ orderBy: [{ constructor: "desc" }, { id: "asc" }] });
+  racing.results.update({ points: 18 }, { where: { id: 1 } });
+  racing.results.update({ constructor: "McLaren", toLocaleString: "de" }).all();
+  racing.results.update({ toLocaleString: defaultValue }).all();
+  racing.results.byId(1).update({ points: 18 });
+  racing.results.find({ id: 1 });
+  racing.results.get({ id: 1 });
+  racing.results.delete({ where: { points: 0 } });
+  racing.teams((team) => ({
+    wins: team.toString({ where: { points: 25 } }).count(),
+  }));
+  racing
+    .results((result) => ({ id: result.id, constructor: result.constructor }))
+    .cte("named")({ orderBy: { id: "asc" } });
+  // Inserts leave out the optional ones, flat and nested.
+  racing.results.insert({ constructor: "Ferrari", valueOfId: 1, points: 25 });
+  racing.results.insert({
+    constructor: "Ferrari",
+    valueOfId: 1,
+    points: 25,
+    toLocaleString: defaultValue,
+    isPrototypeOf: undefined,
+  });
+  racing.results.insert({
+    constructor: "Ferrari",
+    valueOf: { connect: 1 },
+    points: 25,
+    hasOwnProperty: "x",
+  });
+  racing.results
+    .insert({ constructor: "Ferrari", valueOfId: 1, points: 25 })
+    .onConflict("id")
+    .doUpdate({ points: 26 });
+  racing.results.upsert(
+    { constructor: "Ferrari", valueOfId: 1, points: 25 },
+    { by: "id" },
+  );
+  racing.teams.insert({ name: "Ferrari" });
+  racing.teams.insert({
+    name: "Ferrari",
+    toString: { create: [{ constructor: "Ferrari", points: 25 }] },
+  });
+  const typed: InferInsert<typeof racing.results> = {
+    constructor: "Ferrari",
+    valueOfId: 1,
+    points: 25,
+  };
+  const patch: InferUpdate<typeof racing.results> = { points: 1 };
+  void typed;
+  void patch;
+  racing.results({ where: (result) => result.meta.contains({ driver: "x" }) });
+
+  // What the object forms refuse stays refused for such a table.
+  racing.results({
+    // @ts-expect-error no such column
+    where: { point: 25 },
+  });
+  racing.results({
+    // @ts-expect-error the points are a number
+    where: { points: "25" },
+  });
+  racing.results({
+    // @ts-expect-error the constructor is text
+    where: { constructor: 5 },
+  });
+  racing.results({
+    // @ts-expect-error a relation is not a column
+    where: { valueOf: 1 },
+  });
+  racing.results({
+    // @ts-expect-error a direction is "asc" or "desc"
+    orderBy: { constructor: "up" },
+  });
+  // @ts-expect-error the constructor is text
+  racing.results.update({ constructor: 5 }).all();
+  // @ts-expect-error no such column
+  racing.results.update({ point: 1 }).all();
+  // @ts-expect-error a required column has no default
+  racing.results.update({ constructor: defaultValue }).all();
+  // @ts-expect-error a column beside the key
+  racing.results.find({ id: 1, points: 25 });
+  // @ts-expect-error also one named like an inherited member
+  racing.results.find({ id: 1, constructor: "Ferrari" });
+  // @ts-expect-error the required constructor is missing
+  racing.results.insert({ valueOfId: 1, points: 25 });
+  racing.results.insert({
+    constructor: "Ferrari",
+    valueOfId: 1,
+    points: 25,
+    // @ts-expect-error an optional column keeps its type
+    hasOwnProperty: 5,
+  });
+  racing.teams.insert({
+    name: "Ferrari",
+    // @ts-expect-error a nested row needs its required columns too
+    toString: { create: [{ points: 25 }] },
+  });
+  // @ts-expect-error a relation takes connect, create or connectOrCreate
+  racing.results.insert({ constructor: "Ferrari", valueOf: 1, points: 25 });
+  racing.results({
+    // @ts-expect-error the JSON key is text
+    where: (result) => result.meta.contains({ constructor: 5 }),
+  });
 }
 
 {

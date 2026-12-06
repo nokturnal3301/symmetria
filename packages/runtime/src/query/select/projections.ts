@@ -140,6 +140,8 @@ export const returningProjection = (
     }),
     {
       ...shapeExpressions,
+      // The written row's own columns, as in a query: `{ ...row, extra }`.
+      row: { ...row },
       join: unsupported,
       innerJoin: unsupported,
       leftJoin: unsupported,

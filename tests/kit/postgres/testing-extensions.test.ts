@@ -252,3 +252,58 @@ test.skipIf(!databaseUrl)(
     }
   },
 );
+
+test.skipIf(!databaseUrl)(
+  "a close() the fixture's own driver refuses changes nothing, and the fixture closes once the session has ended",
+  async () => {
+    for (const inside of ["session", "transaction"] as const) {
+      const fixture = await testDatabase({
+        url: databaseUrl!,
+        schema: schema({ logs: table({ id: int.auto, message: text }) }),
+        prefix: "symmetria_refused",
+        driver: postgres,
+        max: 2,
+      });
+      const there = async () =>
+        rows(
+          await admin!.execute({
+            sql: "SELECT 1 FROM pg_namespace WHERE nspname = $1",
+            parameters: [fixture.namespace],
+          }),
+        ).length === 1;
+      const refusal = () =>
+        fixture.close().then(
+          () => "closed",
+          (error: Error) => error.message,
+        );
+
+      try {
+        // Inside its own session or transaction the driver refuses the
+        // close, since each would wait for the other.
+        expect(await fixture.driver[inside]!(refusal)).toStartWith(
+          `symmetria: close() was called inside a ${inside}() of the same driver`,
+        );
+        // Nothing was dropped and the pool is open.
+        expect(await there()).toBe(true);
+        await fixture.database.logs.insert({ message: "still here" });
+        expect(
+          await fixture.database.logs((log) => ({ message: log.message })),
+        ).toEqual([{ message: "still here" }]);
+
+        // The refusal is not the answer of every later close().
+        await fixture.close();
+        await fixture.close();
+        expect(await there()).toBe(false);
+        await expect(
+          fixture.driver.execute({ sql: "SELECT 1", parameters: [] }),
+        ).rejects.toThrow(/closed/);
+      } finally {
+        await fixture.close().catch(() => {});
+        await admin!.execute({
+          sql: `DROP SCHEMA IF EXISTS "${fixture.namespace}" CASCADE`,
+          parameters: [],
+        });
+      }
+    }
+  },
+);

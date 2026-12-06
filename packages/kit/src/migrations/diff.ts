@@ -17,7 +17,13 @@ import {
   utcConversion,
   widens,
 } from "./conversions";
-import { CAUTION_NOTE, DESTRUCTIVE_NOTE } from "./sql-lint";
+import {
+  CAUTION_NOTE,
+  DESTRUCTIVE_NOTE,
+  JSON_NULL_ADVICE,
+  JSON_NULL_NOTE,
+  jsonNullMessage,
+} from "./sql-lint";
 import { defaultKey } from "./default-values";
 import type { CompiledQuery, SchemaSnapshot } from "symmetria";
 import {
@@ -128,26 +134,30 @@ const anonymous = (definition: unknown): unknown =>
  * A check or index as the diff compares it: without names, and with its
  * expressions in normalized form, so rendering differences (outer parentheses,
  * literal casts, `= TRUE`, `= ANY (ARRAY[…])` for `IN`) are no change.
- * `columns` maps column names to SQL types.
+ * `columns` maps column names to SQL types. `plainJsonNull` leaves out the
+ * calls that read JSON null as NULL (see jsonNullOnly).
  */
 const comparable = (
   definition: unknown,
   columns: ReadonlyMap<string, string>,
+  plainJsonNull = false,
 ): unknown => {
   const entry = anonymous(definition) as Record<string, unknown>;
 
   return {
     ...entry,
     ...(typeof entry.expression === "string"
-      ? { expression: expressionKey(entry.expression, columns) }
+      ? { expression: expressionKey(entry.expression, columns, plainJsonNull) }
       : {}),
     ...(typeof entry.where === "string"
-      ? { where: expressionKey(entry.where, columns) }
+      ? { where: expressionKey(entry.where, columns, plainJsonNull) }
       : {}),
     ...(Array.isArray(entry.keys)
       ? {
           keys: entry.keys.map((key) =>
-            typeof key === "string" ? indexKeyKey(key, columns) : key,
+            typeof key === "string"
+              ? indexKeyKey(key, columns, plainJsonNull)
+              : key,
           ),
         }
       : {}),
@@ -200,7 +210,13 @@ export const renamedDefinitions =
         )
       : definition;
 
-/** A definition survives when only renamed columns changed and no column it uses is retyped or dropped. */
+/**
+ * A definition survives when only renamed columns changed and no column it
+ * uses is retyped or dropped. Not a `bm25` index over a renamed column:
+ * pg_search keeps the column names inside the index, and under the old name
+ * every search fails, after a renamed key column every read and write of the
+ * table too, until the index is built again.
+ */
 export const changedDefinition = (
   pair: DefinitionScope,
   previous: unknown,
@@ -214,9 +230,40 @@ export const changedDefinition = (
 
   return (
     pair.affected.some((name) => text.includes(escapedJSON(name))) ||
+    ((previous as { method?: unknown }).method === "bm25" &&
+      canonicalJSON(pair.renamed(previous)) !== text) ||
     !equal(
       comparable(pair.renamed(previous), pair.types),
       comparable(next, pair.types),
+    )
+  );
+};
+
+/**
+ * Whether a check or index differs from the one it replaces only in reading
+ * JSON null as NULL: its conditions hold `NULLIF(x, 'null'::jsonb)` where the
+ * earlier ones hold `x`, and nothing else differs. That is what the schema
+ * writes for `is(null)`, `isNot()`, `notIn()`, `isDistinctFrom()` and range
+ * comparisons of a JSON value, and what releases before 3.2.0 and 3.4.0 did
+ * not, so the declaration behind both may be the same. Best effort: SQL the
+ * parser does not model compares by its text and is never found to be so.
+ */
+export const jsonNullOnly = (
+  pair: DefinitionScope,
+  previous: unknown,
+  next: unknown,
+): boolean => {
+  if (!previous || !next) {
+    return false;
+  }
+
+  const earlier = pair.renamed(previous);
+
+  return (
+    !equal(comparable(earlier, pair.types), comparable(next, pair.types)) &&
+    equal(
+      comparable(earlier, pair.types, true),
+      comparable(next, pair.types, true),
     )
   );
 };
@@ -689,6 +736,22 @@ const direction = (
       definition,
       checkMatches.get(pair)?.get(definition.sqlName),
     );
+
+  /**
+   * The comment before the statement that builds a check or an index again
+   * for no other reason than how it reads JSON null (see jsonNullOnly): the
+   * SQL alone does not say why an unchanged declaration is rebuilt, or that
+   * rows the earlier condition accepted can now be refused. Up migrations
+   * only: a rollback puts back what the database had.
+   */
+  const jsonNullNote = (
+    pair: TablePair,
+    previous: unknown,
+    next: { sqlName: string; unique?: boolean },
+  ): string =>
+    !reverse && jsonNullOnly(pair, previous, next)
+      ? `${JSON_NULL_NOTE} ${commentText(jsonNullMessage("unique" in next ? (next.unique ? "Unique index" : "Index") : "CHECK constraint", next.sqlName))}\n-- ${JSON_NULL_ADVICE}\n`
+      : "";
 
   const referenceKey = (table: string, column: string): string =>
     canonicalJSON([table, column]);
@@ -1272,7 +1335,7 @@ const direction = (
       if (!previous || changedCheck(pair, previous)) {
         created.add(definition.sqlName);
         statements.push(
-          `${alter} ADD ${checkSQL(definition)}${online ? " NOT VALID" : ""}`,
+          `${jsonNullNote(pair, previous, definition)}${alter} ADD ${checkSQL(definition)}${online ? " NOT VALID" : ""}`,
         );
 
         if (online) {
@@ -1316,13 +1379,24 @@ const direction = (
 
       if (!pair || previous === undefined || droppedIndexes.has(previous)) {
         created.add(definition.sqlName);
+        const note = pair
+          ? jsonNullNote(
+              pair,
+              pair.before.indexes.find(
+                (candidate) => candidate.sqlName === previous,
+              ),
+              definition,
+            )
+          : "";
         statements.push(
-          online
-            ? indexSQL(table, definition).replace(
-                /^(CREATE (?:UNIQUE )?INDEX) /,
-                "$1 CONCURRENTLY ",
-              )
-            : indexSQL(table, definition),
+          `${note}${
+            online
+              ? indexSQL(table, definition).replace(
+                  /^(CREATE (?:UNIQUE )?INDEX) /,
+                  "$1 CONCURRENTLY ",
+                )
+              : indexSQL(table, definition)
+          }`,
         );
       }
     }

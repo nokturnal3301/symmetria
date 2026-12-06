@@ -26,6 +26,7 @@ import {
   executeSQL,
   executionPlan,
   migrationLockHolder,
+  reason,
   waitsWithoutBlocking,
   withMigrationConnection,
   type ExecutionOptions,
@@ -89,7 +90,22 @@ const JOURNAL_FALLBACK_TIMEOUT_MS = 10000;
  * sessions): unlike a pooled connection lost with the session, trying again
  * soon does not help.
  */
-const REFUSED_STATES = new Set(["08001", "08004", "57P03", "53300"]);
+export const REFUSED_STATES = new Set(["08001", "08004", "57P03", "53300"]);
+
+/**
+ * A snapshot without the embedding records of its searches: what a snapshot
+ * saved before those records holds, and all a database can show, as no SQL
+ * tells a record.
+ */
+const withoutEmbeddingRecords = (
+  snapshot: MigrationSnapshot,
+): MigrationSnapshot => ({
+  ...snapshot,
+  tables: snapshot.tables.map((table) => ({
+    ...table,
+    columns: table.columns.map(({ embedding: _record, ...column }) => column),
+  })),
+});
 
 /** Names the migrations whose identical schema hash makes a baseline ambiguous. */
 const ambiguousBaseline = (migrations: readonly Migration[]): Error =>
@@ -321,9 +337,7 @@ export const migrator = (options: MigratorOptions) => {
     // Generate keeps the snapshot from before the latest migration in
     // meta/migration.json (`undo`): the boundary a retry of it goes back to.
     // A verification server, which replays the SQL itself, comes first.
-    const { undo } = state as MigrationState & {
-      undo?: { snapshot: MigrationSnapshot };
-    };
+    const { undo } = state;
     const expected =
       snapshot ??
       (target < 0
@@ -389,10 +403,7 @@ export const migrator = (options: MigratorOptions) => {
   ): Promise<void> => {
     const query = {
       sql: `UPDATE ${qualifiedName} SET error = $2 WHERE id = $1 AND state = 'incomplete'`,
-      parameters: [
-        migration.id,
-        error instanceof Error ? error.message : String(error),
-      ],
+      parameters: [migration.id, reason(error)],
     };
 
     try {
@@ -444,11 +455,11 @@ export const migrator = (options: MigratorOptions) => {
           return;
         } catch (failure) {
           committing = false;
-          const reason = databaseError(failure);
+          const cause = databaseError(failure);
 
           if (
-            reason?.kind !== "connection" ||
-            REFUSED_STATES.has(reason.sqlState)
+            cause?.kind !== "connection" ||
+            REFUSED_STATES.has(cause.sqlState)
           ) {
             throw failure;
           }
@@ -488,7 +499,7 @@ export const migrator = (options: MigratorOptions) => {
         }).then(
           () => {
             throw new Error(
-              `no connection answered within ${JOURNAL_FALLBACK_TIMEOUT_MS}ms${lost === undefined ? "" : ` (${lost instanceof Error ? lost.message : String(lost)})`}`,
+              `no connection answered within ${JOURNAL_FALLBACK_TIMEOUT_MS}ms${lost === undefined ? "" : ` (${reason(lost)})`}`,
             );
           },
           () => {},
@@ -496,14 +507,13 @@ export const migrator = (options: MigratorOptions) => {
       ]);
     } catch (failure) {
       timer.abort();
-      const reason =
-        failure instanceof Error ? failure.message : String(failure);
+      const why = reason(failure);
 
       addErrorNote(
         error,
         committing
-          ? `The migration journal may not record this error: ${reason}; a write of it was being committed when the wait ended.`
-          : `The migration journal does not record this error: ${reason}.`,
+          ? `The migration journal may not record this error: ${why}; a write of it was being committed when the wait ended.`
+          : `The migration journal does not record this error: ${why}.`,
       );
     } finally {
       options.signal?.removeEventListener("abort", interrupt);
@@ -926,8 +936,57 @@ export const migrator = (options: MigratorOptions) => {
               migration.manifest.after === hash ? [position] : [],
             );
 
+          /**
+           * The migrations a journal hash stands for once the embedding
+           * records are left out of the local snapshots: a journal written
+           * before those records, or by a database that has not applied the
+           * migration that only saves them, holds the hash without them,
+           * while a squash leaves only hashes with them, and the database is
+           * the same either way. Every migration that ends at a matching
+           * snapshot is a candidate, as with a hash that matches directly.
+           *
+           * Only the snapshots the directory holds can be compared: the
+           * latest, and the one from before the latest migration. A
+           * migration that ends at any other snapshot might match as well,
+           * and one after it would then be recorded without its SQL having
+           * run; so a chain with such a migration has no candidates here.
+           *
+           * A match with the records left out does not say which model the
+           * stored embeddings came from. So a lone candidate is taken only
+           * as the first migration, the baseline a squash writes: all that
+           * follows stays pending and runs. A lone later one would record
+           * what stands before it, the statement that clears the embeddings
+           * of a changed model among it, as applied without running it.
+           */
+          const unrecorded = (hash: string): number[] => {
+            const held = [
+              state.snapshot,
+              ...(state.undo && state.undo.migration === migrations.at(-1)?.id
+                ? [state.undo.snapshot]
+                : []),
+            ].map((snapshot) => ({
+              hash: snapshotHash(snapshot),
+              matches: snapshotHash(withoutEmbeddingRecords(snapshot)) === hash,
+            }));
+            const ends = (migration: Migration) =>
+              held.find((entry) => entry.hash === migration.manifest.after);
+
+            const candidates = migrations.every(ends)
+              ? migrations.flatMap((migration, position) =>
+                  ends(migration)!.matches ? [position] : [],
+                )
+              : [];
+
+            return candidates.length === 1 && candidates[0] !== 0
+              ? []
+              : candidates;
+          };
+
           if (settings.to === undefined && latest) {
-            const matching = matchingHash(latest.snapshotHash);
+            const direct = matchingHash(latest.snapshotHash);
+            const matching = direct.length
+              ? direct
+              : unrecorded(latest.snapshotHash);
             const existing = matching.find(
               (position) =>
                 migrations[position]!.id === latest.id &&

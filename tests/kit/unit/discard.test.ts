@@ -38,6 +38,16 @@ test("discard takes back the latest migration and the snapshot before it", () =>
     // The journal remembers the way back while no database has applied it.
     expect((await journal(directory)).undo.migration).toBe("000002_reply");
 
+    // The loaded state holds what its type says: the chain, the current
+    // snapshot and that one.
+    const loaded = await loadMigrationState(directory);
+
+    expect(Object.keys(loaded)).toEqual(["migrations", "snapshot", "undo"]);
+    expect(loaded.undo).toEqual({
+      migration: "000002_reply",
+      snapshot: before,
+    });
+
     await expect(
       discardMigration({ directory, id: "000001_initial" }),
     ).rejects.toThrow(
@@ -54,6 +64,7 @@ test("discard takes back the latest migration and the snapshot before it", () =>
       "000001_initial",
     ]);
     expect(snapshotHash(state.snapshot)).toBe(snapshotHash(before));
+    expect(state.undo).toBeUndefined();
     expect((await readdir(directory)).sort()).toEqual([
       "000001_initial",
       "meta",

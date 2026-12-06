@@ -10,10 +10,12 @@ import {
 } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { schema, table, int, text, index } from "../../../packages/runtime/src";
+import { embedder } from "../../../packages/runtime/src/entries/search";
 import {
   migrationSnapshot,
   diffSchemas,
   emptySnapshot,
+  generateMigration,
 } from "../../../packages/kit/src";
 import {
   importClause,
@@ -95,6 +97,69 @@ test("noninteractive generation requires destructive opt-in and lint still fails
     );
     await writeFile(config, 'export default { directory: "migrations" };');
     expect((await run(directory, "lint")).exitCode).toBe(1);
+  }));
+
+test("a snapshot saved without the embedding record: diff announces the migration without SQL and generate writes it once", () =>
+  withMigrationDirectory(async (directory) => {
+    const model = embedder(4, async (texts) => texts.map(() => [0, 0, 0, 1]), {
+      name: "four",
+    });
+    const declared = schema({
+      notes: table({ id: int.auto, body: text }).search((note) => ({
+        about: { meaning: model(note.body) },
+      })),
+    }).$snapshot();
+    // What a release before the record wrote for the same declaration.
+    const unrecorded = migrationSnapshot(declared);
+
+    for (const column of unrecorded.tables[0]!.columns) {
+      delete column.embedding;
+    }
+
+    await generateMigration({
+      directory: join(directory, "migrations"),
+      name: "initial",
+      snapshot: unrecorded,
+    });
+    await writeFile(
+      join(directory, "symmetria.config.ts"),
+      `export default ${JSON.stringify({ schema: declared, directory: "migrations" })};`,
+    );
+
+    const SENTENCE =
+      "The snapshot was saved by an earlier release: generate writes a migration without SQL, which records the embedding model and source columns of notes.about in the snapshot, so that a later change of them is noticed and clears the stored embeddings; it changes nothing in the database.";
+    const output = async (...argumentsList: string[]) => {
+      const result = await run(directory, ...argumentsList, "--no-interactive");
+
+      return [result.exitCode, result.stdout.trim()];
+    };
+
+    expect(await output("diff")).toEqual([
+      0,
+      `No schema changes.\n${SENTENCE}`,
+    ]);
+    expect(await output("generate", "record")).toEqual([
+      0,
+      `Generated 000002_record\n${SENTENCE}`,
+    ]);
+    expect(
+      await readFile(
+        join(directory, "migrations", "000002_record", "up.sql"),
+        "utf8",
+      ),
+    ).toBe(
+      "-- symmetria: this migration records the embedding model and source columns of notes.about in the snapshot, so that a later change of them is noticed and clears the stored embeddings; it changes nothing in the database.\n",
+    );
+    // The record is saved: nothing is left to say or to write.
+    expect(await output("diff")).toEqual([0, "No schema changes."]);
+    expect(await output("generate", "again")).toEqual([
+      0,
+      "No schema changes.",
+    ]);
+    expect(await output("lint", "--strict")).toEqual([
+      0,
+      "No risky operations found.",
+    ]);
   }));
 
 test("strict lint passes a fresh initial migration with unique keys, indexes and foreign keys", () =>

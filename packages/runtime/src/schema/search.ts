@@ -37,7 +37,9 @@ import {
 const WORDS = Symbol("symmetria.search.words");
 const MEANING = Symbol("symmetria.search.meaning");
 
-type Text = SelectedColumn<string | null>;
+// Any column: which types each search reads is checked when it is declared
+// (numbers, booleans and JSON are read as their text by fullText()).
+type Text = SelectedColumn<unknown>;
 type Weight = "A" | "B" | "C" | "D";
 
 /** The columns a search reads, heaviest first: a column, several, or a weight map. */
@@ -389,6 +391,17 @@ export const embedder = (
 
   if (typeof embed !== "function") {
     throw new Error("symmetria: embedder() requires a function");
+  }
+
+  // Migrations record the name, to tell which model the stored embeddings are of.
+  if (
+    options.name !== undefined &&
+    options.name !== null &&
+    (typeof options.name !== "string" || !options.name)
+  ) {
+    throw new Error(
+      "symmetria: an embedding model's name is a string that is not empty",
+    );
   }
 
   const model: EmbeddingModel = Object.freeze({

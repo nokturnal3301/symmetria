@@ -799,6 +799,11 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
         column,
         table.columnKeys.get(column.column_name)!,
         table,
+        {
+          ownsEnum,
+          enumValues: (name) => enumLabels.get(name),
+          domainBase,
+        },
       );
 
       return search ? [{ column: column.column_name, ...search }] : [];
@@ -1094,7 +1099,7 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
       table,
       declared,
       tableNames,
-      scope: conditionScope(table, declared, enumLabels),
+      scope: conditionScope(table, declared, enumLabels, domainBase),
       warn,
       declare: (index) => {
         if (index.exact) {

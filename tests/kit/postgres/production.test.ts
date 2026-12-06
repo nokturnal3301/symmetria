@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile, rm } from "node:fs/promises";
+import { connect, createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import {
   schema,
@@ -62,6 +63,77 @@ const sandbox = async (
     await driver.close();
     await rm(directory, { recursive: true, force: true });
   }
+};
+
+/**
+ * A TCP proxy in front of the test server. Armed with `cut`, it closes the
+ * client's connection at the next `times` statements sent as plain queries
+ * that match: before the server gets the statement, or (`forward`) right
+ * after, so that the server runs it and the client never hears the answer;
+ * with `late`, the server gets it that many milliseconds after the client's
+ * side is closed. `created` lists the scratch databases CREATE DATABASE
+ * named on the way.
+ */
+const cuttingProxy = async () => {
+  const target = new URL(url!);
+  const created: string[] = [];
+  let rule:
+    | { match: RegExp; forward: boolean; times: number; late: number }
+    | undefined;
+  const server = createServer((client) => {
+    const upstream = connect({
+      host: target.hostname,
+      port: Number(target.port || 5432),
+    });
+
+    client.on("error", () => {});
+    upstream.on("error", () => {});
+    upstream.on("close", () => client.destroy());
+    upstream.on("data", (chunk) => client.write(chunk));
+    client.on("close", () => setTimeout(() => upstream.destroy(), 500));
+    client.on("data", (chunk: Buffer) => {
+      // A plain query: "Q", the length, then the SQL text.
+      const sql = chunk[0] === 0x51 ? chunk.subarray(5).toString("utf8") : "";
+      const name = /^CREATE DATABASE "(symmetria_verify_\w+)"/.exec(sql)?.[1];
+
+      if (name) {
+        created.push(name);
+      }
+
+      if (rule && rule.times > 0 && rule.match.test(sql)) {
+        rule.times -= 1;
+
+        if (rule.forward && rule.late) {
+          setTimeout(() => upstream.write(chunk), rule.late);
+        } else if (rule.forward) {
+          upstream.write(chunk);
+        }
+
+        client.destroy();
+
+        return;
+      }
+
+      upstream.write(chunk);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  const address = new URL(url!);
+
+  address.hostname = "127.0.0.1";
+  address.port = String((server.address() as AddressInfo).port);
+
+  return {
+    url: address.toString(),
+    port: address.port,
+    created,
+    cut: (match: RegExp, forward: boolean, times = 1, late = 0) => {
+      rule = { match, forward, times, late };
+    },
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
 };
 
 describe.skipIf(!url)("production migrations", () => {
@@ -1052,6 +1124,166 @@ describe.skipIf(!url)("production migrations", () => {
         await expect(
           verifyMigrations({ directory, url: url! }),
         ).rejects.toThrow(/missing-column/);
+      }),
+    30000,
+  );
+
+  test(
+    "verify drops its scratch database when the administrative connection is lost, and names one it cannot drop",
+    () =>
+      sandbox(async ({ driver, directory }) => {
+        const proxy = await cuttingProxy();
+        const existing = async (names: readonly string[]) =>
+          normalizeResult(
+            await driver.execute({
+              sql: "SELECT datname::text AS name FROM pg_database WHERE datname = ANY($1::text[])",
+              parameters: [names],
+            }),
+          ).rows.map((row) => row.name);
+
+        try {
+          const added = (await generateMigration({
+            directory,
+            name: "initial",
+            snapshot: schema({ records: { id: int.auto } }).$snapshot(),
+          }))!;
+
+          // The drop cannot be sent: it is sent again on a new connection.
+          proxy.cut(/^DROP DATABASE/, false);
+          expect(
+            await verifyMigrations({ directory, url: proxy.url }),
+          ).toMatchObject({ verified: true });
+          expect(proxy.created).toHaveLength(2);
+          expect(await existing(proxy.created)).toEqual([]);
+
+          // The connection is lost while CREATE DATABASE runs: the server
+          // goes on creating a database the client never heard of.
+          proxy.cut(/^CREATE DATABASE/, true);
+          await expect(
+            verifyMigrations({ directory, url: proxy.url }),
+          ).rejects.toThrow(/Connection terminated|ECONNRESET|socket/i);
+          expect(proxy.created).toHaveLength(3);
+          expect(await existing(proxy.created)).toEqual([]);
+
+          // Then every drop loses its connection too: whether the database
+          // exists is not known, and the error says so.
+          proxy.cut(/^(?:CREATE|DROP) DATABASE/, true, 100);
+          await expect(
+            verifyMigrations({ directory, url: proxy.url }),
+          ).rejects.toThrow(
+            new RegExp(
+              `^symmetria: the verification database "symmetria_verify_\\w+" could not be dropped and may be left \\(the connection was lost while it was created\\) on 127\\.0\\.0\\.1:${proxy.port}: .+\\. Drop it by hand: DROP DATABASE IF EXISTS "symmetria_verify_\\w+" WITH \\(FORCE\\)$`,
+            ),
+          );
+          expect(proxy.created).toHaveLength(4);
+          expect(await existing(proxy.created)).toEqual([]);
+
+          // No drop gets through: the error names the database left behind
+          // and how to drop it, and keeps the failure it came after.
+          await writeFile(
+            join(directory, added.id, "up.sql"),
+            "-- schema and SQL diverge",
+          );
+          proxy.cut(/^DROP DATABASE/, false, 100);
+
+          const error = (await verifyMigrations({
+            directory,
+            url: proxy.url,
+          }).then(
+            () => undefined,
+            (failure: unknown) => failure,
+          )) as Error & { cause: Error };
+          const left = proxy.created.at(-1)!;
+
+          expect(proxy.created).toHaveLength(5);
+          expect(error.message).toMatch(
+            new RegExp(
+              `^symmetria: the verification database "${left}" could not be dropped and is left on 127\\.0\\.0\\.1:${proxy.port}: .+\\. Drop it by hand: DROP DATABASE "${left}" WITH \\(FORCE\\)$`,
+            ),
+          );
+          expect(error.cause.message).toMatch(
+            /^symmetria: verified SQL differs from the latest snapshot/,
+          );
+          expect(await existing(proxy.created)).toEqual([left]);
+        } finally {
+          await proxy.close();
+
+          for (const name of await existing(proxy.created)) {
+            await driver.execute({
+              sql: `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+              parameters: [],
+            });
+          }
+        }
+      }),
+    30000,
+  );
+
+  test(
+    "verify looks again for a scratch database whose creation lost its connection, and names one that may still appear",
+    () =>
+      sandbox(async ({ driver, directory }) => {
+        const proxy = await cuttingProxy();
+        const existing = async (names: readonly string[]) =>
+          normalizeResult(
+            await driver.execute({
+              sql: "SELECT datname::text AS name FROM pg_database WHERE datname = ANY($1::text[])",
+              parameters: [names],
+            }),
+          ).rows.map((row) => row.name);
+        const LOST = /Connection terminated|ECONNRESET|socket/i;
+
+        try {
+          await generateMigration({
+            directory,
+            name: "initial",
+            snapshot: schema({ records: { id: int.auto } }).$snapshot(),
+          });
+
+          // The statement reaches the server after the client's side of the
+          // connection is gone: the first look finds neither the database
+          // nor the session creating it, a later one does.
+          proxy.cut(/^CREATE DATABASE/, true, 1, 300);
+          await expect(
+            verifyMigrations({ directory, url: proxy.url }),
+          ).rejects.toThrow(LOST);
+          // Time enough for a creation nobody ended to finish.
+          await Bun.sleep(1500);
+          expect(proxy.created).toHaveLength(1);
+          expect(await existing(proxy.created)).toEqual([]);
+
+          // It never reaches the server, which verify cannot know: after
+          // about two seconds the error names the database that may still
+          // appear and how to drop it, and keeps the failure it came after.
+          proxy.cut(/^CREATE DATABASE/, false);
+
+          const started = performance.now();
+          const error = (await verifyMigrations({
+            directory,
+            url: proxy.url,
+          }).then(
+            () => undefined,
+            (failure: unknown) => failure,
+          )) as Error & { cause: Error };
+          const name = proxy.created.at(-1)!;
+
+          expect(proxy.created).toHaveLength(2);
+          expect(error.message).toBe(
+            `symmetria: the verification database "${name}" may still appear on 127.0.0.1:${proxy.port}: the connection was lost while it was created, and neither it nor the session creating it was seen within 2 seconds. If it appears, drop it by hand: DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+          );
+          expect(error.cause.message).toMatch(LOST);
+          expect(performance.now() - started).toBeGreaterThan(1900);
+          expect(await existing(proxy.created)).toEqual([]);
+        } finally {
+          await proxy.close();
+
+          for (const name of await existing(proxy.created)) {
+            await driver.execute({
+              sql: `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+              parameters: [],
+            });
+          }
+        }
       }),
     30000,
   );

@@ -13,6 +13,7 @@ import {
   jsonb,
   timestamptz,
   prepare,
+  createDatabase,
   createProfiler,
   databaseError,
 } from "../../../packages/runtime/dist/index.js";
@@ -302,6 +303,197 @@ for (const [name, driver] of adapters) {
 
     assert.deepEqual((await transaction).rows, [{ value: 1 }]);
     assert.deepEqual((await queued).rows, [{ value: 2 }]);
+  });
+
+  test(`${name}: close() inside the driver's own transaction or session is refused`, {
+    skip: !url,
+  }, async () => {
+    const pool = driver({ url, max: 2 });
+    const value = async (executor, sql) =>
+      (await executor.execute({ sql, parameters: [] })).rows[0].value;
+    const refusal = (within) =>
+      `symmetria: close() was called inside a ${within}() of the same driver that is still open, and is refused: it waits for that ${within}, which may be waiting for it. Close the driver after the ${within} ends; a shutdown timer or signal handler set inside one counts as inside it, so set it outside transactions and sessions`;
+    const refused = (within) => (error) => {
+      assert.equal(error.message, refusal(within));
+
+      return true;
+    };
+
+    try {
+      // It would wait for the callback that awaits it.
+      await pool.transaction(async (tx) => {
+        await assert.rejects(pool.close(), refused("transaction"));
+        assert.equal(await value(tx, "SELECT 1 AS value"), 1);
+      });
+      await pool.session(async (session) => {
+        await assert.rejects(pool.close(), refused("session"));
+        assert.equal(await value(session, "SELECT 2 AS value"), 2);
+      });
+
+      // A close from a timer set inside, which the transaction does not
+      // wait for, is refused as well, and the pool stays open.
+      let fromTimer;
+
+      await pool.transaction(async (tx) => {
+        fromTimer = new Promise((resolve) => {
+          setTimeout(
+            () =>
+              resolve(
+                pool.close().then(
+                  () => "closed",
+                  (error) => error.message,
+                ),
+              ),
+            5,
+          );
+        });
+        await value(tx, "SELECT pg_sleep(0.05)::text AS value");
+      });
+      assert.equal(await fromTimer, refusal("transaction"));
+      assert.equal(await value(pool, "SELECT 3 AS value"), 3);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test(`${name}: $close() the driver would refuse closes nothing and ends no stream, and waits for no timer`, {
+    skip: !url,
+  }, async () => {
+    const pool = driver({ url, max: 3 });
+    let closes = 0;
+    // A wrapper whose close() has work of its own before it closes the pool.
+    const db = createDatabase({
+      schema: schema({ pg_class: table({ relname: text }) }),
+      driver: {
+        ...pool,
+        close: async () => {
+          closes += 1;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          await pool.close();
+        },
+      },
+    });
+    const stream = db
+      .pg_class((relation) => ({ name: relation.relname }))
+      .stream({ size: 5 })
+      [Symbol.asyncIterator]();
+    const real = globalThis.setImmediate;
+
+    try {
+      assert.equal((await stream.next()).done, false);
+      await pool.session(async () => {
+        await assert.rejects(
+          db.$close(),
+          /^Error: symmetria: close\(\) was called inside a session\(\) of the same driver that is still open/,
+        );
+      });
+      assert.equal(closes, 0);
+
+      let rows = 1;
+
+      for (
+        let step = await stream.next();
+        !step.done;
+        step = await stream.next()
+      ) {
+        rows += 1;
+      }
+
+      assert.ok(rows > 50);
+
+      // Outside the session it closes, also while a test's fake timers hold
+      // setImmediate back. (Under Bun, node-postgres closes its own sockets
+      // through setImmediate, so there the timer stays real.)
+      if (name === "Bun.SQL" || typeof Bun === "undefined") {
+        globalThis.setImmediate = () => 0;
+      }
+
+      assert.equal(
+        await Promise.race([
+          db.$close().then(() => "closed"),
+          new Promise((resolve) => setTimeout(resolve, 3000, "waiting")),
+        ]),
+        "closed",
+      );
+      assert.equal(closes, 1);
+    } finally {
+      globalThis.setImmediate = real;
+      await pool.close();
+    }
+  });
+
+  test(`${name}: a transaction PostgreSQL has aborted is not reported as committed`, {
+    skip: !url,
+  }, async () => {
+    const pool = driver({ url, max: 1 });
+    const send = (executor, sql) => executor.execute({ sql, parameters: [] });
+
+    try {
+      // The nested transaction's failure is caught, but its savepoint was
+      // gone when its statement failed: there was nothing to roll back to.
+      await assert.rejects(
+        pool.transaction(async (tx) => {
+          await tx
+            .transaction(async (nested) => {
+              await send(nested, "RELEASE SAVEPOINT symmetria_savepoint_1");
+              await send(nested, "SELECT 1 / 0");
+            })
+            .catch(() => {});
+
+          return "committed";
+        }),
+        (error) => databaseError(error)?.sqlState === "3B001",
+      );
+      // A transaction written by hand: PostgreSQL answers its COMMIT with
+      // ROLLBACK, without an error, however the COMMIT is written.
+      await pool.session(async (session) => {
+        for (const commit of [
+          "COMMIT",
+          "end;",
+          "/* done */ commit work",
+          ";COMMIT;;",
+        ]) {
+          await send(session, "BEGIN");
+          await assert.rejects(send(session, "SELECT 1 / 0"));
+          await assert.rejects(
+            send(session, commit),
+            /symmetria: the transaction was rolled back, not committed/,
+          );
+          // With nothing open any more it is PostgreSQL's warning, no error.
+          await send(session, commit);
+        }
+
+        // A BEGIN the server refuses opens nothing and gets no ROLLBACK: the
+        // transaction the session opened by hand goes on.
+        await send(session, "BEGIN");
+        await send(session, "SAVEPOINT mine");
+        await assert.rejects(send(session, "SELECT 1 / 0"));
+        await assert.rejects(
+          session.transaction(async () => {}),
+          (error) => databaseError(error)?.sqlState === "25P02",
+        );
+        await send(session, "ROLLBACK TO SAVEPOINT mine");
+        assert.deepEqual((await send(session, "SELECT 1 AS value")).rows, [
+          { value: 1 },
+        ]);
+        await send(session, "COMMIT");
+      });
+
+      // The pool's own connection, left inside an aborted block by one text
+      // of several statements, is closed when its BEGIN is refused: the next
+      // transaction gets one that works.
+      await assert.rejects(send(pool, "BEGIN; SELECT 1 / 0; COMMIT"));
+      await assert.rejects(
+        pool.transaction((tx) => send(tx, "SELECT 1")),
+        (error) => databaseError(error)?.sqlState === "25P02",
+      );
+      assert.deepEqual(
+        (await pool.transaction((tx) => send(tx, "SELECT 1 AS value"))).rows,
+        [{ value: 1 }],
+      );
+    } finally {
+      await pool.close();
+    }
   });
 
   test(`${name}: statement errors preserve sessions and disconnected clients recover`, {

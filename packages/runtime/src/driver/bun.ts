@@ -2,8 +2,13 @@
  * `symmetria/bun`: PostgreSQL adapter built on Bun's SQL pool.
  */
 import { SQL } from "bun";
-import { createPostgresDriver, type PostgresDriver } from "./pool";
+import {
+  createPostgresDriver,
+  type PostgresConnection,
+  type PostgresDriver,
+} from "./pool";
 import { postgresParameters } from "./parameters";
+import { refuseRolledBackCommit, unanswered } from "./errors";
 import type { CompiledQuery, ExecutionResult } from "../query/plan/types";
 import type { QueryProfiler } from "../observability/profiling";
 
@@ -34,6 +39,44 @@ export const releaseReserved = (
   } else {
     reserved.release();
   }
+};
+
+/**
+ * A reserved Bun.SQL connection as the pool's. One on which a statement
+ * failed without the server's answer (the connection was lost, or Bun.SQL
+ * could not send a value or read a row) is closed when it is released, as
+ * the node-postgres adapter closes it: what its session holds is not known.
+ */
+export const reservedConnection = (
+  reserved: Parameters<typeof releaseReserved>[0],
+  execute: PostgresConnection["execute"],
+): PostgresConnection => {
+  let released = false;
+  let lost: Error | undefined;
+
+  return {
+    execute: (query) =>
+      execute(query).catch((error: unknown) => {
+        if (unanswered(error)) {
+          lost ??= error instanceof Error ? error : new Error(String(error));
+        }
+
+        throw error;
+      }),
+    release: (error) => {
+      if (!released) {
+        released = true;
+        releaseReserved(reserved, error ?? lost);
+      }
+    },
+    // Closing a reserved connection frees its pool slot for a fresh one.
+    discard: async () => {
+      if (!released) {
+        released = true;
+        await reserved.close().catch(() => {});
+      }
+    },
+  };
 };
 
 /**
@@ -78,6 +121,11 @@ export const postgres = (
       throw error;
     }
 
+    refuseRolledBackCommit(
+      query.sql,
+      (result as { command?: unknown }).command,
+    );
+
     return {
       rows: Array.from(result),
       affectedRows: (result as { count?: number }).count ?? result.length,
@@ -89,24 +137,10 @@ export const postgres = (
       execute: (query) => execute(client, query),
       connect: async () => {
         const reserved = await client.reserve();
-        let released = false;
 
-        return {
-          execute: (query) => execute(reserved, query),
-          release: (error) => {
-            if (!released) {
-              released = true;
-              releaseReserved(reserved, error);
-            }
-          },
-          // Closing a reserved connection frees its pool slot for a fresh one.
-          discard: async () => {
-            if (!released) {
-              released = true;
-              await reserved.close().catch(() => {});
-            }
-          },
-        };
+        return reservedConnection(reserved, (query) =>
+          execute(reserved, query),
+        );
       },
       cancel: async (pid) => {
         cancellation ??= new SQL({

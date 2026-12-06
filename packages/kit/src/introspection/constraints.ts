@@ -130,11 +130,18 @@ export const primaryKey = (
   );
 };
 
-/** The columns a table's conditions name, with the kind of value each one holds. */
+/**
+ * The columns a table's conditions can be declared over, with the kind of
+ * value each one holds. A json or jsonb column (also through a domain) is
+ * left out, so every condition that names one stays `sql`: the DSL reads
+ * JSON null as NULL (`is(null)` is `NULLIF(column, 'null'::jsonb) IS NULL`),
+ * which is another condition than the `column IS NULL` the database holds.
+ */
 export const conditionScope = (
   table: TableFacts,
   declared: PulledTable,
   enumLabels: ReadonlyMap<string, string[]>,
+  domainBase: (name: string) => string | undefined,
 ): ConditionScope => {
   const members = scopeMembers(declared);
   // The value type of each column declared through customType(). Predicates
@@ -167,8 +174,11 @@ export const conditionScope = (
   return new Map(
     table.columns.flatMap((column) => {
       const member = members.get(column.column_name);
+      const json = /^jsonb?$/.test(
+        domainBase(column.data_type) ?? column.data_type,
+      );
 
-      return member
+      return member && !json
         ? [
             [
               column.column_name,

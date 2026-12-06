@@ -1517,6 +1517,160 @@ describe("pull: columns", () => {
       scaled: '"1.005"',
     });
   });
+
+  test("a stored document is declared as its search for every type fullText() reads; another generated tsvector says what a migration would do", () => {
+    const part = (value: string, weight = "A", language = "simple") =>
+      `setweight(to_tsvector('${language}'::regconfig, ${value}), '${weight}'::"char")`;
+    // Each stored document as PostgreSQL prints it, by the search's key.
+    const documents: Record<string, string> = {
+      title: part("COALESCE(title, ''::text)"),
+      label: part("(COALESCE(label, ''::character varying))::text"),
+      fixed: part("(COALESCE(fixed, ''::bpchar))::text"),
+      code: part("COALESCE((code)::text, ''::text)"),
+      price: part("COALESCE((price)::text, ''::text)"),
+      count: part("COALESCE((count)::text, ''::text)"),
+      at: part("COALESCE((at)::text, ''::text)"),
+      ip: part("COALESCE(abbrev(ip), ''::text)"),
+      data: part("COALESCE(data, '{}'::jsonb)"),
+      raw: part("COALESCE(raw, '{}'::json)"),
+      alias: part("COALESCE((alias)::text, ''::text)"),
+      doc: part("COALESCE((doc)::jsonb, '{}'::jsonb)"),
+      // A domain's value is printed under a cast to its base type.
+      host: part("COALESCE(abbrev((host)::inet), ''::text)"),
+      tag: part("(COALESCE((tag)::bpchar, ''::bpchar))::text"),
+      mixed: `((${part("COALESCE(title, ''::text)", "A", "english")} || setweight(vec, 'A'::"char")) || ${part("COALESCE((code)::text, ''::text)", "C", "english")})`,
+      // Not what fullText() writes for these columns.
+      lower: part("COALESCE(lower(title), ''::text)"),
+      ipText: part("COALESCE((ip)::text, ''::text)"),
+      dataText: part("(COALESCE(data, '{}'::jsonb))::text"),
+      order: `(${part("COALESCE(title, ''::text)", "B")} || ${part("COALESCE((code)::text, ''::text)")})`,
+      more: `(${part("COALESCE(title, ''::text)")} || to_tsvector('simple'::regconfig, label))`,
+      // The same words in another stored expression: a search declared for
+      // one of these would rebuild it as fullText() writes it, and drift
+      // compares the expression as PostgreSQL prints it.
+      titleCast: part(
+        "(COALESCE((title)::character varying, ''::character varying))::text",
+      ),
+      labelText: part("COALESCE((label)::text, ''::text)"),
+      aliasCast: part(
+        "(COALESCE((alias)::character varying, ''::character varying))::text",
+      ),
+      right: `(${part("COALESCE(title, ''::text)")} || (${part("COALESCE((code)::text, ''::text)", "B")} || ${part("COALESCE((at)::text, ''::text)", "C")}))`,
+      // A date's text follows DateStyle, which fullText() refuses.
+      day: part("COALESCE((day)::text, ''::text)"),
+      // No part states the language.
+      vec: `setweight(vec, 'A'::"char")`,
+    };
+    const snake = (key: string) =>
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+    const model = buildPulledSchema({
+      ...catalog([
+        {
+          name: "notes",
+          primaryKey: ["id"],
+          columns: [
+            { name: "id", type: "integer", identity: "a" },
+            { name: "title", type: "text" },
+            { name: "label", type: "character varying(40)", nullable: true },
+            { name: "fixed", type: "character(5)", nullable: true },
+            { name: "code", type: "uuid", nullable: true },
+            { name: "price", type: "numeric(10,2)", nullable: true },
+            { name: "count", type: "integer" },
+            { name: "at", type: "time without time zone", nullable: true },
+            { name: "ip", type: "inet", nullable: true },
+            { name: "data", type: "jsonb", nullable: true },
+            { name: "raw", type: "json", nullable: true },
+            { name: "alias", type: "alias", nullable: true },
+            { name: "doc", type: "document", nullable: true },
+            { name: "host", type: "address", nullable: true },
+            { name: "tag", type: "tag", nullable: true },
+            { name: "vec", type: "tsvector", nullable: true },
+            { name: "day", type: "date", nullable: true },
+            ...Object.entries(documents).map(([key, expression]) => ({
+              name: `${snake(key)}_words`,
+              type: "tsvector",
+              nullable: true,
+              generated: true,
+              default: expression,
+            })),
+          ],
+          indexes: Object.keys(documents).map((key) => ({
+            name: `notes_${snake(key)}_words_idx`,
+            keys: [`${snake(key)}_words`],
+            method: "gin",
+          })),
+        },
+      ]),
+      domains: [
+        { name: "alias", base: "text" },
+        { name: "document", base: "jsonb" },
+        { name: "address", base: "inet" },
+        { name: "tag", base: "character(4)" },
+      ],
+    });
+    const notes = model.tables.find((table) => table.sqlName === "notes")!;
+    const one = (key: string) => ({
+      key,
+      language: "simple",
+      parts: [{ weight: "A" as const, member: key }],
+    });
+
+    expect(notes.searches).toEqual([
+      ...[
+        "title",
+        "label",
+        "fixed",
+        "code",
+        "price",
+        "count",
+        "at",
+        "ip",
+        "data",
+        "raw",
+        "alias",
+        "doc",
+        "host",
+        "tag",
+      ].map(one),
+      {
+        key: "mixed",
+        language: "english",
+        parts: [
+          { weight: "A", member: "title" },
+          { weight: "A", member: "vec" },
+          { weight: "C", member: "code" },
+        ],
+      },
+    ]);
+
+    const kept = [
+      "lower",
+      "ipText",
+      "dataText",
+      "order",
+      "more",
+      "titleCast",
+      "labelText",
+      "aliasCast",
+      "right",
+      "day",
+      "vec",
+    ];
+
+    expect(
+      model.warnings
+        .filter((warning) => warning.code === "generated-column")
+        .map((warning) => warning.message),
+    ).toEqual(
+      kept.map(
+        (key) =>
+          `"notes.${snake(key)}_words" is a generated column; the schema declares a plain column, so a migration from this module would drop the stored documents and add an empty column that nothing fills`,
+      ),
+    );
+    expect(renderSchema(model)).toContain(
+      "lowerWords: tsvector.nullable, // pull: generated column; the expression is not declared: a migration from this module would rebuild the column empty",
+    );
+  });
 });
 
 describe("pull: what the schema cannot declare", () => {
@@ -2748,6 +2902,101 @@ describe("pull: tables and relations", () => {
       message:
         'foreign key "items_srid_fkey" is kept as a plain column: the referenced table "spatial_ref_sys" is ignored (ignoreTables)',
     });
+  });
+
+  test("a condition that names a json or jsonb column stays SQL, also through a domain", () => {
+    const checks: Record<string, string> = {
+      // The DSL reads JSON null as NULL: is(null) is another condition.
+      payload: "(payload IS NOT NULL)",
+      empty: "(payload IS NULL)",
+      plain: "(body IS NOT NULL)",
+      doc: "(doc IS NOT NULL)",
+      nested: "(nested IS NULL)",
+      other: "(payload <> other)",
+      same: "(payload = other)",
+      range: "((payload >= other) AND (payload <= other))",
+      distinct: "(payload IS DISTINCT FROM other)",
+      among: "((payload <> other) AND (payload <> doc))",
+      mixed: "((payload IS NULL) OR (score > 0))",
+      parent: "(parent IS NOT NULL)",
+      // Arrays of jsonb and other types are declared as before.
+      tags: "(tags IS NOT NULL)",
+      score: "((score IS NULL) OR (score > 0))",
+      amount: "(amount IS NOT NULL)",
+    };
+    const model = buildPulledSchema({
+      ...catalog([
+        {
+          name: "events",
+          primaryKey: ["id"],
+          unique: ["payload"],
+          columns: [
+            { name: "id", type: "integer", identity: "a" },
+            { name: "payload", type: "jsonb" },
+            { name: "other", type: "jsonb", nullable: true },
+            { name: "body", type: "json", nullable: true },
+            { name: "doc", type: "document", nullable: true },
+            { name: "nested", type: "small_document", nullable: true },
+            { name: "parent", type: "jsonb", nullable: true },
+            { name: "tags", type: "jsonb[]", nullable: true },
+            { name: "score", type: "integer", nullable: true },
+            { name: "amount", type: "amount", nullable: true },
+          ],
+          foreignKeys: [
+            { column: "parent", table: "events", reference: "payload" },
+          ],
+          checks: Object.entries(checks).map(([key, expression]) => ({
+            name: objectName("events", key, "check"),
+            expression,
+          })),
+          indexes: [
+            {
+              name: "events_with_payload_idx",
+              keys: ["id"],
+              predicate: "(payload IS NOT NULL)",
+            },
+          ],
+        },
+      ]),
+      domains: [
+        { name: "document", base: "jsonb" },
+        { name: "small_document", base: "document" },
+        { name: "amount", base: "numeric(30,10)" },
+      ],
+    });
+    const events = model.tables.find((table) => table.sqlName === "events")!;
+    const source = (condition: (typeof events.checks)[number]["condition"]) =>
+      condition.kind === "predicate"
+        ? condition.source
+        : `sql: ${condition.template}`;
+
+    expect(
+      Object.fromEntries(
+        events.checks.map((check) => [check.key, source(check.condition)]),
+      ),
+    ).toEqual({
+      payload: "sql: (${events.payload} IS NOT NULL)",
+      empty: "sql: (${events.payload} IS NULL)",
+      plain: "sql: (${events.body} IS NOT NULL)",
+      doc: "sql: (${events.doc} IS NOT NULL)",
+      nested: "sql: (${events.nested} IS NULL)",
+      other: "sql: (${events.payload} <> ${events.other})",
+      same: "sql: (${events.payload} = ${events.other})",
+      range:
+        "sql: ((${events.payload} >= ${events.other}) AND (${events.payload} <= ${events.other}))",
+      distinct: "sql: (${events.payload} IS DISTINCT FROM ${events.other})",
+      among:
+        "sql: ((${events.payload} <> ${events.other}) AND (${events.payload} <> ${events.doc}))",
+      mixed: "sql: ((${events.payload} IS NULL) OR (${events.score} > 0))",
+      // A relation column of a jsonb key is a jsonb column.
+      parent: "sql: (${events.parentId} IS NOT NULL)",
+      tags: "events.tags.isNot(null)",
+      score: "or(events.score.is(null), events.score.above(0))",
+      amount: "events.amount.isNot(null)",
+    });
+    expect(
+      events.indexes.map((index) => index.where && source(index.where)),
+    ).toEqual(["sql: (${events.payload} IS NOT NULL)"]);
   });
 
   test("a division is quotient() between integers and divide() where PostgreSQL divides exactly", () => {

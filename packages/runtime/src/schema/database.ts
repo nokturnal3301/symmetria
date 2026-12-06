@@ -18,7 +18,7 @@ import type {
 import type { TransactionOptions } from "../query/plan/types";
 import { SCHEMA_BIND } from "./binding";
 import type { NestedInsertQuery } from "../query/write/types";
-import type { TableTraits, WriteValue } from "./infer";
+import type { Inherited, TableTraits, WriteValue } from "./infer";
 import type { LinkMetadata } from "./links";
 import type {
   SchemaDefinitions,
@@ -141,7 +141,9 @@ export type ForwardInputs<
           | (Pick<
               Insert<Definition, TableName>,
               `${Name}Id` & keyof Insert<Definition, TableName>
-            > & { [RelationName in Name]?: undefined })
+            > & {
+              [RelationName in Name]?: Inherited<RelationName> | undefined;
+            })
           | ((`${Name}Id` extends OptionalColumnNames<Definition[TableName]>
               ? {
                   // A nullable reference may be omitted or `undefined` in the nested form too.
@@ -155,6 +157,7 @@ export type ForwardInputs<
                         never,
                         ReferenceBy<Definition[TableName][Name]>
                       >
+                    | Inherited<RelationName>
                     | undefined;
                 }
               : {
@@ -195,6 +198,7 @@ export type NestedInsert<
       ? never
       : Name]?:
       | undefined
+      | Inherited<Name>
       | (Relations[TableName][Name] extends {
           target: infer Target extends StringKeys<Definition> &
             StringKeys<Relations>;
