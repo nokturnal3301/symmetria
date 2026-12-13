@@ -12,10 +12,10 @@
   "dependencies": {
     "elysia": "^1.4.32",
     "pg": "^8.23.1",
-    "symmetria": "4.0.0"
+    "symmetria": "4.1.0"
   },
   "devDependencies": {
-    "symmetria-kit": "4.0.0",
+    "symmetria-kit": "4.1.0",
     "@types/bun": "^1.4.3"
   }
 }

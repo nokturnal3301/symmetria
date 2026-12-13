@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.1.0 — 2026-12-13
 
 - Nested and batched `DISTINCT` reads now deduplicate equal PostgreSQL numeric
   values before converting them to text for JSON.
