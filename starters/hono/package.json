@@ -1,0 +1,21 @@
+{
+  "name": "symmetria-hono",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --hot server.ts",
+    "start": "bun server.ts",
+    "db:init": "symmetria init",
+    "db:generate": "symmetria generate initial",
+    "db:migrate": "symmetria migrate"
+  },
+  "dependencies": {
+    "hono": "^5.0.2",
+    "pg": "^8.23.1",
+    "symmetria": "4.0.0"
+  },
+  "devDependencies": {
+    "symmetria-kit": "4.0.0",
+    "@types/bun": "^1.4.3"
+  }
+}

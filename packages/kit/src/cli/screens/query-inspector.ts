@@ -7,6 +7,7 @@ import { emitKeypressEvents } from "node:readline";
 import { inspect } from "node:util";
 import type { QueryInspectionController } from "symmetria/internal";
 import { highlightSQL } from "./schema-browser-data";
+import { adviceLines, advisePlan } from "../../advice";
 import {
   fitLine,
   numberedLines,
@@ -127,6 +128,17 @@ export const explainLines = (
     }
   }
 
+  if (
+    plan.length &&
+    plan.every(
+      (entry) =>
+        entry.Plan &&
+        typeof entry.Plan === "object" &&
+        "Node Type" in entry.Plan,
+    )
+  ) {
+    lines.push(...adviceLines(advisePlan(plan)));
+  }
   return lines.length ? lines.map(terminalText) : [inspectValue(plan, true)];
 };
 

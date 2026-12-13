@@ -615,6 +615,11 @@ for (const [name, driver] of adapters) {
     };
 
     try {
+      // A server may add extension schemas to the default search path.
+      const { rows: initial } = await admin.execute({
+        sql: "SELECT current_setting('search_path') AS path",
+        parameters: [],
+      });
       const pid = await pool.session(async (session) => {
         await session.execute({
           sql: "SET search_path TO nowhere",
@@ -643,7 +648,7 @@ for (const [name, driver] of adapters) {
         parameters: [],
       });
       assert.deepEqual(rows, [
-        { path: '"$user", public', temporary: null, autocommit: true },
+        { path: initial[0].path, temporary: null, autocommit: true },
       ]);
 
       let failed;

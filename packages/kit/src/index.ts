@@ -1,6 +1,7 @@
 /**
  * Public symmetria-kit API: migration generation, execution, drift detection, verification, linting and testing helpers.
  */
+export { advisePlan, rankQueries, type IndexAdvice } from "./advice";
 export {
   migrationSnapshot,
   parseMigrationSnapshot,

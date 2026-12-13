@@ -61,6 +61,76 @@ const run = async (directory: string, ...argumentsList: string[]) => {
   return { stdout, stderr, exitCode };
 };
 
+test("advise reads saved plans and requests estimates for the most expensive live SELECTs", () =>
+  withMigrationDirectory(async (directory) => {
+    const plan = [
+      {
+        Plan: {
+          "Node Type": "Seq Scan",
+          "Relation Name": "posts",
+          "Plan Rows": 5,
+          Filter: "(author_id = 42)",
+        },
+      },
+    ];
+    await writeFile(join(directory, "plan.json"), JSON.stringify(plan));
+    const offline = await run(directory, "advise", "plan.json", "--json");
+    expect(JSON.parse(offline.stdout).candidates).toEqual([
+      {
+        table: "posts",
+        keys: ['"author_id"'],
+        sorted: false,
+        estimatedRows: 5,
+      },
+    ]);
+    const urls: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        urls.push(`${req.method} ${url.pathname}${url.search}`);
+        if (req.headers.get("x-symmetria-token") !== "test")
+          return new Response(null, { status: 403 });
+        if (url.pathname === "/requests")
+          return Response.json([
+            {
+              queries: [
+                { kind: "select", id: 1, sql: "a", databaseMs: 3 },
+                { kind: "select", id: 2, sql: "b", databaseMs: 5 },
+                { kind: "select", id: 3, sql: "a", databaseMs: 4 },
+                { kind: "update", id: 4, sql: "c", databaseMs: 99 },
+              ],
+            },
+          ]);
+        return Response.json(plan);
+      },
+    });
+    try {
+      const live = await run(
+        directory,
+        "advise",
+        "--profile-url",
+        server.url.href,
+        "--profile-token",
+        "test",
+        "--json",
+      );
+      expect(JSON.parse(live.stdout).queries[0]).toMatchObject({
+        id: 3,
+        databaseMs: 7,
+        calls: 2,
+      });
+      expect(urls).toEqual([
+        "GET /requests",
+        "POST /explain?id=3&analyze=false",
+        "POST /explain?id=2&analyze=false",
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  }));
+
 test("noninteractive generation requires destructive opt-in and lint still fails after generation", () =>
   withMigrationDirectory(async (directory) => {
     const config = join(directory, "symmetria.config.ts");
@@ -1408,6 +1478,11 @@ test("graph prints a Mermaid diagram offline and writes fenced Markdown", () =>
     expect(compact.stdout).not.toContain("UK");
 
     const written = await run(directory, "graph", "docs/schema.md");
+    const html = await run(directory, "graph", "docs/schema.html");
+    expect(html.exitCode).toBe(0);
+    const browser = await readFile(join(directory, "docs/schema.html"), "utf8");
+    expect(browser).toContain('type="search"');
+    expect(browser).toContain('href="#t');
     expect(written.exitCode, written.stderr).toBe(0);
     const file = await readFile(join(directory, "docs/schema.md"), "utf8");
     expect(file.startsWith("```mermaid\nerDiagram")).toBe(true);

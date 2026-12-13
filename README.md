@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Select the shape. PostgreSQL does the work.</strong><br>
-  The result you describe in TypeScript becomes exactly one SQL statement, typed to the field, at the speed of hand-written SQL.<br>
+  Read a nested result in one SQL statement, typed down to the last field.<br>
   <strong>Node.js · Bun · TypeScript · ESM</strong>
 </p>
 
@@ -15,7 +15,11 @@
   <a href="docs/guide.md">Guide</a> ·
   <a href="docs/reference.md">API reference</a> ·
   <a href="examples/README.md">Examples</a> ·
-  <a href="#performance">Benchmarks</a>
+  <a href="#performance">Benchmarks</a> ·
+  <a href="site/README.md">Playground &amp; docs site</a> ·
+  <a href="starters/README.md">Frameworks</a> ·
+  <a href="vscode/README.md">VS Code</a> ·
+  <a href="docs/switching.md">From Prisma or Drizzle</a>
 </p>
 
 ```ts
@@ -51,10 +55,9 @@ string, timestamps become Dates, nested JSON included.
 
 **The shape is the query.** You write the result you want; Symmetria compiles it
 into one SQL statement, however deep the nesting, with per-parent filters,
-limits and aggregates. There is no N+1, no data loader and no ORM runtime
-between your code and PostgreSQL: the nested read above runs within a few
-percent of a hand-written `LATERAL` query and about twice as fast as Prisma's
-join strategy ([benchmarks](#performance)).
+limits and aggregates. The example above needs one round trip, even for twenty
+authors. See the [benchmarks](#performance) for a comparison with hand-written
+SQL and other TypeScript libraries on the same dataset.
 
 **The type is the result.** Every field, nullable join, `bigint`, decimal and
 nested collection is inferred from the projection, so the editor already knows
@@ -130,8 +133,10 @@ values on each call.
 `await feed.inspect()` opens SQL, parameters, results and the EXPLAIN plan in
 your terminal. `createProfiler()` records build, compile, database and decode
 timings per request for `symmetria profile`, `symmetria inspect` browses the
-schema and `symmetria graph` draws it as a Mermaid diagram. Schema and query
-mistakes name the table and column and suggest the closest known name.
+schema and `symmetria graph schema.html` builds an offline, searchable map.
+[`symmetria advise`](docs/performance.md) reviews the most expensive SELECTs or
+a saved PostgreSQL plan and suggests indexes to try. Schema and query mistakes
+name the table and column and suggest the closest known name.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/query-inspector.png">
@@ -150,17 +155,38 @@ mistakes name the table and column and suggest the closest known name.
 
 ## Get started
 
-Requires PostgreSQL 14+ and Node.js 24.11+ or Bun 1.4.4+.
+Requires PostgreSQL 14+ and Node.js 24.11+ or Bun 1.4.4+. Run these commands
+from the root of your application. Set `DATABASE_URL` in your environment or in
+`.env`. For an [existing database](#existing-database), skip the new database
+steps.
 
 ```sh
-npm install symmetria pg && npm install -D symmetria-kit   # or: bun add symmetria && bun add -d symmetria-kit
-npx --package symmetria-kit symmetria init
-npx --package symmetria-kit symmetria pull schema.ts   # existing database (Prisma too) → schema module
+npm install symmetria pg
+npm install -D symmetria-kit
 ```
 
+### New database
+
+```sh
+npx --package symmetria-kit symmetria init
+```
+
+Replace the contents of **`src/database/schema.ts`**, the file imported by both
+the generated connection and `symmetria.config.ts`, with this example:
+
 ```ts
-// schema.ts
-import { schema, table, one, many, int, text, bool, bigint } from "symmetria";
+// src/database/schema.ts
+import {
+  schema,
+  table,
+  one,
+  many,
+  int,
+  text,
+  bool,
+  bigint,
+  index,
+} from "symmetria";
 
 const users = table({
   id: int.auto,
@@ -175,29 +201,62 @@ const posts = table({
   title: text,
   views: bigint.default(0n),
   published: bool.default(false),
-});
+}).indexes((post) => ({
+  latest: index(post.authorId, post.published, post.id.descending),
+}));
 
 export const appSchema = schema({ users, posts });
 ```
 
-```ts
-// database.ts
-import { createDatabase } from "symmetria";
-import { postgres } from "symmetria/pg"; // or "symmetria/bun"
-import { appSchema } from "./schema.ts";
-
-export const db = createDatabase({
-  schema: appSchema,
-  driver: postgres({ url: process.env.DATABASE_URL! }),
-});
-```
-
-Generate, review and apply the migration:
+The index lets PostgreSQL go straight to an author's newest published posts.
+Generate the migration, review `migrations/000001_initial/up.sql`, then apply
+it:
 
 ```sh
 npx --package symmetria-kit symmetria generate initial
 npx --package symmetria-kit symmetria migrate
 ```
+
+Try `node --env-file-if-exists=.env read.ts` or `bun read.ts`. An empty database
+returns `[]`. The first query on this page uses the same `db`.
+
+```ts
+// read.ts
+import { db } from "./src/database/index.ts";
+
+try {
+  console.log(
+    await db.users(({ name, posts }) => ({
+      name,
+      posts: posts(({ title }) => ({ title }), { limit: 3 }),
+    })),
+  );
+} finally {
+  await db.$close();
+}
+```
+
+### Existing database
+
+In a fresh project, pull **before** `init`. Review any warnings. `init` uses the
+schema you just pulled and skips the starter table.
+
+```sh
+npx --package symmetria-kit symmetria pull src/database/schema.ts
+npx --package symmetria-kit symmetria init
+npx --package symmetria-kit symmetria drift --strict
+```
+
+You can already query the existing tables. To take over migration history,
+resolve any differences first, then record the matching baseline with `adopt`:
+
+```sh
+npx --package symmetria-kit symmetria generate initial
+npx --package symmetria-kit symmetria adopt
+```
+
+`adopt` verifies the existing tables instead of creating them again. See
+[switching from Prisma or Drizzle](docs/switching.md) for gradual adoption.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/kit-migrations.png">
@@ -329,25 +388,23 @@ dataset, correctness checked before timing;
 
 <!-- benchmark:start -->
 <a href="benchmarks/report/README.md">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/benchmarks.png">
-    <img src="docs/assets/benchmarks.webp" width="1600" alt="Measured PostgreSQL benchmarks: nested reads, bulk INSERT, concurrent lookups and query construction. All adapters and per-pass ranges are shown.">
-  </picture>
+  <img src="docs/assets/benchmarks.svg" width="1600" alt="Measured PostgreSQL benchmarks: nested reads, bulk INSERT, concurrent lookups and query construction. All adapters and per-pass ranges are shown.">
 </a>
 
 | Adapter                  | Point | List + JOIN | Nested keyset | INSERT 1 | INSERT 500 | UPDATE |
 | ------------------------ | ----: | ----------: | ------------: | -------: | ---------: | -----: |
-| Bun.SQL (direct LATERAL) | 0.011 |       0.084 |         0.985 |    0.494 |      3.848 |  0.518 |
-| Bun.SQL (page first)     | 0.011 |       0.084 |         0.992 |    0.486 |      3.955 |  0.513 |
-| Symmetria                | 0.013 |       0.098 |         0.974 |    0.519 |      4.109 |  0.541 |
-| Drizzle                  | 0.020 |       0.138 |         1.249 |    0.532 |      7.656 |  0.516 |
-| Kysely                   | 0.015 |       0.128 |         0.941 |    0.505 |      4.263 |  0.511 |
-| Prisma (join)            | 0.039 |       0.113 |         2.095 |    0.568 |     18.692 |  0.559 |
-| Prisma (query)           | 0.037 |       0.152 |         1.736 |    0.588 |     19.250 |  0.580 |
+| Bun.SQL (direct LATERAL) | 0.012 |       0.090 |         1.044 |    0.780 |      4.389 |  0.707 |
+| Bun.SQL (page first)     | 0.012 |       0.086 |         0.998 |    0.640 |      3.919 |  0.613 |
+| Symmetria                | 0.015 |       0.107 |         1.036 |    0.776 |      4.718 |  0.709 |
+| Drizzle                  | 0.058 |       0.147 |         1.532 |    0.768 |      8.644 |  0.713 |
+| Kysely                   | 0.017 |       0.142 |         0.966 |    0.749 |      5.046 |  0.681 |
+| Prisma (join)            | 0.040 |       0.121 |         2.184 |    0.760 |     21.063 |  0.735 |
+| Prisma (query)           | 0.043 |       0.214 |         1.992 |    0.799 |     21.283 |  0.798 |
 
-Median p50 per pass in ms per operation, lower is better; INSERT 500 is ms per
-500-row batch. Bun 1.4.4 · PostgreSQL 16.10 · Linux/arm64 · Apple M3 Pro /
-OrbStack · 5 independent passes · 2 CPUs / 2 GiB per container · durable
+Measured 2026-12-13 with source fingerprint `e5facae3e4ae`. Each time is the
+median of the per-run medians in milliseconds; lower is better. INSERT 500
+measures a whole batch. Bun 1.4.4 · PostgreSQL 16.10 · Linux/arm64 · Apple M3
+Pro / OrbStack · 3 independent passes · 2 CPUs / 2 GiB per container · durable
 storage.
 
 [Full results](benchmarks/report/README.md) ·

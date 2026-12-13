@@ -8,7 +8,8 @@ export const help = `symmetria <command>
   diff                 Compare schema code with the latest migration snapshot
   lint                 Review saved up.sql files and ungenerated schema changes
   inspect [table]      Inspect tables, columns, relations, indexes and checks
-  graph [file]         Print or write a Mermaid entity-relationship diagram
+  graph [file]         Print Mermaid or write a .md, .mmd or interactive .html diagram
+  advise [plan.json]   Suggest indexes from a PostgreSQL plan or live profiler
   profile              Observe live application requests and SQL timings
   generate <name>      Generate up.sql and down.sql, and update the snapshot
   discard [id]         Take back the latest migration while no database has applied it
@@ -76,6 +77,7 @@ const COMMANDS = [
   "inspect",
   "dashboard",
   "profile",
+  "advise",
   "verify",
   "repair",
   "recover",
@@ -149,6 +151,7 @@ export type CliValues = CommandLine["values"];
 
 /** Commands that take a second positional argument (a name or an ID). */
 const NAMED: readonly Command[] = [
+  "advise",
   "generate",
   "inspect",
   "init",

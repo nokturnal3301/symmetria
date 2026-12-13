@@ -1,12 +1,13 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve } from "node:path";
 import { renderMermaid, schemaGraph } from "../../graph/mermaid";
+import { renderSchemaBrowser } from "../../graph/html";
 import { loadMigrationState } from "../../migrations/files";
 import type { CliContext, Project } from "../context";
 import { formatCreated } from "../ui/format";
 
 /**
- * `graph [file]`: a Mermaid entity-relationship diagram of the declared schema,
+ * `graph [file]`: a Mermaid diagram or standalone HTML browser of the declared schema,
  * or of the latest migration snapshot when the config declares no schema.
  * Printed to stdout, or written to a file (`.md` files get a ```mermaid fence).
  */
@@ -44,10 +45,13 @@ export const graph = async (
   }
 
   const path = resolve(name);
-  const diagram = renderMermaid(model, {
-    fenced: extname(path).toLowerCase() === ".md",
-    compact: !!values.compact,
-  });
+  const diagram =
+    extname(path).toLowerCase() === ".html"
+      ? renderSchemaBrowser(model, values.compact)
+      : renderMermaid(model, {
+          fenced: extname(path).toLowerCase() === ".md",
+          compact: !!values.compact,
+        });
   await mkdir(dirname(path), { recursive: true });
 
   try {

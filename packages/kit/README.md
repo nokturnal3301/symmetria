@@ -36,26 +36,27 @@ export default defineMigrationConfig({
 
 ## Commands
 
-| Command            | Purpose                                                             |
-| ------------------ | ------------------------------------------------------------------- |
-| `init [directory]` | Create missing scaffold files; preserve existing projects           |
-| `pull [file]`      | Write a schema module for an existing database (default: schema.ts) |
-| `graph [file]`     | Print or write a Mermaid entity-relationship diagram                |
-| `inspect [table]`  | Browse columns, relations (including condition ones), indexes, SQL  |
-| `diff`             | Compare source schema to the latest local snapshot                  |
-| `lint`             | Check saved SQL and ungenerated changes; fail on unsafe findings    |
-| `generate <name>`  | Generate migration SQL and metadata                                 |
-| `discard [id]`     | Take back the latest migration while no database has applied it     |
-| `migrate`          | Apply pending migrations atomically                                 |
-| `status`           | Show applied/pending migrations                                     |
-| `rollback`         | Revert the latest migration                                         |
-| `drift`            | Compare the live database with the latest local snapshot            |
-| `squash <name>`    | Collapse local migration history into a baseline                    |
-| `adopt`            | Adopt a matching baseline without replaying its SQL                 |
-| `profile`          | Browse live request traces and query timings                        |
-| `verify`           | Test installation, upgrades and rollbacks in disposable databases   |
-| `repair <id>`      | Verify and resolve an incomplete migration                          |
-| `recover`          | Recover files after a crashed generator                             |
+| Command              | Purpose                                                             |
+| -------------------- | ------------------------------------------------------------------- |
+| `init [directory]`   | Create missing scaffold files; preserve existing projects           |
+| `pull [file]`        | Write a schema module for an existing database (default: schema.ts) |
+| `graph [file]`       | Print Mermaid or write a Mermaid diagram or offline HTML browser    |
+| `advise [plan.json]` | Suggest index keys from a saved plan or live profiler               |
+| `inspect [table]`    | Browse columns, relations (including condition ones), indexes, SQL  |
+| `diff`               | Compare source schema to the latest local snapshot                  |
+| `lint`               | Check saved SQL and ungenerated changes; fail on unsafe findings    |
+| `generate <name>`    | Generate migration SQL and metadata                                 |
+| `discard [id]`       | Take back the latest migration while no database has applied it     |
+| `migrate`            | Apply pending migrations atomically                                 |
+| `status`             | Show applied/pending migrations                                     |
+| `rollback`           | Revert the latest migration                                         |
+| `drift`              | Compare the live database with the latest local snapshot            |
+| `squash <name>`      | Collapse local migration history into a baseline                    |
+| `adopt`              | Adopt a matching baseline without replaying its SQL                 |
+| `profile`            | Browse live request traces and query timings                        |
+| `verify`             | Test installation, upgrades and rollbacks in disposable databases   |
+| `repair <id>`        | Verify and resolve an incomplete migration                          |
+| `recover`            | Recover files after a crashed generator                             |
 
 | Flag                           | Commands                                     | Purpose                                                                                                                            |
 | ------------------------------ | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -87,8 +88,8 @@ export default defineMigrationConfig({
 | `--force`                      | `pull`, `graph`, `discard`                   | Overwrite the written file; `discard`: no database to ask, or an `up.sql` edited after generation                                  |
 | `--compact`                    | `graph`                                      | Entities and relations without column lists                                                                                        |
 | `--relations`                  | `inspect`                                    | Start on, or list, the relations                                                                                                   |
-| `--profile-url <url>`          | `profile`                                    | Profiler endpoint (default `http://127.0.0.1:7331`)                                                                                |
-| `--profile-token <token>`      | `profile`                                    | Profiler token (default `SYMMETRIA_PROFILE_TOKEN`)                                                                                 |
+| `--profile-url <url>`          | `profile`, `advise`                          | Profiler endpoint (default `http://127.0.0.1:7331`)                                                                                |
+| `--profile-token <token>`      | `profile`, `advise`                          | Profiler token (default `SYMMETRIA_PROFILE_TOKEN`)                                                                                 |
 | `--no-interactive`             | all                                          | No dashboard, schema browser or rename questions                                                                                   |
 | `--no-color`, `--no-animation` | all                                          | Plain output; no logo or spinner animation                                                                                         |
 | `--help`, `-h`                 | all                                          | Show the commands and flags                                                                                                        |
@@ -186,6 +187,10 @@ connection's `search_path`, and `drift` inspects `current_schema()`
 independently of the journal.
 
 ## Schema diagrams
+
+`symmetria graph schema.html` builds a standalone, searchable schema browser.
+Follow foreign keys in either direction or enter a column name to filter tables.
+`--compact` starts with the column lists collapsed.
 
 `symmetria graph` prints a Mermaid `erDiagram` of the declared schema (or of the
 latest migration snapshot) with keys, nullable columns and relation
@@ -361,13 +366,22 @@ Enable `createProfiler()` in the application, pass it to
 `postgres({ url, profiler })`, wrap the request handler with
 `profiler.fetch(handler)`, and call `await profiler.serve()`.
 `symmetria profile` connects to `http://127.0.0.1:7331`; `--profile-url`
-overrides it. Enter opens a request/query, `e` estimates a plan, `a` explicitly
-runs ANALYZE (both shown as a plan tree), Escape goes back and `q` exits.
+overrides it. Press `t` to rank SELECTs by total database time and Enter to find
+a group's slowest call. Enter opens a request/query, `e` estimates a plan, `a`
+explicitly runs ANALYZE (both shown as a plan tree), Escape goes back and `q`
+exits.
 
 The loopback endpoint checks Host and browser origin and requires the server's
 token on every request. Export `SYMMETRIA_PROFILE_TOKEN` for both the
 application and the CLI, or pass `--profile-token` with the value returned by
 `profiler.serve()`.
+
+`symmetria advise` uses the same endpoint and token to rank successful SELECTs
+by total database time and request estimated plans for the five most expensive
+groups. `symmetria advise plan.json` reads `EXPLAIN (FORMAT JSON)` offline. Both
+suggest index keys without applying DDL. `--json` returns structured results;
+see
+[query performance](https://github.com/nokturnal3301/symmetria/blob/main/docs/performance.md).
 
 The runtime's `query.inspect()` loads this package for its interactive SQL,
 Parameters, Results and Explain tabs. Neither inspector analyzes a query unless

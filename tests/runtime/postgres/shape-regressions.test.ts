@@ -10,6 +10,7 @@ import {
   self,
   sql,
   bigint,
+  numeric,
 } from "../../../packages/runtime/src";
 
 test("nested scopes see an outer JOIN added after an earlier relation resolved bindings", async () => {
@@ -380,6 +381,50 @@ test("callable relations preserve function-metadata column names and nested outp
         ),
       })),
     ).toEqual([{ name: "Ada", length: 3, then: [{ name: "Ada" }] }]);
+  } finally {
+    await database.$close();
+  }
+});
+
+test("unordered DISTINCT compares numeric values before encoding nested and batched rows", async () => {
+  const driver = isolatedDriver();
+  const database = createDatabase({
+    schema: schema({
+      shops: { id: int },
+      prices: ({ shops }) => ({ id: int, shop: shops, amount: numeric }),
+    }),
+    driver,
+  });
+  driver.createTables(database);
+
+  try {
+    await database.shops.insert({ id: 1 });
+    await database.prices.insert(
+      ["1", "1.0", "1.00", "2"].map((amount, i) => ({
+        id: i + 1,
+        shopId: 1,
+        amount,
+      })),
+    );
+    const distinct = (db: typeof database) =>
+      db.prices(({ amount }) => ({ amount }), { distinct: true });
+    const shop = await database
+      .shops(({ prices }) => ({
+        amounts: prices(({ amount }) => ({ amount }), { distinct: true }),
+      }))
+      .one();
+    const { rows, count } = await database.$batch((db) => ({
+      rows: distinct(db),
+      count: distinct(db).count(),
+    }));
+
+    expect(count).toBe(2);
+    for (const results of [await distinct(database), shop.amounts, rows]) {
+      // PostgreSQL may keep any of the three spellings of 1.
+      expect(results.map(({ amount }) => Number(amount)).sort()).toEqual([
+        1, 2,
+      ]);
+    }
   } finally {
     await database.$close();
   }

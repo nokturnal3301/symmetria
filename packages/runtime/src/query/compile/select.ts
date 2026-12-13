@@ -277,14 +277,13 @@ const renderSelect = (
         })
       : query.bindings;
 
-  // In JSON, bigint and numeric values travel as text; a DISTINCT query
-  // ordered by such a value would then order by an expression its select
-  // list does not have. It runs as it would at the top level, and the text
-  // casts and the order are applied around it.
+  // DISTINCT must compare the original values, before the text casts for
+  // JSON: numeric 1.0 and 1.00 are equal, their texts are not. Keep the old
+  // unordered shape for cursor fingerprints.
   if (
     jsonValues &&
     query.distinct &&
-    query.ordering.length &&
+    (query.ordering.length || !compilation.shapeOnly) &&
     query.selection.some(
       (expression) => jsonPrecisionSql(compilation, expression, "") !== "",
     )
@@ -298,6 +297,12 @@ const renderSelect = (
     if (fields.every(Boolean)) {
       const field = (name: string) =>
         `"__symmetria_distinct".${quoteIdentifier(keyAlias(name))}`;
+      const order = query.ordering
+        .map(
+          (ordering, position) =>
+            `${field(fields[position]!.outputName)} ${ordering.direction}${ordering.nulls ? ` NULLS ${ordering.nulls}` : ""}`,
+        )
+        .join(", ");
 
       return [
         `SELECT ${query.selection
@@ -307,12 +312,7 @@ const renderSelect = (
           )
           .join(", ")}`,
         `FROM (${renderSelect(compilation, query, outerBindings, false, false)}) AS "__symmetria_distinct"`,
-        `ORDER BY ${query.ordering
-          .map(
-            (ordering, position) =>
-              `${field(fields[position]!.outputName)} ${ordering.direction}${ordering.nulls ? ` NULLS ${ordering.nulls}` : ""}`,
-          )
-          .join(", ")}`,
+        ...(order ? [`ORDER BY ${order}`] : []),
       ].join("\n");
     }
   }

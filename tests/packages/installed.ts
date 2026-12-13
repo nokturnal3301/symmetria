@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
+import { postgres } from "../support/postgres";
 
 const root = resolve(import.meta.dir, "../..");
 const temporaryRoot =
@@ -9,14 +10,14 @@ const temporaryRoot =
 await mkdir(temporaryRoot, { recursive: true });
 const directory = await mkdtemp(join(temporaryRoot, "symmetria-packages-"));
 
-const run = async (command: string[], cwd = directory) => {
+const run = async (command: string[], cwd = directory, databaseUrl = "") => {
   const child = Bun.spawn(command, {
     cwd,
     timeout: 120_000,
     killSignal: "SIGKILL",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, DATABASE_URL: "", NO_COLOR: "1" },
+    env: { ...process.env, DATABASE_URL: databaseUrl, NO_COLOR: "1" },
   });
   const [stdout, stderr, status] = await Promise.all([
     new Response(child.stdout).text(),
@@ -364,9 +365,10 @@ console.log("Installed package runtime and declarations verified.");
   const initialized = await run([binary, "init"]);
   assert.match(
     initialized,
-    /bunx --package symmetria-kit symmetria generate initial/,
+    /npx --package symmetria-kit symmetria generate initial/,
   );
-  assert.match(initialized, /bunx --package symmetria-kit symmetria migrate/);
+  assert.match(initialized, /npx --package symmetria-kit symmetria migrate/);
+  assert.match(initialized, /npx --package symmetria-kit symmetria adopt/);
   assert.match(await run([binary, "init"]), /nothing to create/);
   await run([binary, "generate", "initial", "--json"]);
   assert.match(await run([binary, "diff"]), /No schema changes/);
@@ -375,6 +377,84 @@ console.log("Installed package runtime and declarations verified.");
   await run([join(root, "node_modules/.bin/tsc"), "-p", "tsconfig.node.json"]);
   console.log(await run([process.execPath, "smoke.ts"]));
   console.log(await run(["node", "smoke.ts"]));
+
+  // Execute the actual README snippets against the packed packages. A schema
+  // written to the wrong path can otherwise leave init's example in use.
+  const url = process.env.SYMMETRIA_TEST_DATABASE_URL;
+  if (url) {
+    const admin = postgres({ url });
+    const name = `quickstart_${crypto.randomUUID().replaceAll("-", "")}`;
+    const address = new URL(url);
+    address.pathname = `/${name}`;
+    const target = address.toString();
+    const quick = join(directory, "quickstart");
+    const existing = join(directory, "existing");
+    await mkdir(quick);
+    await mkdir(existing);
+    const readme = await Bun.file(join(root, "README.md")).text();
+    const snippets = Array.from(
+      readme.matchAll(
+        /```ts\n(\/\/ (?:src\/database\/schema|read)\.ts\n[^]*?)```/g,
+      ),
+      (m) => m[1]!,
+    );
+    assert.equal(snippets.length, 2);
+    await admin.execute({ sql: `CREATE DATABASE "${name}"`, parameters: [] });
+    try {
+      await run([binary, "init"], quick, target);
+      for (const code of snippets) {
+        await Bun.write(join(quick, code.split("\n")[0]!.slice(3)), code);
+      }
+      await run([binary, "generate", "initial"], quick, target);
+      await run([binary, "migrate"], quick, target);
+      assert.equal(
+        (await run(["node", "read.ts"], quick, target)).trim(),
+        "[]",
+      );
+      await admin.execute({ sql: `DROP DATABASE "${name}"`, parameters: [] });
+      await admin.execute({ sql: `CREATE DATABASE "${name}"`, parameters: [] });
+      const connection = postgres({ url: target });
+      try {
+        await connection.execute({
+          sql: `CREATE TABLE customers (id integer PRIMARY KEY, name text NOT NULL)`,
+          parameters: [],
+        });
+        await connection.execute({
+          sql: `INSERT INTO customers VALUES (1,'Ada'), (2,'Grace')`,
+          parameters: [],
+        });
+        for (const args of [
+          ["pull", "src/database/schema.ts"],
+          ["init"],
+          ["drift", "--strict"],
+          ["generate", "initial"],
+          ["adopt"],
+        ]) {
+          await run([binary, ...args], existing, target);
+        }
+        await Bun.write(
+          join(existing, "read.ts"),
+          `import { db } from "./src/database/index.ts";
+try { console.log(JSON.stringify(await db.customers({orderBy:{id:"asc"}}))); } finally { await db.$close(); }`,
+        );
+        assert.deepEqual(
+          JSON.parse(await run(["node", "read.ts"], existing, target)),
+          [
+            { id: 1, name: "Ada" },
+            { id: 2, name: "Grace" },
+          ],
+        );
+      } finally {
+        await connection.close();
+      }
+    } finally {
+      await admin.execute({
+        sql: `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+        parameters: [],
+      });
+      await admin.close();
+    }
+  }
 } finally {
   await rm(directory, { recursive: true, force: true });
 }

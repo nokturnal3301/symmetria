@@ -26,12 +26,24 @@ export const init = async (
     return;
   }
 
-  const invocation = "bunx --package symmetria-kit symmetria";
+  const invocation = `${process.versions.bun ? "bunx" : "npx"} --package symmetria-kit symmetria`;
   const changeDirectory =
     directory === process.cwd()
       ? ""
       : `  cd ${quoteArgument(relative(process.cwd(), directory))}\n`;
-  const next = `${style("Next", "violet")}\n${changeDirectory}  Set DATABASE_URL (see .env.example)\n  ${style(`${invocation} generate initial`, "accent")}\n  ${style(`${invocation} migrate`, "accent")}`;
+  const next = [
+    style("Next", "violet"),
+    `${changeDirectory}  Set DATABASE_URL (see .env.example)`,
+    "  Review src/database/schema.ts",
+    "  For a new database:",
+    `  ${style(`${invocation} generate initial`, "accent")}`,
+    `  ${style(`${invocation} migrate`, "accent")}`,
+    "",
+    "  For an existing database, match the schema first:",
+    `  ${style(`${invocation} drift --strict`, "accent")}`,
+    `  ${style(`${invocation} generate initial`, "accent")}`,
+    `  ${style(`${invocation} adopt`, "accent")}`,
+  ].join("\n");
   context.emit({
     json: { directory, files },
     pretty: () => `${formatCreated(directory, files, color)}\n${next}`,

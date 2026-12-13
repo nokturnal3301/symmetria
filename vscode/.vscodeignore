@@ -1,0 +1,4 @@
+build.ts
+dist/*.vsix
+dist/LICENSE
+**/node_modules/**

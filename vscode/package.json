@@ -1,0 +1,51 @@
+{
+  "name": "symmetria-sql-preview",
+  "displayName": "Symmetria SQL Preview",
+  "version": "0.1.0",
+  "publisher": "symmetria",
+  "description": "Preview SQL and bound PostgreSQL parameters for a Symmetria TypeScript query.",
+  "license": "MIT",
+  "repository": "https://github.com/nokturnal3301/symmetria",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.cjs",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "symmetria.preview",
+        "title": "Symmetria: Preview SQL"
+      },
+      {
+        "command": "symmetria.schema",
+        "title": "Symmetria: Use Selection as Preview Schema"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "symmetria.preview",
+          "when": "editorLangId == typescript",
+          "group": "symmetria"
+        },
+        {
+          "command": "symmetria.schema",
+          "when": "editorLangId == typescript && editorHasSelection",
+          "group": "symmetria"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "package": "bun run build && bunx --package @vscode/vsce@4.1.1 vsce package --no-dependencies --out dist/preview.vsix"
+  }
+}

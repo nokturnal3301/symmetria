@@ -119,6 +119,10 @@ await withMigrationDirectory(async (directory) => {
       await run("examples/advanced/work-queue.ts"),
       /work queue verified/,
     );
+    assert.match(
+      await run("examples/advanced/index-advice.ts"),
+      /index example verified: same 60 posts/,
+    );
     assert.match(await run("examples/search.ts"), /search verified/);
     assert.match(await run("examples/legacy.ts"), /legacy verified/);
     assert.match(

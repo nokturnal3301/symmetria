@@ -16,6 +16,7 @@ import {
 } from "./database";
 import { discard, recover, squash } from "./files";
 import { graph } from "./graph";
+import { advise } from "./advise";
 import { init } from "./init";
 import { profile } from "./profile";
 import { pull } from "./pull";
@@ -108,6 +109,8 @@ export const runCommand = async (
       return inspect(context, project, name);
     case "graph":
       return graph(context, project, name);
+    case "advise":
+      return advise(context, project, name);
     case "lint":
       return lint(context, project);
     case "diff":

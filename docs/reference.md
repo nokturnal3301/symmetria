@@ -1417,6 +1417,21 @@ plan may reflect different data or session settings. Only retained SELECTs can
 be explained. Parameters remain visible in the local development endpoint. Stop
 the endpoint with `await profilingServer.stop()` during shutdown.
 
+### Index advice
+
+`symmetria advise [plan.json]` accepts PostgreSQL `EXPLAIN (FORMAT JSON)` or,
+without a file, uses the profiler's `--profile-url` and `--profile-token`. It
+groups retained successful SELECTs by exact SQL, adds up their database times
+and requests estimates for the slowest call in each of the five most expensive
+groups. `--json` includes the representative ID, total and maximum time, call
+count and candidate keys. Plans opened in the profiler and query inspector also
+show candidate indexes. See [query performance](performance.md).
+
+`advisePlan(plan, optionalSchemaSnapshot)` returns `IndexAdvice[]`. Pass a
+schema to check existing indexes and obtain `index(row.field, …)` examples.
+`rankQueries(profiler.snapshot())` returns all groups in descending order of
+database time. Both functions are exported by `symmetria-kit`.
+
 ## OpenTelemetry
 
 `symmetria/opentelemetry` reports every statement and transaction as a span to a
@@ -3948,8 +3963,8 @@ matching config and API options.
 | `--force`                      | `pull`, `graph`, `discard`                   | Overwrite the written file; `discard`: no database to ask, or an `up.sql` edited after generation                                                |
 | `--compact`                    | `graph`                                      | Entities and relations without column lists                                                                                                      |
 | `--relations`                  | `inspect`                                    | Start on, or list, the relations                                                                                                                 |
-| `--profile-url <url>`          | `profile`                                    | Profiler endpoint (default `http://127.0.0.1:7331`)                                                                                              |
-| `--profile-token <token>`      | `profile`                                    | Profiler token (default `SYMMETRIA_PROFILE_TOKEN`)                                                                                               |
+| `--profile-url <url>`          | `profile`, `advise`                          | Profiler endpoint (default `http://127.0.0.1:7331`)                                                                                              |
+| `--profile-token <token>`      | `profile`, `advise`                          | Profiler token (default `SYMMETRIA_PROFILE_TOKEN`)                                                                                               |
 | `--no-interactive`             | all                                          | No dashboard, schema browser or rename questions                                                                                                 |
 | `--no-color`, `--no-animation` | all                                          | Plain output; no logo or spinner animation                                                                                                       |
 | `--help`, `-h`                 | all                                          | Show the commands and flags                                                                                                                      |
@@ -4334,6 +4349,10 @@ inside) and parenthesized `CREATE RULE … DO ALSO (…; …)` action lists stay
 statement, for execution, `--plan` and lint alike.
 
 ### Schema diagrams
+
+Use `symmetria graph schema.html` for a searchable, standalone browser. Click a
+relation to focus on that table and its neighbours. `--compact` collapses the
+initial column lists. Use `--force` to replace an existing file.
 
 `symmetria graph [file]` renders the declared schema, or the latest migration
 snapshot when the config declares none, as a Mermaid `erDiagram`. Without a file

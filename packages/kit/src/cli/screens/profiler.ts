@@ -3,6 +3,7 @@
  */
 import { emitKeypressEvents } from "node:readline";
 import type { ProfiledRequest, ProfiledQuery } from "symmetria";
+import { rankQueries } from "../../advice";
 import {
   fitLine,
   terminalText,
@@ -142,7 +143,10 @@ export const profileScreen = async (
         let requests: ProfiledRequest[] = [];
         let selectedRequest = 0;
         let selectedQuery = 0;
-        let mode: "requests" | "queries" | "sql" | "plan" = "requests";
+        let mode: "requests" | "top" | "queries" | "sql" | "plan" = "requests";
+        let ranking: ReturnType<typeof rankQueries> = [];
+        let selectedGroup = 0;
+        let fromRanking = false;
         let offset = 0;
         let error = "";
         // The plan tree, as the query inspector shows it.
@@ -193,6 +197,29 @@ export const profileScreen = async (
                 "Waiting for queries… Send a request to your application.",
               );
             }
+          } else if (mode === "top") {
+            lines.push(
+              style(
+                "SELECT        Calls    Total ms     Max ms   Request",
+                "muted",
+              ),
+            );
+            const start = Math.max(0, selectedGroup - height + 2);
+            for (const [index, item] of ranking
+              .slice(start, start + Math.max(1, height - 1))
+              .entries()) {
+              const focused = start + index === selectedGroup;
+              const request = requests.find((r) =>
+                r.queries.some((q) => q.id === item.id),
+              );
+              lines.push(
+                style(
+                  `${focused ? "›" : " "} #${String(item.id).padEnd(10)}${String(item.calls).padStart(6)}${item.databaseMs.toFixed(2).padStart(12)}${item.slowestMs.toFixed(2).padStart(11)}   ${terminalText(request?.label ?? "")}`,
+                  focused ? "selected" : "text",
+                ),
+              );
+            }
+            if (!ranking.length) lines.push("Waiting for successful SELECTs…");
           } else if (mode === "queries") {
             lines.push(
               ...requestLines(activeRequest!, selectedQuery, {
@@ -216,8 +243,14 @@ export const profileScreen = async (
             lines.push(...wrapped.slice(offset, offset + height));
           }
 
+          const help =
+            mode === "requests"
+              ? "t top SELECTs · ↑ ↓ navigate · enter open · q quit"
+              : mode === "top"
+                ? "↑ ↓ navigate · enter slowest call · esc requests · q quit"
+                : "↑ ↓ navigate · enter open · esc back · e explain · a analyze · q quit";
           process.stdout.write(
-            `\u001b[H\u001b[2J  ${fitLine(`${brand()} ${style("/ live profiler", "muted")}`)}\n  ${style(fitLine(terminalText(error || address)), error ? "danger" : "muted")}\n\n${lines.map((line) => `  ${fitLine(line)}`).join("\n")}\u001b[${Math.max(1, (process.stdout.rows || 24) - 1)};1H  ${style(fitLine("↑ ↓ navigate · enter open · esc back · e explain · a analyze · q quit"), "muted")}`,
+            `\u001b[H\u001b[2J  ${fitLine(`${brand()} ${style("/ live profiler", "muted")}`)}\n  ${style(fitLine(terminalText(error || address)), error ? "danger" : "muted")}\n\n${lines.map((line) => `  ${fitLine(line)}`).join("\n")}\u001b[${Math.max(1, (process.stdout.rows || 24) - 1)};1H  ${style(fitLine(help), "muted")}`,
           );
         };
 
@@ -249,6 +282,13 @@ export const profileScreen = async (
 
             const selectedId = requests[selectedRequest]?.id;
             requests = updated.toSorted((left, right) => right.id - left.id);
+            if (mode === "top") {
+              ranking = rankQueries(requests);
+              selectedGroup = Math.max(
+                0,
+                Math.min(selectedGroup, ranking.length - 1),
+              );
+            }
             selectedRequest = Math.max(
               0,
               requests.findIndex((entry) => entry.id === selectedId),
@@ -369,19 +409,45 @@ export const profileScreen = async (
               return;
             }
 
-            mode = mode === "queries" ? "requests" : "queries";
+            if (mode === "queries" && fromRanking) {
+              ranking = rankQueries(requests);
+              selectedGroup = Math.max(
+                0,
+                Math.min(selectedGroup, ranking.length - 1),
+              );
+              mode = "top";
+            } else {
+              mode =
+                mode === "queries" || mode === "top" ? "requests" : "queries";
+            }
             offset = 0;
+          } else if (input === "t" && mode === "requests") {
+            ranking = rankQueries(requests);
+            selectedGroup = 0;
+            mode = "top";
           } else if (key.name === "return") {
             if (mode === "requests" && requests[selectedRequest]) {
               activeRequest = requests[selectedRequest];
               selectedQuery = 0;
+              fromRanking = false;
               mode = "queries";
+            } else if (mode === "top" && ranking[selectedGroup]) {
+              const id = ranking[selectedGroup]!.id;
+              const request = requests.find((r) =>
+                r.queries.some((q) => q.id === id),
+              );
+              if (request) {
+                activeRequest = request;
+                selectedQuery = request.queries.findIndex((q) => q.id === id);
+                fromRanking = true;
+                mode = "queries";
+              }
             } else if (mode === "queries" && query()) {
               mode = "sql";
               offset = 0;
             }
           } else if (input === "e" || input === "a") {
-            if (mode !== "requests") {
+            if (mode !== "requests" && mode !== "top") {
               void explain(input === "a");
             }
           } else if (
@@ -398,6 +464,11 @@ export const profileScreen = async (
                   requests.length - 1,
                   selectedRequest + direction * step,
                 ),
+              );
+            } else if (mode === "top") {
+              selectedGroup = Math.max(
+                0,
+                Math.min(ranking.length - 1, selectedGroup + direction * step),
               );
             } else if (mode === "queries") {
               selectedQuery = Math.max(

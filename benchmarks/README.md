@@ -3,7 +3,7 @@
 [Results](report/README.md) · [Machine-readable summary](report/summary.json)
 
 Symmetria, Drizzle, Kysely, Prisma and Bun.SQL on the same PostgreSQL workload.
-The main README contains an animated overview; the report includes every
+The main README links to the generated chart; the report includes every
 scenario, pass range, sample count and environment detail.
 
 ## Run
@@ -80,8 +80,7 @@ bun run publish .cache/runs/<run-id>
 
 Publishing packages and verifies the raw evidence, generates the English report
 and summary, renders the static SVG chart and writes the results table into the
-README. The animated WebP and its still in `docs/assets/` are rendered outside
-the repository from `report/summary.json`. For a pipeline check only:
+README. The chart, table and report use the same run. For a pipeline check only:
 
 ```sh
 BENCH_PASSES=1 BENCH_SEQ_MS=50 BENCH_CONC_MS=50 BENCH_WARMUP_MS=0 BENCH_MIN_SAMPLES=5 bun run docker

@@ -8,6 +8,9 @@ keys describe results and `$` keys control SQL. For a guided introduction, start
 with [Core concepts](../docs/guide.md). For the larger programs, read
 [Advanced recipes](../docs/advanced.md).
 
+For a new web project, see the
+[Next.js, Hono and Elysia starters](../starters/README.md).
+
 From the repository root:
 
 ```sh
@@ -86,16 +89,17 @@ contracts.
 ## Advanced standalone demos
 
 The author report prints SQL offline, or runs against the regular
-migrated/seeded schema when `DATABASE_URL` is set. Bulk import, the queue,
-`search.ts`, `vectors.ts` and `legacy.ts` create their own isolated schemas and
-drop them when finished; none needs the regular seed. `vectors.ts` installs the
-`vector` extension into `public` and skips with a message when the server does
-not ship pgvector.
+migrated/seeded schema when `DATABASE_URL` is set. Bulk import, the queue, index
+advice, `search.ts`, `vectors.ts` and `legacy.ts` create their own isolated
+schemas and drop them when finished; none needs the regular seed. `vectors.ts`
+installs the `vector` extension into `public` and skips with a message when the
+server does not ship pgvector.
 
 ```sh
 env -u DATABASE_URL bun examples/advanced/author-report.ts
 DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/bulk-import.ts
 DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/work-queue.ts
+DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/index-advice.ts
 ```
 
 These demos contain executable assertions. See

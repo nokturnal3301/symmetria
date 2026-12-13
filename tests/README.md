@@ -95,7 +95,7 @@ SYMMETRIA_TEST_DATABASE_URL=postgres://postgres:secret@127.0.0.1:55442/postgres 
 
 ## PostgreSQL versions and PgBouncer
 
-The documented floor is PostgreSQL 14; CI runs 14 and 17. Before changing
+The documented floor is PostgreSQL 14; CI runs 14, 17 and 18. Before changing
 drivers, catalog queries or migrations, run the database suites on each major
 version. One container per version, removed afterwards (`postgres:18` works too;
 its pgvector suites skip):

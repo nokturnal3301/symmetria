@@ -4,6 +4,7 @@ dist/
 *.tgz
 packages/runtime/LICENSE
 packages/kit/LICENSE
+vscode/LICENSE
 *.log
 .DS_Store
 .env

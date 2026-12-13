@@ -20,7 +20,7 @@ import type {
   SourceDescription,
   TableBinding,
 } from "../plan/types";
-import { truth } from "../write/mutations";
+import { truth } from "../write/safety/analysis";
 import { EMPTY, createScope, initialPlan } from "./scope";
 import { columnsOnly } from "./suggest";
 import type { RuntimeScope } from "./types";

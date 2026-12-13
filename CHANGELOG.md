@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Nested and batched `DISTINCT` reads now deduplicate equal PostgreSQL numeric
+  values before converting them to text for JSON.
+- `symmetria advise` suggests indexes from saved PostgreSQL plans or a live
+  profiler. Press `t` in the profiler to find the most expensive SELECTs.
+- `symmetria graph schema.html` writes a searchable offline schema browser.
+- The quick start covers both empty databases and adopting existing data. Added
+  a [docs site and playground](site/README.md),
+  [web starters](starters/README.md) and a [VS Code preview](vscode/README.md).
+
 ## 4.0.0 — 2026-12-07
 
 Fixes from a bug hunt over 3.7.1 that looked from new sides: projects created

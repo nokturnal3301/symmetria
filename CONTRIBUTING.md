@@ -42,10 +42,10 @@ bun run test:packages   # Build, pack and install into a fresh application
 bun run pack            # Keep npm tarballs in .build/packages/
 ```
 
-Database-backed tests use a local PostgreSQL database (14 or newer; CI runs 14
-and 17 from the `pgvector/pgvector` images). Each suite creates isolated schemas
-and removes them afterwards. The pgvector suites skip when the server cannot
-provide the `vector` extension;
+Database-backed tests use a local PostgreSQL database (14 or newer; CI runs 14,
+17 and 18 from the `pgvector/pgvector` images). Each suite creates isolated
+schemas and removes them afterwards. The pgvector suites skip when the server
+cannot provide the `vector` extension;
 `docker run --rm -e POSTGRES_PASSWORD=secret -p 5433:5432 pgvector/pgvector:pg16`
 provides one:
 
