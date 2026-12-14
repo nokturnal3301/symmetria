@@ -372,36 +372,120 @@ footer a,
 }
 .art {
   position: relative;
-  perspective: 850px;
+  aspect-ratio: 3 / 2;
+  min-width: 0;
+  isolation: isolate;
 }
-.art:before,
-.art:after {
+.art canvas,
+.art .inspect {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.art:not(.ready) button,
+.art.ready svg {
+  visibility: hidden;
+}
+.art .inspect:focus-visible {
+  border-radius: 10px;
+}
+.art:before {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
-}
-.art:before {
   background:
     radial-gradient(circle, var(--edge) 0.85px, transparent 1px) center / 20px
     20px;
   mask-image: radial-gradient(ellipse, #000 25%, transparent 74%);
 }
-.art:after {
-  inset: 14% 5%;
+.motion,
+.inspect span {
+  position: absolute;
+  color: var(--dim);
+  font: 11px var(--mono);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  gap: 9px;
+}
+.motion {
+  left: calc(5% - 12px);
+  top: calc(14% - 12px);
+  width: 36px;
+}
+.inspect span {
+  right: 5%;
+  bottom: calc(14% - 12px);
+}
+.inspect span:before {
+  content: "X-ray";
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+.inspect[aria-pressed="true"] span:before {
+  content: "Surface";
+}
+.motion:before,
+.inspect span:after {
+  content: "";
+  width: 11px;
+  height: 11px;
   background:
-    linear-gradient(var(--muted), var(--muted)) left 5px top / 1px 11px,
-    linear-gradient(var(--muted), var(--muted)) left top 5px / 11px 1px,
-    linear-gradient(var(--muted), var(--muted)) right 5px bottom / 1px 11px,
-    linear-gradient(var(--muted), var(--muted)) right bottom 5px / 11px 1px;
-  background-repeat: no-repeat;
-  opacity: 0.7;
+    linear-gradient(currentColor, currentColor) center / 100% 1px no-repeat,
+    linear-gradient(currentColor, currentColor) center / 1px 100% no-repeat;
+  opacity: 0.65;
+}
+.art:is(:hover, :focus-within) .inspect span:before,
+.inspect[aria-pressed="true"] span:before {
+  opacity: 1;
+}
+.inspect[aria-pressed="true"] span:after {
+  background-size:
+    100% 1px,
+    0 0;
+}
+.art:is(:hover, :focus-within) .motion:before {
+  width: 5px;
+  background: none;
+  border-inline: 2px solid;
+  opacity: 1;
+}
+.art .motion.paused:before {
+  width: 0;
+  height: 0;
+  border: 6px solid transparent;
+  border-left: 9px solid;
+  background: none;
+  transform: translateX(4px);
+}
+.motion:hover,
+.inspect:focus-visible span {
+  color: var(--ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  .motion {
+    display: none;
+  }
+}
+@media (hover: none) {
+  .art .motion:not(.paused):before {
+    width: 5px;
+    background: none;
+    border-inline: 2px solid;
+  }
+  .inspect span {
+    bottom: 0;
+  }
+  .inspect span:before {
+    opacity: 1;
+  }
 }
 .art svg {
   display: block;
   width: 100%;
-  transform: rotateX(var(--y, 0deg)) rotateY(var(--x, 0deg));
-  transition: transform 0.55s ease-out;
 }
 [data-theme="light"] .art svg {
   filter: saturate(1.6);

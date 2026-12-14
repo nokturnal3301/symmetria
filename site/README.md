@@ -29,6 +29,10 @@ and parameters without connecting to a database.
 Press `/` to search the guides. Examples are highlighted at build time and can
 be wrapped or copied without their line numbers.
 
+Click or tap the ribbon to see its internal structure. Successful query previews
+send a light pulse around the loop. The animation pauses off screen and respects
+reduced motion. Browsers without WebGL 2 show the static SVG.
+
 `bun run --cwd site build` creates a static `site/dist/` directory. Serve it
 over HTTP at any path. The site reads the Markdown guides at build time. For
 your own offline schema view run `symmetria graph schema.html` in your project

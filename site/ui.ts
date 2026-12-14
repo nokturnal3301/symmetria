@@ -170,26 +170,3 @@ if (toc.length) {
   window.addEventListener("scroll", update, { passive: true });
   update();
 }
-
-const art = document.querySelector<HTMLElement>(".art");
-if (
-  art &&
-  matchMedia("(hover: hover) and (prefers-reduced-motion: no-preference)")
-    .matches
-) {
-  art.onpointermove = (e) => {
-    const box = art.getBoundingClientRect();
-    art.style.setProperty(
-      "--x",
-      `${((e.clientX - box.left) / box.width - 0.5) * 32}deg`,
-    );
-    art.style.setProperty(
-      "--y",
-      `${(0.5 - (e.clientY - box.top) / box.height) * 36}deg`,
-    );
-  };
-  art.onpointerleave = () => {
-    art.style.removeProperty("--x");
-    art.style.removeProperty("--y");
-  };
-}

@@ -103,8 +103,14 @@ const home = () => `<div class="landing frame">
         <div class="install">${icon("terminal")}<code>npm i symmetria pg</code>${copy("install command")}</div>
       </div>
     </div>
-    <div class="art" aria-hidden="true">${ribbon()}</div>
+    <div class="art">${ribbon()}
+      <button class="inspect" aria-label="X-ray view" aria-pressed="false">
+        <canvas aria-hidden="true"></canvas><span aria-hidden="true"></span>
+      </button>
+      <button class="motion" aria-label="Pause animation" title="Pause animation"></button>
+    </div>
   </section>
+  <script type="module" src="sculpture.js"></script>
   ${editor(true)}
 </div>`;
 

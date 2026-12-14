@@ -126,6 +126,7 @@ function compile() {
       return;
     }
     status.textContent = home ? "Live" : "Compiled locally";
+    if (home) document.dispatchEvent(new Event("symmetria:compiled"));
     copy.disabled = false;
     sql.dataset.source = data.sql;
     sql.innerHTML = sqlPreview(data.sql);

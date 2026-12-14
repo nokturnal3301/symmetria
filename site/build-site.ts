@@ -36,7 +36,7 @@ for (const name of ["geist", "geist-mono"]) {
   await cp(`${dir}/LICENSE`, `dist/${name}-LICENSE.txt`);
 }
 await build({
-  entryPoints: ["playground.ts", "ui.ts", "theme.ts"],
+  entryPoints: ["playground.ts", "ui.ts", "theme.ts", "sculpture.ts"],
   bundle: true,
   format: "esm",
   outdir: "dist",
