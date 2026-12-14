@@ -16,7 +16,8 @@
   <a href="docs/reference.md">API reference</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="#performance">Benchmarks</a> ·
-  <a href="site/README.md">Playground &amp; docs site</a> ·
+  <a href="https://nokturnal3301.github.io/symmetria/">Documentation</a> ·
+  <a href="https://nokturnal3301.github.io/symmetria/playground.html">Playground</a> ·
   <a href="starters/README.md">Frameworks</a> ·
   <a href="vscode/README.md">VS Code</a> ·
   <a href="docs/switching.md">From Prisma or Drizzle</a>

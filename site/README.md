@@ -1,5 +1,16 @@
 # Documentation and SQL playground
 
+[Read the docs](https://nokturnal3301.github.io/symmetria/) ·
+[Try the playground](https://nokturnal3301.github.io/symmetria/playground.html)
+·
+[Explore the example schema](https://nokturnal3301.github.io/symmetria/schema.html)
+
+The [Check workflow](../.github/workflows/check.yml) publishes `site/dist/` to
+GitHub Pages after the checks job succeeds on `main`. To redeploy the current
+site, run **Actions → Check → Run workflow** on `main`.
+
+## Local development
+
 From the repository root, install the workspace and the site's separate tools:
 
 ```sh
