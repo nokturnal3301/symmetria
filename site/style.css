@@ -376,8 +376,7 @@ footer a,
   min-width: 0;
   isolation: isolate;
 }
-.art canvas,
-.art .inspect {
+.art canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -386,9 +385,6 @@ footer a,
 .art:not(.ready) button,
 .art.ready svg {
   visibility: hidden;
-}
-.art .inspect:focus-visible {
-  border-radius: 10px;
 }
 .art:before {
   content: "";
@@ -400,87 +396,39 @@ footer a,
     20px;
   mask-image: radial-gradient(ellipse, #000 25%, transparent 74%);
 }
-.motion,
-.inspect span {
+.motion {
   position: absolute;
   color: var(--dim);
-  font: 11px var(--mono);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  place-items: center;
   height: 36px;
-  gap: 9px;
-}
-.motion {
   left: calc(5% - 12px);
   top: calc(14% - 12px);
   width: 36px;
 }
-.inspect span {
-  right: 5%;
-  bottom: calc(14% - 12px);
-}
-.inspect span:before {
-  content: "X-ray";
-  opacity: 0;
-  transition: opacity 0.3s;
-}
-.inspect[aria-pressed="true"] span:before {
-  content: "Surface";
-}
-.motion:before,
-.inspect span:after {
+.motion:before {
   content: "";
-  width: 11px;
+  width: 5px;
   height: 11px;
-  background:
-    linear-gradient(currentColor, currentColor) center / 100% 1px no-repeat,
-    linear-gradient(currentColor, currentColor) center / 1px 100% no-repeat;
+  border-inline: 2px solid;
   opacity: 0.65;
 }
-.art:is(:hover, :focus-within) .inspect span:before,
-.inspect[aria-pressed="true"] span:before {
-  opacity: 1;
-}
-.inspect[aria-pressed="true"] span:after {
-  background-size:
-    100% 1px,
-    0 0;
-}
 .art:is(:hover, :focus-within) .motion:before {
-  width: 5px;
-  background: none;
-  border-inline: 2px solid;
   opacity: 1;
 }
-.art .motion.paused:before {
+.motion.paused:before {
   width: 0;
   height: 0;
   border: 6px solid transparent;
   border-left: 9px solid;
-  background: none;
   transform: translateX(4px);
 }
-.motion:hover,
-.inspect:focus-visible span {
+.motion:hover {
   color: var(--ink);
 }
 @media (prefers-reduced-motion: reduce) {
   .motion {
     display: none;
-  }
-}
-@media (hover: none) {
-  .art .motion:not(.paused):before {
-    width: 5px;
-    background: none;
-    border-inline: 2px solid;
-  }
-  .inspect span {
-    bottom: 0;
-  }
-  .inspect span:before {
-    opacity: 1;
   }
 }
 .art svg {
@@ -1281,7 +1229,7 @@ dialog input {
   .bar nav a {
     padding: 9px;
   }
-  .bar nav a:nth-child(4) {
+  .bar nav a:not(.mobile) + .mobile {
     border-top: 1px solid var(--line);
     margin-top: 8px;
     padding-top: 18px;

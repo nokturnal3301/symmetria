@@ -1,14 +1,12 @@
-// A thick band and two finer windings share a closed space curve. The grid
-// coordinates stay attached to the material as it twists under the lights.
-export const vertex = `#version 300 es
+// The camera and local coordinate frame follow the same closed curve in
+// the cover artwork and the standalone motion studies.
+export const curve = `#version 300 es
 precision highp float;
 uniform vec2 grid;
 uniform vec2 tilt;
 uniform float time, opening;
-uniform int firstLayer;
 out vec3 position, normal;
 out vec2 uv;
-flat out int layer;
 const float tau = 6.28318530718;
 
 mat2 rotation(float a) {
@@ -20,30 +18,39 @@ vec3 view(vec3 p) {
   p.xy = rotation(.245 + .024*sin(.53*time)) * p.xy;
   return p;
 }
-void main() {
-  layer = gl_InstanceID + firstLayer;
+vec2 coordinates() {
   float row = grid.y + 1.;
-  uv = vec2(floor(float(gl_VertexID)/row), mod(float(gl_VertexID),row)) / grid;
-  float u = tau * uv.x;
-  float v = tau * uv.y;
+  return vec2(floor(float(gl_VertexID)/row), mod(float(gl_VertexID),row)) / grid;
+}
+void section(float u, out vec3 center, out vec3 side, out vec3 up) {
   float s = sin(u), c = cos(u);
   float d = 1. + .62*c*c;
-  vec3 center = vec3(208.*s/d, -225.*s*c/d, 75.*c);
+  center = vec3(208.*s/d, -225.*s*c/d, 75.*c);
   vec3 tangent = normalize(vec3(
     208.*c*(d + 1.24*s*s),
     -225.*((c*c-s*s)*d + 1.24*s*s*c*c),
     -75.*s*d*d
   ));
-  vec3 side = normalize(vec3(-tangent.y, tangent.x, 0.));
-  vec3 up = cross(tangent,side);
+  side = normalize(vec3(-tangent.y, tangent.x, 0.));
+  up = cross(tangent,side);
+}`;
+
+// A thick band and two finer windings share a closed space curve. The grid
+// coordinates stay attached to the material as it twists under the lights.
+export const vertex = `${curve}
+uniform int firstLayer;
+flat out int layer;
+void main() {
+  layer = gl_InstanceID + firstLayer;
+  uv = coordinates();
+  float u = tau * uv.x;
+  float v = tau * uv.y;
+  vec3 center, side, up;
+  section(u,center,side,up);
   float twist = u*2. + .34 + .38*sin(3.*u-.46*time) + .24*time;
   float width = 51. + 5.*cos(u*3. + .35*time);
   float thickness = 28. + 3.*sin(u*2. - .41*time);
-  if (layer == 3) {
-    twist = -u*3. + .42*time;
-    width = 14. + 3.*cos(6.*u - 1.3*time);
-    thickness = 9.;
-  } else if (layer > 0) {
+  if (layer > 0) {
     float signOfBand = layer == 1 ? 1. : -1.;
     twist += signOfBand * (.68 + .38*cos(2.*u-.32*time));
     width += 11. + 14.*opening;
@@ -63,7 +70,7 @@ precision highp float;
 in vec3 position, normal;
 in vec2 uv;
 flat in int layer;
-uniform float time, pulse, opening, light, scan;
+uniform float time, pulse, opening, light;
 out vec4 pixel;
 const float tau = 6.28318530718;
 float bell(float x) {return exp(-x*x);}
@@ -108,16 +115,7 @@ void main() {
   float glimmer = pow(sunlight,12.)+.62*bell((n.y+.33)*6.);
   float shine = .52*glimmer+.46*rim+.3*glint+.58*wake;
   vec2 streak = signals(u,v,wake);
-  float reveal = smoothstep(-.14,.14,scan*1.32-.16-(.5+position.x/565.));
-  float sweep = 4.*reveal*(1.-reveal);
-  if (layer == 3) {
-    float fiber = thread(26.*v,.18);
-    float data = bell((fract(7.*flow+.12*sin(tau*v*3.))-.5)*5.);
-    vec3 beam = mix(dye,vec3(.38,1.,.98),.46);
-    vec3 color = beam*(.3+fiber*.85) + pearl*(rim*.5+data*.72+wake+streak.x);
-    vec3 ink = dye*.45 + pearl*(fiber*.45+data*.34+wake*.62+rim*.35);
-    pixel = vec4(mix(color,ink,light),reveal*overpass);
-  } else if (layer == 0) {
+  if (layer == 0) {
     float wires = thread(114.*v,.19);
     float seam = thread(12.*v,.038);
     float braid = .76+.24*cos(tau*(v*6.+.15*sin(tau*flow*3.)));
@@ -128,20 +126,12 @@ void main() {
     color *= overpass;
     color = mix(color, .89 - .7*(1.-.8*dye)*(.48+soft)*(.48+wires) + .22*shine + .33*streak.x, light);
     pixel = vec4(color,1.);
-    if (scan > 0.) {
-      float rings = thread(u*42.,.026);
-      float dots = thread(u*172.-time*2.,.14)*thread(v*52.,.14);
-      vec3 lattice = mix(dye,pearl,.28+.58*glint);
-      float opacity = (.044 + .62*rings + .92*dots + .29*seam + .28*rim + .8*streak.x + wake*.65)*overpass;
-      color = mix(color, mix(lattice,.58*dye,light),reveal);
-      pixel = vec4(color+sweep*pearl*.52,mix(1.,min(1.,opacity),reveal));
-    }
   } else {
     float wires = thread(52.*v,.085);
     float fade = pow(abs(cos(tau*v)),5.);
     float energy = (.19+.43*depth+.22*opening)*overpass;
     vec3 color = dye*.78 + pearl*(shine+.14+streak.x);
-    float alpha = (wires*fade*(.62-.32*reveal) + streak.x*1.65 + streak.y)*energy;
+    float alpha = (wires*fade*.62 + streak.x*1.65 + streak.y)*energy;
     pixel = vec4(mix(color,.49*dye,light),clamp(alpha,0.,1.));
   }
 }`;

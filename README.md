@@ -134,7 +134,8 @@ values on each call.
 `await feed.inspect()` opens SQL, parameters, results and the EXPLAIN plan in
 your terminal. `createProfiler()` records build, compile, database and decode
 timings per request for `symmetria profile`, `symmetria inspect` browses the
-schema and `symmetria graph schema.html` builds an offline, searchable map.
+schema and `symmetria graph schema.html` builds a
+[searchable offline map](https://nokturnal3301.github.io/symmetria/schema.html).
 [`symmetria advise`](docs/performance.md) reviews the most expensive SELECTs or
 a saved PostgreSQL plan and suggests indexes to try. Schema and query mistakes
 name the table and column and suggest the closest known name.

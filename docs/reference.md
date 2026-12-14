@@ -4350,9 +4350,10 @@ statement, for execution, `--plan` and lint alike.
 
 ### Schema diagrams
 
-Use `symmetria graph schema.html` for a searchable, standalone browser. Click a
-relation to focus on that table and its neighbours. `--compact` collapses the
-initial column lists. Use `--force` to replace an existing file.
+Use `symmetria graph schema.html` to generate a searchable, standalone browser.
+[Open the example schema](https://nokturnal3301.github.io/symmetria/schema.html)
+and click a relation to focus on that table and its neighbours. `--compact`
+collapses the initial column lists. Use `--force` to replace an existing file.
 
 `symmetria graph [file]` renders the declared schema, or the latest migration
 snapshot when the config declares none, as a Mermaid `erDiagram`. Without a file

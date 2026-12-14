@@ -4,6 +4,8 @@ import { build } from "esbuild";
 import { Marked } from "marked";
 import GithubSlugger from "github-slugger";
 import { compiler } from "./bundle";
+import { compileQuery } from "./compile-query";
+import { samples, schema } from "./samples";
 import { schemaContent, schemaScript } from "../packages/kit/src/graph/html";
 import { schemaGraph } from "../packages/kit/src/graph/mermaid";
 import { appSchema } from "../examples/schema";
@@ -26,6 +28,7 @@ await rm("dist", { recursive: true, force: true });
 await mkdir("dist");
 await cp("../docs/assets", "dist/assets", { recursive: true });
 await cp("style.css", "dist/style.css");
+await cp("motion.html", "dist/motion.html");
 await cp("mark.svg", "dist/mark.svg");
 for (const name of ["geist", "geist-mono"]) {
   const dir = `node_modules/@fontsource-variable/${name}`;
@@ -36,7 +39,18 @@ for (const name of ["geist", "geist-mono"]) {
   await cp(`${dir}/LICENSE`, `dist/${name}-LICENSE.txt`);
 }
 await build({
-  entryPoints: ["playground.ts", "ui.ts", "theme.ts", "sculpture.ts"],
+  entryPoints: [
+    "playground.ts",
+    "ui.ts",
+    "theme.ts",
+    "sculpture.ts",
+    "motion.ts",
+  ],
+  define: {
+    GLYPH_ROWS: JSON.stringify(
+      samples.map(({ code }) => [code, compileQuery(schema + code).sql]),
+    ),
+  },
   bundle: true,
   format: "esm",
   outdir: "dist",
@@ -78,6 +92,8 @@ for (const [id, title, path] of pages) {
   const html = (await md.parse(source)).replace(
     /(src|href|srcset)="([^"]+)"/g,
     (all, attr: string, url: string) => {
+      const site = "https://nokturnal3301.github.io/symmetria/";
+      if (url.startsWith(site)) return `${attr}="${url.slice(site.length)}"`;
       if (/^(?:[a-z]+:|#|\/)/.test(url)) return all;
       const [relative, hash] = url.split("#");
       const target = posix.join(dirname(path), relative!);

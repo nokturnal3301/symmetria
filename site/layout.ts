@@ -104,9 +104,7 @@ const home = () => `<div class="landing frame">
       </div>
     </div>
     <div class="art">${ribbon()}
-      <button class="inspect" aria-label="X-ray view" aria-pressed="false">
-        <canvas aria-hidden="true"></canvas><span aria-hidden="true"></span>
-      </button>
+      <canvas aria-hidden="true"></canvas>
       <button class="motion" aria-label="Pause animation" title="Pause animation"></button>
     </div>
   </section>
@@ -123,9 +121,8 @@ const header = (id: string) => `
   <a class="brand" href="index.html"><img src="mark.svg" width="36" height="30" alt="">Symmetria</a>
   <button id="menu" class="icon-button" aria-controls="links" aria-expanded="false" aria-label="Navigation">${icon("menu")}${icon("close")}</button>
   <nav id="links" aria-label="Primary">
-    <a href="index.html#introduction" ${id !== "index" && id !== "playground" && id !== "schema" ? 'aria-current="page"' : ""}>Docs</a>
+    <a href="index.html#introduction" ${id !== "index" && id !== "playground" ? 'aria-current="page"' : ""}>Docs</a>
     <a href="playground.html" ${id === "playground" ? 'aria-current="page"' : ""}>Playground</a>
-    <a href="schema.html" ${id === "schema" ? 'aria-current="page"' : ""}>Schema</a>
     <a class="mobile" href="index.html#get-started">Get started</a>
     ${pages
       .slice(1)
