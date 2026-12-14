@@ -29,9 +29,10 @@ and parameters without connecting to a database.
 Press `/` to search the guides. Examples are highlighted at build time and can
 be wrapped or copied without their line numbers.
 
-Move the pointer over the ribbon to tilt it. Successful query previews send a
-light pulse around the loop. The animation pauses off screen and respects
-reduced motion. Browsers without WebGL 2 show the static SVG.
+Move the pointer over Drift to tilt the loop, or click it to scatter the
+particles. Successful query previews send a light pulse around the loop. The
+animation pauses off screen and respects reduced motion. Browsers without WebGL
+2 show the static SVG.
 
 Open `motion.html` directly to compare the separate motion studies. Use the
 arrow keys to switch studies and click the ribbon to trigger each effect. Glyph

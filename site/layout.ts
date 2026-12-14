@@ -104,7 +104,9 @@ const home = () => `<div class="landing frame">
       </div>
     </div>
     <div class="art">${ribbon()}
-      <canvas aria-hidden="true"></canvas>
+      <button id="effect" aria-label="Scatter the particles" disabled>
+        <canvas aria-hidden="true"></canvas>
+      </button>
       <button class="motion" aria-label="Pause animation" title="Pause animation"></button>
     </div>
   </section>

@@ -52,18 +52,8 @@
         inset: 45% 0 auto;
         text-align: center;
       }
-      #effect {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        cursor: crosshair;
-      }
-      #effect:disabled {
-        opacity: 1;
-        cursor: auto;
-      }
       .controls {
-        width: min(90%, 570px);
+        width: min(90%, 720px);
         margin: 0 auto min(4svh, 34px);
         text-align: center;
       }
@@ -111,6 +101,10 @@
         .controls {
           margin-bottom: 10svh;
         }
+        .controls small {
+          display: block;
+          margin: 0;
+        }
         #hint {
           min-height: 2lh;
         }
@@ -155,7 +149,7 @@
     </header>
     <main class="art">
       <p>These studies need WebGL 2.</p>
-      <button id="effect" aria-labelledby="hint">
+      <button id="effect" aria-labelledby="hint" disabled>
         <canvas aria-hidden="true"></canvas>
       </button>
       <button
@@ -169,6 +163,7 @@
         <a href="#prism"><small>01</small>Prism</a>
         <a href="#drift"><small>02</small>Drift</a>
         <a href="#glyph"><small>03</small>Glyph</a>
+        <a href="#surface"><small>04</small>Surface</a>
       </nav>
       <p id="hint" role="status"></p>
     </div>

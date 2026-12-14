@@ -376,11 +376,19 @@ footer a,
   min-width: 0;
   isolation: isolate;
 }
-.art canvas {
+.art canvas,
+#effect {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+}
+#effect {
+  cursor: crosshair;
+}
+#effect:disabled {
+  opacity: 1;
+  cursor: auto;
 }
 .art:not(.ready) button,
 .art.ready svg {

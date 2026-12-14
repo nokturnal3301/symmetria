@@ -1,3 +1,5 @@
+import type { Scene } from "./renderer";
+
 // The camera and local coordinate frame follow the same closed curve in
 // the cover artwork and the standalone motion studies.
 export const curve = `#version 300 es
@@ -37,7 +39,7 @@ void section(float u, out vec3 center, out vec3 side, out vec3 up) {
 
 // A thick band and two finer windings share a closed space curve. The grid
 // coordinates stay attached to the material as it twists under the lights.
-export const vertex = `${curve}
+const vertex = `
 uniform int firstLayer;
 flat out int layer;
 void main() {
@@ -65,7 +67,7 @@ void main() {
   gl_Position = vec4(position.xy*(.96-.048*opening)/vec2(300.,200.), -position.z/350., w);
 }`;
 
-export const fragment = `#version 300 es
+const fragment = `#version 300 es
 precision highp float;
 in vec3 position, normal;
 in vec2 uv;
@@ -135,3 +137,30 @@ void main() {
     pixel = vec4(mix(color,.49*dye,light),clamp(alpha,0.,1.));
   }
 }`;
+
+export function surface({ gl, program, mesh }: Scene) {
+  const { use, uniform } = program(curve + vertex, fragment);
+  const firstLayer = uniform("firstLayer");
+  const light = uniform("light");
+  return () => {
+    use();
+    gl.uniform1f(
+      light,
+      document.documentElement.dataset.theme === "light" ? 1 : 0,
+    );
+    // Draw the surface first, then both sides of the transparent windings.
+    gl.blendFuncSeparate(
+      gl.SRC_ALPHA,
+      gl.ONE_MINUS_SRC_ALPHA,
+      gl.ONE,
+      gl.ONE_MINUS_SRC_ALPHA,
+    );
+    gl.uniform1i(firstLayer, 0);
+    mesh();
+    gl.depthMask(false);
+    gl.disable(gl.CULL_FACE);
+    gl.uniform1i(firstLayer, 1);
+    mesh(2);
+    gl.enable(gl.CULL_FACE);
+  };
+}

@@ -1,69 +1,37 @@
-import { curve } from "./filaments";
+import { drift } from "./drift";
+import { curve, surface } from "./filaments";
 import { animate } from "./renderer";
 
 const vertex = `${curve}
-uniform int study;
-uniform float pulse, scale;
-out vec4 grain;
-float random(float n) {
-  vec3 p = fract(n*vec3(.1031,.11369,.13787));
-  p += dot(p,p.yzx+19.19);
-  return fract((p.x+p.y)*p.z);
-}
+uniform bool glyph;
+uniform float pulse;
 void main() {
-  float id = float(gl_VertexID);
   uv = coordinates();
-  if (study == 1) {
-    uv = fract(vec2(random(id)+time*.023, random(id+9523.)));
-  }
   float u = uv.x*tau, v = uv.y*tau;
   vec3 center, side, up;
   section(u,center,side,up);
   float twist = u*2. + .23*time + .38*sin(u*3.-time*.43);
   float radius = 52. + 5.*cos(3.*u+.42*time);
-  float height = 28.;
-  float zoom = .97;
-  grain = vec4(0.);
-  if (study == 0) {
+  float height = glyph ? 21. : 28.;
+  if (!glyph) {
     // A damped traveling ripple bends the reflected strips of light.
     float wave = tau*(uv.x-pulse);
     float strength = exp(6.*(cos(wave)-1.))*sin(pulse*3.14159);
     radius += 8.*strength*sin(wave*8.);
     twist += strength*.62;
-  } else if (study == 1) {
-    // Keep each speck's identity while the field disperses and reforms.
-    float seed = random(id+38225.);
-    float scatter = .5-.5*cos(tau*pulse);
-    float lane = floor(v*5.);
-    float current = sin(lane*14.2 + u*6. - time*1.36);
-    float spread = pow(seed,7.)*(.6+.4*current);
-    float size = .94 + .07*current + spread*.72 + scatter*(seed*1.8-.5);
-    v += spread + scatter*(random(id+433.)-.5)*4.;
-    radius *= size;
-    height *= size;
-    zoom = .87 - .12*scatter;
-    float star = pow(random(id+3145.),12.);
-    grain = vec4(mix(vec3(.16,.56,1.),vec3(.72,.38,1.),.5+.5*sin(u)),
-                 (.37+star*.52)*(1.-spread*.7));
-    grain.rgb += vec3(.36,.4,.25)*star;
-    gl_PointSize = max(1.,scale*(1.06+star*1.5));
-  } else {
-    height = 21.;
   }
   vec3 wide = cos(twist)*side + sin(twist)*up;
   vec3 slim = cos(twist)*up - sin(twist)*side;
   position = view(center + radius*cos(v)*wide + height*sin(v)*slim);
   normal = view(wide*cos(v)/radius + slim*sin(v)/height);
-  gl_Position = vec4(position.xy*zoom/vec2(300.,200.),-position.z/350.,1.-position.z/1450.);
+  gl_Position = vec4(position.xy*.97/vec2(300.,200.),-position.z/350.,1.-position.z/1450.);
 }`;
 
 const fragment = `#version 300 es
 precision highp float;
-precision highp int;
 in vec3 position, normal;
 in vec2 uv;
-in vec4 grain;
-uniform int study;
+uniform bool glyph;
 uniform float time, conversion;
 uniform highp sampler2D atlas;
 out vec4 pixel;
@@ -94,10 +62,7 @@ vec3 prism(vec3 n) {
 void main() {
   float depth = smoothstep(-106.,106.,position.z);
   float shade = 1. - .84*(1.-depth)*strip(position.x/81.);
-  if (study == 1) {
-    float glow = max(0.,1.-4.*dot(gl_PointCoord-.5,gl_PointCoord-.5));
-    pixel = vec4(grain.rgb,grain.a*glow*shade*(.69+.68*depth));
-  } else if (study == 0) {
+  if (!glyph) {
     pixel = vec4(prism(normalize(normal))*shade,1.);
   } else {
     float front = (position.x+260.)/520. - conversion*1.22 + .11;
@@ -147,17 +112,20 @@ function textAtlas(gl: WebGL2RenderingContext) {
 
 const links = [...document.querySelectorAll<HTMLAnchorElement>(".controls a")];
 const hint = document.getElementById("hint")!;
-const effect = document.querySelector<HTMLButtonElement>("#effect")!;
 const instructions = [
   "Tap the glass to send a ripple around the loop.",
   "Tap to scatter the particles and watch them regroup.",
   "Tap to turn TypeScript into SQL.",
+  "Tap to send a light pulse around the loop.",
 ];
 
 await document.fonts.load('500 22px "Geist Mono"').catch(() => {});
-animate(vertex, fragment, ({ gl, uniform, mesh, signal, request, trigger }) => {
-  const study = uniform("study"),
-    scale = uniform("scale"),
+animate((scene) => {
+  const { gl, program, mesh, effect, signal, request, trigger } = scene;
+  const particles = drift(scene);
+  const filaments = surface(scene);
+  const { use, uniform } = program(vertex, fragment);
+  const glyph = uniform("glyph"),
     conversion = uniform("conversion");
   let index = 0;
   let sql = false,
@@ -183,26 +151,26 @@ animate(vertex, fragment, ({ gl, uniform, mesh, signal, request, trigger }) => {
     { signal },
   );
   effect.onclick = () => {
-    if (index === 2) sql = !sql;
+    if (links[index]!.hash === "#glyph") sql = !sql;
     else trigger();
   };
   textAtlas(gl);
   return (moving, dt) => {
+    const study = links[index]!.hash;
     const action =
-      index === 2 && sql
+      study === "#glyph" && sql
         ? "Tap to return to TypeScript."
         : instructions[index]!;
     const text = moving ? action : "Still preview";
     if (hint.textContent !== text) hint.textContent = text;
-    if (effect.disabled === moving) effect.disabled = !moving;
-    gl.uniform1i(study, index);
-    if (index === 1) {
-      gl.uniform1f(scale, gl.drawingBufferWidth / 600);
-      gl.depthMask(false);
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
-      gl.drawArrays(gl.POINTS, 0, 56000);
+    if (study === "#drift") {
+      particles();
+    } else if (study === "#surface") {
+      filaments();
     } else {
-      if (index === 2) {
+      use();
+      gl.uniform1i(glyph, study === "#glyph" ? 1 : 0);
+      if (study === "#glyph") {
         progress = sql
           ? Math.min(1, progress + dt)
           : Math.max(0, progress - dt);

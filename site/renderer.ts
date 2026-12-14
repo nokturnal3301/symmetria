@@ -1,24 +1,25 @@
 const canvas = document.querySelector<HTMLCanvasElement>(".art canvas")!;
 const art = canvas.closest<HTMLElement>(".art")!;
+const effect = art.querySelector<HTMLButtonElement>("#effect")!;
 const motion = art.querySelector<HTMLButtonElement>(".motion")!;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-type Scene = {
-  gl: WebGL2RenderingContext;
+type Program = {
+  use: () => void;
   uniform: (name: string) => WebGLUniformLocation | null;
+};
+export type Scene = {
+  gl: WebGL2RenderingContext;
+  program: (vertex: string, fragment: string) => Program;
   mesh: (instances?: number) => void;
+  effect: HTMLButtonElement;
   signal: AbortSignal;
   trigger: () => void;
   request: () => void;
 };
 type Setup = (scene: Scene) => (moving: boolean, dt: number) => void;
 
-function mount(
-  gl: WebGL2RenderingContext,
-  vertex: string,
-  fragment: string,
-  setup: Setup,
-) {
+function link(gl: WebGL2RenderingContext, vertex: string, fragment: string) {
   const program = gl.createProgram()!;
   for (const [type, source] of [
     [gl.VERTEX_SHADER, vertex],
@@ -32,22 +33,18 @@ function mount(
   }
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    console.error(gl.getProgramInfoLog(program));
+    const message = gl.getProgramInfoLog(program);
     gl.deleteProgram(program);
-    art.classList.add("unsupported");
-    return;
+    throw new Error(message ?? "Could not link WebGL program");
   }
-  gl.useProgram(program);
-  const uniform = (name: string) => gl.getUniformLocation(program, name);
-  const time = uniform("time"),
-    tilt = uniform("tilt"),
-    opening = uniform("opening"),
-    pulse = uniform("pulse");
+  return program;
+}
 
-  // The shader generates all positions from the index. Only connectivity
-  // needs to cross the CPU/GPU boundary, once.
-  const steps = 280,
-    sides = 48;
+const steps = 280,
+  sides = 48;
+// Only the solid studies need a grid. Drift generates points directly
+// from their IDs, so there's no mesh to upload on the home page.
+function bindGrid(gl: WebGL2RenderingContext) {
   const indices = new Uint16Array(steps * sides * 6);
   for (let i = 0; i < steps; i++) {
     for (let j = 0; j < sides; j++) {
@@ -56,13 +53,18 @@ function mount(
       indices.set([a, b, a + 1, b, b + 1, a + 1], (i * sides + j) * 6);
     }
   }
-  gl.uniform2f(uniform("grid"), steps, sides);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+  return indices.length;
+}
+
+function mount(gl: WebGL2RenderingContext, setup: Setup) {
+  let indexCount = 0;
   const mesh = (instances = 1) => {
+    if (!indexCount) indexCount = bindGrid(gl);
     gl.drawElementsInstanced(
       gl.TRIANGLES,
-      indices.length,
+      indexCount,
       gl.UNSIGNED_SHORT,
       0,
       instances,
@@ -73,12 +75,6 @@ function mount(
   gl.enable(gl.BLEND);
   // With this curve's basis the grid winds clockwise from the outside.
   gl.frontFace(gl.CW);
-  gl.blendFuncSeparate(
-    gl.SRC_ALPHA,
-    gl.ONE_MINUS_SRC_ALPHA,
-    gl.ONE,
-    gl.ONE_MINUS_SRC_ALPHA,
-  );
   let visible = false,
     frame = 0,
     last = 0,
@@ -98,9 +94,35 @@ function mount(
   const trigger = () => {
     if (moving() && visible) stamp = clock;
   };
+  const program = (vertex: string, fragment: string) => {
+    const handle = link(gl, vertex, fragment);
+    const uniform = (name: string) => gl.getUniformLocation(handle, name);
+    const time = uniform("time"),
+      tilt = uniform("tilt"),
+      opening = uniform("opening"),
+      pulse = uniform("pulse");
+    gl.useProgram(handle);
+    gl.uniform2f(uniform("grid"), steps, sides);
+    const use = () => {
+      gl.useProgram(handle);
+      gl.uniform1f(time, clock);
+      gl.uniform2f(tilt, x, y);
+      gl.uniform1f(opening, amount);
+      gl.uniform1f(pulse, Math.min(1, (clock - stamp) / 1.8));
+    };
+    return { use, uniform };
+  };
   const events = new AbortController();
   const { signal } = events;
-  const render = setup({ gl, uniform, mesh, signal, trigger, request });
+  let render: ReturnType<Setup>;
+  try {
+    render = setup({ gl, program, mesh, effect, signal, trigger, request });
+  } catch (error) {
+    events.abort();
+    console.error(error);
+    art.classList.add("unsupported");
+    return;
+  }
   const draw = (now: number) => {
     frame = 0;
     if (!visible || document.hidden || gl.isContextLost()) return;
@@ -115,10 +137,7 @@ function mount(
       y += (targetY - y) * ease;
       amount += (targetAmount - amount) * ease;
     }
-    gl.uniform1f(time, clock);
-    gl.uniform2f(tilt, x, y);
-    gl.uniform1f(opening, amount);
-    gl.uniform1f(pulse, Math.min(1, (clock - stamp) / 1.8));
+    if (effect.disabled === animate) effect.disabled = !animate;
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     render(animate, animate ? dt : 0);
@@ -170,7 +189,7 @@ function mount(
   );
 }
 
-export function animate(vertex: string, fragment: string, setup: Setup) {
+export function animate(setup: Setup) {
   const gl = canvas.getContext("webgl2", {
     antialias: true,
     powerPreference: "low-power",
@@ -179,7 +198,7 @@ export function animate(vertex: string, fragment: string, setup: Setup) {
     art.classList.add("unsupported");
     return;
   }
-  const init = () => mount(gl, vertex, fragment, setup);
+  const init = () => mount(gl, setup);
   init();
   canvas.addEventListener("webglcontextrestored", init);
 }
