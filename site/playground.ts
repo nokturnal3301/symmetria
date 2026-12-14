@@ -1,69 +1,111 @@
 import { basicSetup, EditorView } from "codemirror";
-import { javascript } from "@codemirror/lang-javascript";
-import { oneDark } from "@codemirror/theme-one-dark";
+import { javascript, typescriptLanguage } from "@codemirror/lang-javascript";
+import { syntaxHighlighting } from "@codemirror/language";
+import { samples, schema } from "./samples";
+import { colors, highlight, sqlPreview } from "./syntax";
 
-const schema = `import { schema, table, int, text, many, one, bool, bigint } from "symmetria";
-
-const users = table({
-  id: int.auto, name: text, email: text.unique, posts: many,
-});
-const posts = table({
-  id: int.auto, author: one(users.posts), title: text,
-  published: bool.default(false), views: bigint.default(0n),
-});
-const db = schema({ users, posts });
-
-`;
-const samples = [
-  `const query = db.users(({ name, posts }) => ({
-  name,
-  posts: posts(({ title, views }) => ({ title, views }), {
-    where: { published: true },
-    orderBy: { id: "desc" },
-    limit: 3,
-  }),
-}), { limit: 20 });`,
-  `const pattern: string = "A%";
-const query = db.posts(({ title, author }) => ({
-  title, author: author.name,
-}), {
-  where: ({ author }) => author.name.ilike(pattern),
-  limit: 10,
-});`,
-  `const query = db.users(({ name, posts }) => ({
-  name,
-  totalViews: posts.sum.views,
-}));`,
-  `const query = db.users.insert({
-  name: "Ada", email: "ada@example.com",
-}).returning("id");`,
-];
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
-const status = el("status"),
-  sql = el("sql"),
-  parameters = el("parameters");
+const status = el("status");
+const sql = el("sql");
+const parameters = el("parameters");
 const copy = el<HTMLButtonElement>("copy");
+const editor = el("editor");
 const picker = el<HTMLSelectElement>("sample");
+const tabs = document.querySelectorAll<HTMLButtonElement>(".samples button");
+const home = !picker;
+const prefix = home ? "" : schema;
+const drafts = samples.map(({ code }) => prefix + code);
+let index = 0;
+const storageKey = (i: number) => `symmetria:playground:${i}`;
+if (!home) {
+  const requested = Number(new URLSearchParams(location.search).get("example"));
+  if (samples[requested]) index = requested;
+  picker.selectedIndex = index;
+  try {
+    const draft = sessionStorage.getItem(storageKey(index));
+    sessionStorage.removeItem(storageKey(index));
+    if (draft !== null) drafts[index] = schema + draft;
+  } catch {}
+}
+
+let active: Worker | undefined;
+let timer: ReturnType<typeof setTimeout>;
+let url: string;
+editor.replaceChildren();
 const view = new EditorView({
-  doc: schema + samples[0],
+  doc: drafts[index]!,
   extensions: [
     basicSetup,
     javascript({ typescript: true }),
-    oneDark,
+    syntaxHighlighting(colors),
     EditorView.lineWrapping,
+    EditorView.contentAttributes.of({ "aria-label": "TypeScript query" }),
+    EditorView.updateListener.of((update) => {
+      if (!update.docChanged) return;
+      const source = update.state.doc.toString();
+      drafts[index] = source;
+      editor.dataset.source = source;
+      clearTimeout(timer);
+      active?.terminate();
+      active = undefined;
+      status.textContent = home ? "Editing…" : "Not compiled";
+      copy.disabled = true;
+      if (home) timer = setTimeout(compile, 320);
+    }),
   ],
-  parent: el("editor"),
+  parent: editor,
 });
-const workerSource = await fetch("./compiler.js").then((r) => r.blob());
-const url = URL.createObjectURL(workerSource);
-let active: Worker | undefined;
+editor.dataset.source = drafts[index]!;
+const openEditor = el<HTMLAnchorElement>("open-editor");
+if (home) {
+  openEditor.onclick = () => {
+    try {
+      sessionStorage.setItem(storageKey(index), drafts[index]!);
+    } catch {}
+  };
+  tabs.forEach((tab, i) => {
+    tab.onclick = () => select(i);
+  });
+} else {
+  picker.onchange = () => select(picker.selectedIndex);
+  el("compile").onclick = compile;
+  if (!navigator.platform.includes("Mac"))
+    el("compile").querySelector("kbd")!.textContent = "Ctrl ↵";
+}
+
+function select(i: number) {
+  index = i;
+  if (home) {
+    tabs.forEach((button, n) =>
+      button.setAttribute("aria-pressed", String(i === n)),
+    );
+    openEditor.href = `playground.html?example=${i}`;
+  }
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: drafts[index]! },
+    selection: { anchor: 0 },
+    scrollIntoView: true,
+  });
+  compile();
+}
+el("reset").onclick = () => {
+  drafts[index] = prefix + samples[index]!.code;
+  select(index);
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    compile();
+  }
+});
+
 function compile() {
+  clearTimeout(timer);
+  if (!url) return;
   active?.terminate();
   const worker = new Worker(url);
   active = worker;
-  sql.textContent = "";
-  parameters.textContent = "";
   copy.disabled = true;
   status.classList.remove("error");
   status.textContent = "Compiling…";
@@ -75,42 +117,69 @@ function compile() {
     clearTimeout(timeout);
     worker.terminate();
     if (active !== worker) return;
-    status.textContent = data.error ?? "Compiled locally";
-    status.classList.toggle("error", !!data.error);
-    sql.textContent = data.sql ?? "";
-    parameters.textContent = data.parameters ?? "";
-    copy.disabled = !data.sql;
+    active = undefined;
+    if (typeof data?.sql !== "string" || typeof data.parameters !== "string") {
+      status.textContent = "Error";
+      status.classList.add("error");
+      sql.textContent = String(data?.error ?? "Cannot compile this query.");
+      parameters.textContent = "";
+      return;
+    }
+    status.textContent = home ? "Live" : "Compiled locally";
+    copy.disabled = false;
+    sql.dataset.source = data.sql;
+    sql.innerHTML = sqlPreview(data.sql);
+    parameters.innerHTML = highlight(
+      data.parameters.replace(/\n\s*/g, ""),
+      typescriptLanguage,
+    );
   }
   worker.onmessage = (event) => finish(event.data);
   worker.onerror = (event) =>
     finish({ error: event.message || "Compiler could not start." });
-  worker.postMessage(view.state.doc.toString());
+  worker.postMessage((home ? schema : "") + view.state.doc.toString());
 }
-function reset() {
-  view.dispatch({
-    changes: {
-      from: 0,
-      to: view.state.doc.length,
-      insert: schema + samples[picker.selectedIndex],
-    },
-  });
+copy.disabled = true;
+try {
+  const response = await fetch("compiler.js");
+  if (!response.ok) throw new Error();
+  url = URL.createObjectURL(await response.blob());
   compile();
+} catch {
+  status.classList.add("error");
+  status.textContent = "Unavailable";
+  sql.textContent =
+    "The SQL compiler could not load. Reload the page to try again.";
 }
-picker.onchange = reset;
-el("reset").onclick = reset;
-el("compile").onclick = compile;
-copy.onclick = async () => {
-  try {
-    await navigator.clipboard.writeText(sql.textContent ?? "");
-    status.textContent = "Copied SQL";
-  } catch {
-    status.textContent = "Select the SQL to copy it manually.";
+
+// Link matching identifiers in the two panes without changing the editor DOM.
+const panels = document.querySelector<HTMLElement>(".panels")!;
+const tokens =
+  ".cm-content :is(.prop,.fn,.val,.str), #sql :is(.kw,.str,.val), #parameters .val";
+const word = (token: Element) =>
+  token.textContent?.replace(/^"|"$/g, "").toLowerCase();
+const clearMatches = () => CSS.highlights?.delete("matches");
+panels.onpointerleave = clearMatches;
+panels.onpointerover = (event) => {
+  clearMatches();
+  const target = event.target;
+  if (
+    !CSS.highlights ||
+    event.pointerType !== "mouse" ||
+    !(target instanceof Element) ||
+    !target.matches(tokens)
+  )
+    return;
+  const name = word(target);
+  const matches = Array.from(panels.querySelectorAll(tokens)).filter(
+    (token) => word(token) === name,
+  );
+  if (matches.length < 2) return;
+  const highlights = new Highlight();
+  for (const match of matches) {
+    const range = document.createRange();
+    range.selectNodeContents(match);
+    highlights.add(range);
   }
+  CSS.highlights.set("matches", highlights);
 };
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-    e.preventDefault();
-    compile();
-  }
-});
-compile();

@@ -8,7 +8,7 @@ const escape = (value: string) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 
-export const renderSchemaBrowser = (graph: SchemaGraph, compact = false) => {
+export const schemaContent = (graph: SchemaGraph, compact = false) => {
   const { tables, edges } = graph;
   const ids = new Map(tables.map((table, i) => [table.name, i]));
   const cards = tables
@@ -43,7 +43,16 @@ export const renderSchemaBrowser = (graph: SchemaGraph, compact = false) => {
       <details ${compact ? "" : "open"}><summary>${table.columns.length} columns</summary><ul>${columns}</ul></details>${links}</article>`;
     })
     .join("");
-  return `<!doctype html>
+  return `<header><h1>Schema · ${tables.length} tables · ${edges.length} relations</h1>
+<input type="search" aria-label="Search schema" placeholder="Find table or column"><button id="show-all">Show all</button><output aria-live="polite"></output></header>
+<p>Follow a link to focus on a table and its neighbours. → references · ← referenced by · ? nullable · PK primary key · FK foreign key</p>
+<main>${cards}</main>`;
+};
+
+export const renderSchemaBrowser = (
+  graph: SchemaGraph,
+  compact = false,
+) => `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Schema · Symmetria</title>
 <style>
@@ -59,12 +68,11 @@ summary,code{color:#b4bfd9}small{color:#88e0d5}ul{list-style:none;padding:0;marg
 li{display:flex;align-items:baseline;gap:8px;padding:7px 0;border-top:1px solid #31364a}code{margin-left:auto;text-align:right}
 a{display:block;margin-top:9px;color:#c3b3ff;text-decoration:none}b{font-size:12px}
 </style>
-<header><h1>Schema · ${tables.length} tables · ${edges.length} relations</h1>
-<input type="search" aria-label="Search schema" placeholder="Find table or column"><button>Show all</button><output aria-live="polite"></output></header>
-<p>Follow a link to focus on a table and its neighbours. → references · ← referenced by · ? nullable · PK primary key · FK foreign key</p>
-<main>${cards}</main>
-<script>
-const search=document.querySelector("input"), cards=Array.from(document.querySelectorAll("article"));
+${schemaContent(graph, compact)}
+<script>${schemaScript}</script></html>`;
+
+export const schemaScript = `
+const search=document.querySelector('input[type="search"]'), cards=Array.from(document.querySelectorAll("article"));
 function render(){
   const id=location.hash.slice(1), selected=cards.find(card=>card.id===id);
   const related=new Set(selected ? Array.from(selected.querySelectorAll("a"),a=>a.hash.slice(1)):[]);
@@ -77,9 +85,8 @@ function render(){
   if(selected && !term)selected.focus();
 }
 function clear(){search.value="";location.hash="";render()}
-document.querySelector("button").onclick=clear;
+document.getElementById("show-all").onclick=clear;
 search.oninput=()=>{if(location.hash)location.hash="";render()};
 onhashchange=()=>{if(location.hash)search.value="";render()};
 render();
-</script></html>`;
-};
+`;

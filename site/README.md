@@ -19,11 +19,15 @@ bun install --cwd site --frozen-lockfile
 bun run --cwd site dev
 ```
 
-Open [the documentation](http://127.0.0.1:4390/), press `/` to search, or open
-[the playground](http://127.0.0.1:4390/playground.html). Edit the schema and
-`const query` in the same file. Press Ctrl/⌘ + Enter to compile. The worker uses
-the repository's PostgreSQL compiler; it strips TypeScript types and displays
-SQL and parameters without connecting to a database.
+Open [the documentation](http://127.0.0.1:4390/). Edit a query on the home page
+to see the SQL and parameters update. **Open in Playground** brings the current
+example into the [full editor](http://127.0.0.1:4390/playground.html) where you
+can also edit the schema. Press Ctrl/⌘ + Enter to compile. The worker uses the
+repository's PostgreSQL compiler; it strips TypeScript types and displays SQL
+and parameters without connecting to a database.
+
+Press `/` to search the guides. Examples are highlighted at build time and can
+be wrapped or copied without their line numbers.
 
 `bun run --cwd site build` creates a static `site/dist/` directory. Serve it
 over HTTP at any path. The site reads the Markdown guides at build time. For
