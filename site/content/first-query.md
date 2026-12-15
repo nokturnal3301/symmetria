@@ -1,3 +1,8 @@
+> Reading the Markdown source?
+> [Open the tutorial](https://nokturnal3301.github.io/symmetria/first-query.html)
+> to see the TypeScript and SQL the site builds from the
+> [playground example](../src/playground/samples.ts).
+
 # Your first query
 
 Read up to ten published posts with their authors’ names. You can
@@ -46,7 +51,8 @@ find the rows but aren’t part of the result.
 
 ## Read the SQL
 
-Print the statement and its parameters without running it:
+Append this line to `preview.ts`. It prints the statement and its parameters
+without running the query:
 
 ```ts
 console.log(query.toSQL());
@@ -75,9 +81,13 @@ alias `__symmetria_path_0` refers to the author’s row in `users`.
 
 ## Run it against PostgreSQL
 
-Follow [Get started](../../README.md#get-started) to create and migrate the
-tables in a new database. To give the query something to read, run this SQL once
-in that empty database. It creates Ada and two posts. Only one is published.
+Follow [Get started](../../README.md#new-database) through `migrate`. The
+preview above didn't need a connection. This step uses the generated connection
+and the tables you just created.
+
+If you already inserted Ada and Grace from the README, skip this SQL. Otherwise
+run it once in the empty database. It creates Ada and two posts. Only one is
+published.
 
 ```sql
 WITH author AS (
@@ -94,11 +104,11 @@ CROSS JOIN (VALUES
 ) AS post(title, published);
 ```
 
-The generated connection replaces the offline schema. Save this complete script
-in your project root:
+Save this complete script as `feed.ts` in your project root. It uses the same
+query as the preview:
 
 ```ts
-// read.ts
+// feed.ts
 import { db } from "./src/database/index.ts";
 
 // {{query}}
@@ -111,7 +121,7 @@ try {
 }
 ```
 
-Run `bun read.ts` or `node --env-file-if-exists=.env read.ts`. The result
+Run `bun feed.ts` or `node --env-file-if-exists=.env feed.ts`. The result
 contains just the published post:
 
 ```json
@@ -127,6 +137,9 @@ and close it when the server shuts down.
   `true`. New posts default to `false` in this schema.
 - **Missing table?** Check that the migration ran against the same
   `DATABASE_URL` your script uses.
+- **Missing `published` or `author` in the editor?** Check that you replaced
+  `src/database/schema.ts` with the two-table schema before generating the
+  migration. The default `init` project only declares `users`.
 - **Need an array of posts per author?** Start from `db.users` and select
   `posts` inside the projection. The
   [nested result example](../../docs/guide.md#an-object-or-collection-inside-the-current-row)

@@ -1,69 +1,42 @@
 # Symmetria
 
-A type-safe, SQL-first PostgreSQL query builder for Node.js and Bun. The result
-you describe in TypeScript becomes exactly one SQL statement, however deep the
-nesting, typed to the field and as fast as hand-written SQL. Declare the schema
-once; it drives queries, migrations, drift detection and `pull` for existing
-databases.
+Build PostgreSQL queries in TypeScript. Select a field from a related table,
+return a nested list or calculate a total in one SQL statement. TypeScript
+infers the result from the fields you select.
 
-**Node.js 24.11+ or Bun 1.4.4+ · ESM · MIT**
+**PostgreSQL 14+ · Node.js 24.11+ or Bun 1.4.4+ · ESM · MIT**
 
-[Core concepts](https://github.com/nokturnal3301/symmetria/blob/main/docs/guide.md)
-explains shapes, relationships, nullability and bigint step by step.
-
-```ts
-const authors = await db.users(
-  ({ name, posts }) => ({
-    name,
-    posts: posts(
-      ({ title, views }) => ({
-        title,
-        views,
-      }),
-      {
-        orderBy: ({ id }) => id.descending,
-        limit: 3,
-      },
-    ),
-  }),
-  { orderBy: ({ id }) => id.ascending, limit: 20 },
-);
-// { name: string; posts: { title: string; views: bigint }[] }[]
-```
-
-One SQL statement, three latest posts per author, exact types throughout.
+[Playground](https://nokturnal3301.github.io/symmetria/playground.html) ·
+[First query](https://nokturnal3301.github.io/symmetria/first-query.html) ·
+[API reference](https://nokturnal3301.github.io/symmetria/reference.html) ·
+[Migrations](https://www.npmjs.com/package/symmetria-kit)
 
 ## Install
 
+For Node.js, install the runtime and node-postgres:
+
 ```sh
-bun add symmetria
-bun add -d symmetria-kit
+npm install symmetria pg
 ```
 
-For Node.js: `npm install symmetria pg` and `npm install -D symmetria-kit`.
-Import `postgres` from `symmetria/pg`; use `symmetria/bun` for Bun's native
-pool.
+For Bun's native SQL pool:
 
-The runtime provides schemas, queries, drivers and opt-in profiling.
-[`symmetria-kit`](https://www.npmjs.com/package/symmetria-kit) provides
-migrations, the `symmetria` command and interactive inspection. Use matching
-package versions.
+```sh
+bun add symmetria
+```
+
+The core has no runtime dependencies. You can compile queries offline with just
+`symmetria`. Add the matching version of `symmetria-kit` when you need the
+migration CLI or interactive inspector.
 
 ## Define a schema
 
+Start with two tables. A user can have many posts. A post belongs to one author.
+Save this as `schema.ts`:
+
 ```ts
 // schema.ts
-import {
-  schema,
-  table,
-  one,
-  many,
-  int,
-  text,
-  bigint,
-  oneOf,
-  timestamptz,
-} from "symmetria";
+import { schema, table, one, many, int, text, bool, bigint } from "symmetria";
 
 const users = table({
   id: int.auto,
@@ -74,30 +47,54 @@ const users = table({
 
 const posts = table({
   id: int.auto,
-  title: text,
   author: one(users.posts),
+  title: text,
+  published: bool.default(false),
   views: bigint.default(0n),
-  state: oneOf("draft", "published").default("draft"),
-  createdAt: timestamptz.now,
 });
 
 export const appSchema = schema({ users, posts });
 ```
 
-Each table can live in its own module. `author: one(users.posts)` declares a
-foreign key, its index and the `posts.author` relationship, and claims the slot
-`posts: many` that `users` declares for the other side; `maybe()` is the
-optional form, `many(tags.posts)` a many-to-many relation with its junction
-table. `author: users.index` is the earlier spelling of the same key. Columns
-are non-null by default. Property names map from camelCase to snake_case.
-`users.by("email")` references a unique column instead of the primary key and
-`users.column("created_by")` keeps a legacy column name. Tables that relate
-through plain columns declare the join predicate instead:
-`table({...}).relations((post, { to }) => ({ author: to(users).one((user) => post.authorName.is(user.name)) }))`
-adds a relation without a foreign key. `numeric` and `varchar` work bare or with
-arguments; schema mistakes name the table and column and explain the fix.
+`author: one(users.posts)` gives you `post.author`, `post.authorId` and
+`user.posts`. The migration creates an indexed `author_id` foreign key. Use
+`maybe(users.posts)` if a post can have no author. Columns are required unless
+declared nullable.
+
+## Preview SQL without a database
+
+Save this next to `schema.ts` and run `node preview.ts` or `bun preview.ts`.
+
+```ts
+// preview.ts
+import { appSchema } from "./schema.ts";
+
+const query = appSchema.posts(
+  ({ title, author }) => ({
+    title,
+    author: author.name,
+  }),
+  {
+    where: { published: true },
+    orderBy: { id: "desc" },
+    limit: 10,
+  },
+);
+
+const { sql, parameters } = query.toSQL();
+console.log(sql);
+console.log(parameters);
+```
+
+Look for `INNER JOIN` in the output. Reading `author.name` adds the join to
+`users`. The filter uses `$1` and the parameters are `[true]`. Change `true` to
+`false` and only the parameter changes. `toSQL()` does not execute the
+statement.
 
 ## Create the tables
+
+For an empty PostgreSQL database, set `DATABASE_URL` in the environment or in
+`.env`. Save this config next to the schema:
 
 ```ts
 // symmetria.config.ts
@@ -111,20 +108,27 @@ export default defineMigrationConfig({
 });
 ```
 
-Set `DATABASE_URL` to a PostgreSQL connection URL, then generate and review the
-migration before applying it:
-
 ```sh
-bunx --package symmetria-kit symmetria generate initial
-bunx --package symmetria-kit symmetria migrate
+npm install -D symmetria-kit
+npx --package symmetria-kit symmetria generate initial
+# Review migrations/000001_initial/up.sql
+npx --package symmetria-kit symmetria migrate
 ```
+
+On Bun, use `bun add -d symmetria-kit` and `bunx --bun` in place of `npx`. If
+you already have tables,
+[import them with `pull`](https://nokturnal3301.github.io/symmetria/switching.html)
+before generating a migration.
 
 ## Write and query
 
+Save this as `main.ts`. On Bun, replace the `symmetria/pg` import with
+`symmetria/bun`. Run `node --env-file-if-exists=.env main.ts` or `bun main.ts`.
+
 ```ts
-// main.ts — bun main.ts
+// main.ts
 import { createDatabase } from "symmetria";
-import { postgres } from "symmetria/bun";
+import { postgres } from "symmetria/pg";
 import { appSchema } from "./schema.ts";
 
 const db = createDatabase({
@@ -133,294 +137,170 @@ const db = createDatabase({
 });
 
 try {
-  await db.users
-    .insert({ name: "Ada", email: "ada@example.com" })
-    .onConflict("email")
-    .doNothing();
+  await db.$transaction(async (tx) => {
+    const author = await tx.users
+      .insert({ name: "Ada", email: "ada@example.com" })
+      .returning("id");
 
-  const author = await db.users.get({ email: "ada@example.com" });
-  await db.posts.insert({ title: "Typed SQL", authorId: author.id });
+    await tx.posts.insert([
+      { title: "Typed SQL", authorId: author.id, published: true, views: 42n },
+      { title: "Draft", authorId: author.id },
+    ]);
+  });
 
-  const authors = await db.users(({ name, posts }) => ({
-    name,
-    posts: posts(
-      ({ title, views }) => ({
-        title,
-        views,
-      }),
-      {
-        orderBy: ({ id }) => id.descending,
+  const authors = await db.users(
+    ({ name, posts }) => ({
+      name,
+      posts: posts(({ title, views }) => ({ title, views }), {
+        where: { published: true },
+        orderBy: { id: "desc" },
         limit: 3,
-      },
-    ),
-  }));
-  // { name: string; posts: { title: string; views: bigint }[] }[]
+      }),
+    }),
+    { orderBy: { id: "asc" }, limit: 20 },
+  );
 
-  console.log(authors);
+  console.dir(authors, { depth: null });
 } finally {
   await db.$close();
 }
 ```
 
-Nested collections load in one statement, with limits applied per parent. Empty
-collections are `[]`; optional to-one selections are `null`. `await query` and
-`.execute()` both execute; `.toSQL()` only compiles SQL and bound parameters.
-Relation paths such as `posts.author.name` add the required JOINs.
+The first run inserts Ada and two posts. The nested read returns one published
+post in **one SELECT**:
+
+```js
+[{ name: "Ada", posts: [{ title: "Typed SQL", views: 42n }] }];
+```
+
+To run the read again, remove the `$transaction` block. The unique email
+prevents inserting Ada twice. The inner `limit` applies to each user separately.
+Users without published posts get `posts: []`.
+
+Keep the pool open between requests in a server. The following snippets use the
+same `db` inside the `try` block, before the pool closes.
 
 ## JOINs and composition
 
-Tables, relations, aliases and CTEs share one callable SELECT API. The
-projection selects fields; a separate options object accepts `where`, `orderBy`,
-`groupBy`, `having`, `limit`, `offset`, `distinct`, `forUpdate` and `forShare`.
-Each option can be a value or a synchronous callback receiving the same typed
-source and SQL tools.
+Use a field path for a flat result, or call the relation to return an object:
 
 ```ts
-const feed = db.posts(
-  ({ title, authorId }, { join }) => ({
-    title,
-    author: join(authorId).name,
-  }),
-  {
-    orderBy: ({ id }) => id.descending,
-  },
-);
+const feed = db.posts(({ title, author }) => ({
+  title,
+  authorName: author.name,
+  profile: author(({ name, email }) => ({ name, email })),
+}));
 
-const page = feed({ limit: 10 });
+const recent = feed({ orderBy: { id: "desc" }, limit: 5 });
+const published = recent({ where: { published: true } });
 ```
 
-`join`, `innerJoin` and `leftJoin` infer the target and ON condition from a
-relation or FK column. Smart `join` uses INNER for required forward references
-and LEFT for optional/reverse relations and for a target a `$scope()` filters.
-Repeated sources and self-JOINs receive automatic aliases. Explicit sources use
-an ON callback; a query with its own fields or options joins only as a subquery
-named with `.as("name")`. `crossJoin` creates a Cartesian product. Options-only
-calls preserve the previous selection; branches are immutable.
-
-Smart JOINs also use LEFT for junction relations and propagate optional
-ancestry. `crossJoin` can infer its target from an FK or relation, without an ON
-condition. Explicit aliases must be unique within the query. Filters, ordering
-and grouping append; new selected fields replace the projection and new
-LIMIT/OFFSET replace previous counts. Fixed counts are validated integer
-literals; explicit prepared count parameters remain bound placeholders.
+`published` adds a filter without changing `recent` or `feed`. In this schema
+`authorName` is a string. A nested to-one selection such as `profile` can return
+`null` if a filter hides the related row. See
+[how joins affect missing rows](https://nokturnal3301.github.io/symmetria/guide.html#3-choose-a-flat-field-or-a-nested-result).
 
 ## Reusable projections and aggregates
 
-Reusable projections bind to each source occurrence, including aliases and
-relations:
-
 ```ts
-const userCard = db.users.shape((user) => ({
-  name: user.name,
-}));
-
-const feed = db.posts((post) => ({
-  title: post.title,
-  author: post.author(userCard),
-}));
-```
-
-`.shape()` stores a synchronous callback and evaluates it on each application. A
-projection belongs to its defining table and selects at least one field; field
-names starting with `$` are reserved. Apply options at use sites, for example
-`db.users(userCard, { limit: 20 })`. It can be defined on an offline schema and
-used on its connected or transaction-bound tables. To-one selections are typed
-as an object or `null`.
-
-Relations offer `count`, `exists`, `sum`, `average`, `minimum` and `maximum`:
-
-```ts
-const totals = db.users(({ name, posts }) => ({
+const userCard = db.users.shape(({ name, posts }) => ({
   name,
   totalViews: posts.sum.views,
-  latestPost: posts.maximum.createdAt,
-  recentViews: posts({
-    where: ({ state }) => state.is.published,
-    orderBy: ({ id }) => id.descending,
-    limit: 3,
-  }).sum.views,
-  weightedViews: posts.sum((post) => post.views.multiply(2n)),
+  publishedViews: posts({ where: { published: true } }).sum.views,
+}));
+
+const cards = await db.users(userCard);
+const articles = await db.posts(({ title, author }) => ({
+  title,
+  author: author(userCard),
 }));
 ```
 
-Plain columns aggregate through properties (`posts.sum.views`); expressions use
-the callback form. Filters and pagination select input rows before aggregation.
-`sum` / `average` return decimal strings or `null`. `minimum` / `maximum` keep
-the column's value type and codec, plus `null`, and take any column: booleans,
-`uuid` and `bytea` too, and JSON values, which they order as jsonb does (numbers
-by value). Empty or all-NULL value inputs produce `null`; `count()` returns `0`
-and `exists()` returns `false` for empty inputs.
+The same projection works at the top level and inside `author`. PostgreSQL sums
+`bigint` values as `numeric`, so Ada's total is the decimal string `"42"`. With
+no matching posts the sum is `null`. Individual `views` stay JavaScript
+`bigint`;
+[encode them as strings for JSON](https://nokturnal3301.github.io/symmetria/guide.html#6-keep-large-values-exact-at-the-json-boundary).
 
 ## Enum mappings
 
+If posts can also be scheduled, a boolean can no longer describe every state.
+This separate offline example uses `oneOf()` to declare the choices and
+`.match()` to select a label for each one:
+
 ```ts
-const labels = db.posts((post) => ({
-  title: post.title,
-  status: post.state.match({ draft: "Draft", published: "Published" }),
-  visibleViews: post.state.match({ draft: 0n, published: post.views }),
+import { int, oneOf, schema } from "symmetria";
+
+const publishing = schema({
+  posts: {
+    id: int.auto,
+    state: oneOf("draft", "scheduled", "published"),
+  },
+});
+
+const labels = publishing.posts(({ state }) => ({
+  label: state.match({
+    draft: "Draft",
+    scheduled: "Coming soon",
+    published: "Published",
+  }),
 }));
+console.log(labels.toSQL());
 ```
 
-`.match()` emits SQL CASE with exactly one branch per enum member. Branches
-accept scalar literals or compatible SQL expressions. Nullable inputs produce
-`null`; bigint, Date and expression codecs survive nested results, aliases and
-CTEs.
+The labels become branches of a SQL `CASE` expression. Add a state to the enum
+and TypeScript asks you to handle it in the mapping too.
 
 ## Write callbacks
 
+Back in `main.ts`, increment a counter without reading it into JavaScript first:
+
 ```ts
 const updated = await db.posts
-  .byId(42)
-  .update((post) => ({ views: post.views.plus(1n) }))
+  .byId(1)
+  .update(({ views }) => ({ views: views.plus(1n) }))
   .returning("id", "views");
-
-const userCard = db.users.shape(({ id, name }) => ({ id, name }));
-
-await db.users.by
-  .email("ada@example.com")
-  .update({ name: "Ada Lovelace" })
-  .returning(userCard);
-
-await db.users
-  .insert({ name: "Ada Lovelace", email: "ada@example.com" })
-  .onConflict("email")
-  .doUpdate((user, excluded) => ({ email: user.email, name: excluded.name }));
-
-await db.posts.update({ state: "draft" }).all(); // whole table, spelled out
 ```
 
-`byId()` and `.by.<key>()` lookups update and delete directly, in one statement.
-`returning()` accepts column names, a callback or a row-local reusable
-projection of the same table. UPDATE, WHERE and RETURNING callbacks receive the
-row directly, including nested-insert RETURNING. Upserts receive the existing
-row first and the proposed `excluded` row second. `.doUpdate("name")` copies a
-field from `excluded`. An UPDATE or DELETE without `where()` is refused unless
-`.all()` confirms it, and so is one whose filter holds for every row, such as
-`and()` or `notIn([])`.
-
-## Capabilities
-
-- Relations declared on both sides (`posts: many`, `author: one(users.posts)`,
-  `tags: many(tags.posts)`), checked by the types and when the schema is built.
-- `$batch()`: several reads as one statement, with one snapshot of the data.
-- `get(id)` / `find(id)`, whole-row reads
-  (`users({ where: { active: true } })`), object filters and ordering,
-  `aggregate()`, `upsert()`, and write filters as options.
-- Error classes for `instanceof`: `NotFoundError`, `UniqueViolation`,
-  `ForeignKeyViolation` and the rest, with the constraint, table and column.
-- Shape-first projections, explicit or FK-inferred JOINs, `some`/`none`/`every`.
-- CRUD, bulk writes, upserts, unique-key lookups with direct writes, reusable
-  RETURNING projections and atomic nested inserts.
-- CTEs, recursive CTEs, window functions, aggregates and subqueries.
-- Callable prepared queries with `one` / `maybeOne` / `first` / `count` /
-  `exists` / `inspect`, keyset pagination in both directions and `pages()` async
-  iteration; `count()` and `exists()` on any table or filtered source.
-- Transactions, nested savepoints, isolation options and row locks.
-- `Transaction<typeof db>` for schema-specific transaction helpers.
-- `$scope()` filters for reads, updates and deletes, including related and
-  joined tables, and checks every row a scoped insert, upsert or update writes,
-  like row-level security's `WITH CHECK` (`SYMMETRIA_OUT_OF_SCOPE`); reused and
-  prepared queries bind the current tenant at every execution. A scope filter
-  that holds for every row, such as `and(tenant && post.tenantId.is(tenant))`
-  without a tenant, is refused instead of reading every tenant's rows.
-- Bigint, decimal-string, Date and custom codecs, including nested JSON results;
-  `smallint`, `real`, `doublePrecision`, `date`, `time`, `interval`, `bytea` and
-  `inet` as first-class builders.
-- Conditional upserts: `doUpdate(values, { where: (current, incoming) => … })`.
-- Any SQL names: `casing: "preserve"` for camelCase databases such as Prisma's,
-  `.named()` on tables and columns, `.onUpdate.cascade` foreign keys and
-  `timestamp(3)` columns read as UTC dates; enum types named and shared with
-  `oneOf(...).typeName("Role")`, collations with `text.collate("C")`,
-  `int.auto.byDefault` identities that also accept explicit ids, and derived
-  names over 63 bytes shortened with a hash.
-- Exact arithmetic typed as PostgreSQL computes it: `quantity.multiply(price)`
-  and `quantity.divide(2)` are `Decimal` (division never truncates),
-  `quantity.quotient(2)` is integer division, `real` columns stay floats.
-- `databaseError(error)` describes unique, foreign-key, not-null and check
-  violations and lost connections the same way on both drivers; `one()` errors
-  carry a code. Invalid values (out-of-range numbers, invalid `jsonb(schema)`
-  input, `null` for NOT NULL columns) reject the query's promise when it runs;
-  mistakes in the query's shape throw where it is built.
-- `table.search()`: hybrid search declared on the table, by words (full text or
-  BM25) and by meaning (embeddings computed on insert), merged in one statement
-  (`symmetria/search`; models from `symmetria/voyage`, `openai`, `cohere`,
-  `google`, `mistral`, `jina`, `ollama`).
-- `symmetria/better-auth`: a better-auth adapter; `npx auth generate` writes the
-  auth tables as part of your schema.
-- Arrays, full-text search with stored `tsvector` columns, weighted documents,
-  ranking and headlines, pgvector embeddings with distance operators and HNSW
-  and IVFFlat indexes (`symmetria/vector`), typed JSON paths and Standard Schema
-  JSON validation.
-- Computed fields, branded IDs, indexes, primary keys and CHECK constraints.
-- Condition relations (`.relations()`) that join by a predicate without a
-  foreign key, in both directions, invisible to migrations.
-- `stream()` server-side cursors, `$transaction` retries after serialization
-  failures and deadlocks, `Infer` / `InferInsert` / `InferUpdate` / `InferShape`
-  type aliases, predicate lists that skip `undefined`, `null` and `false`, and
-  "did you mean" hints for unknown columns and relations.
-
-`count()` and ranking functions return `number`; PostgreSQL `bigint` columns
-decode to `bigint`, and `numeric()` values retain decimal precision as strings.
-Single-object `insert().returning()` returns one row; bulk inserts return
-arrays.
+This runs one `UPDATE … RETURNING`. It returns an array with the updated row or
+`[]` if the ID was missing. A single-object insert with `returning()` gives you
+one object. Bulk inserts return arrays. For a whole-table update or delete, you
+must explicitly call `.all()`.
 
 ## Inspect and profile
 
-```ts
-await query.inspect(); // Requires symmetria-kit for the terminal UI.
-
-const report = await query.inspect({ interactive: false });
-console.log(report.sql, report.parameters); // Works with the runtime alone.
-```
-
-The interactive inspector offers SQL, Parameters, Results and Explain tabs.
-`createProfiler()` adds opt-in request traces with build, compile, database and
-decode timings. Pass it to `postgres({ url, profiler })`, wrap requests with
-`profiler.fetch(handler)` and expose the local endpoint with
-`await profiler.serve()`. Every request to it carries a token; set
-`SYMMETRIA_PROFILE_TOKEN` for the application and the CLI, then open
-`bunx --package symmetria-kit symmetria profile`.
-
-`traced(driver, { tracer })` from `symmetria/opentelemetry` reports every
-statement and transaction as an OpenTelemetry span.
+| Question                            | Tool                                                                                                                                                                                          |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Which SQL will run?                 | `feed.toSQL()` returns the statement and bound parameters without a connection.                                                                                                               |
+| What did PostgreSQL return?         | `await feed.inspect({ interactive: false })` returns a report. With Kit installed, `await feed.inspect()` opens the terminal inspector.                                                       |
+| Which calls make this request slow? | [Profile a request](https://nokturnal3301.github.io/symmetria/performance.html) or [export OpenTelemetry spans](https://nokturnal3301.github.io/symmetria/api-inspection.html#opentelemetry). |
 
 ## Drivers
 
-Official drivers ship with `symmetria` and are maintained and released together:
+| Import                               | Pool                            | Install              |
+| ------------------------------------ | ------------------------------- | -------------------- |
+| `symmetria/pg` or `symmetria/driver` | node-postgres on Node.js or Bun | `pg`                 |
+| `symmetria/bun`                      | Bun's built-in SQL pool         | No additional driver |
 
-```ts
-import { createDatabase } from "symmetria";
-import { postgres } from "symmetria/pg";
+Both adapters preserve numeric precision, support transactions and stream
+results through cursors. Use `driver.session()` for work that needs the same
+server connection across statements. A transaction-mode pooler cannot provide
+that guarantee. With PgBouncer, check the
+[prepared statement and pool settings](https://nokturnal3301.github.io/symmetria/api-types.html#transaction-pooling-pgbouncer).
 
-const db = createDatabase({
-  schema: appSchema,
-  driver: postgres({ url: process.env.DATABASE_URL!, max: 10 }),
-});
-```
+## Capabilities
 
-`symmetria/driver` re-exports `symmetria/pg`. Install `pg` when using either
-(Symmetria declares the pool options itself, so `@types/pg` is not needed);
-`symmetria/bun` needs no external database driver. Each accepts a URL or its
-underlying pool options plus `url` and `profiler`.
-
-Both adapters return `{ rows, affectedRows }`, read values the same way,
-preserve bigint/numeric precision and support nested transactions and pinned
-sessions. On close they refuse new work, end the transactions of open `stream()`
-loops and wait for the other operations they accepted. Operations on a
-transaction or session run one at a time in call order. Session settings belong
-to a connection: use `driver.session()` for multi-statement workflows; its
-connection is closed afterwards, so its settings, locks and temporary tables
-never reach other queries. For isolated PostgreSQL test schemas, use
-`testDatabase()` from `symmetria-kit/testing`, optionally passing a `driver`
-factory.
-
-Behind a transaction-mode pooler such as PgBouncer, queries, transactions,
-streams and prepared queries work on both adapters; pass `prepare: false` to
-`symmetria/bun` unless the pooler tracks named statements (PgBouncer 1.21+ with
-`max_prepared_statements`), and set `search_path` on the role rather than in the
-URL. `driver.session()` cannot pin a server connection there. See
-[transaction pooling](https://github.com/nokturnal3301/symmetria/blob/main/docs/reference.md#transaction-pooling-pgbouncer).
+| I need to…                                                  | Reference                                                                                    |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Map existing SQL names or join tables without a foreign key | [Schemas and relations](https://nokturnal3301.github.io/symmetria/api-schema.html)           |
+| Model enums, JSON, constraints and indexes                  | [Columns and indexes](https://nokturnal3301.github.io/symmetria/api-columns.html)            |
+| Map every enum label to a result with `.match()`            | [Enum mappings](https://nokturnal3301.github.io/symmetria/api-select.html#enum-mappings)     |
+| Batch reads, paginate or stream an export                   | [Relations and pagination](https://nokturnal3301.github.io/symmetria/api-reads.html)         |
+| Upsert rows, insert a graph or retry a transaction          | [Writes and transactions](https://nokturnal3301.github.io/symmetria/api-writes.html)         |
+| Rank or group results in PostgreSQL                         | [Aggregates, windows and CTEs](https://nokturnal3301.github.io/symmetria/api-analytics.html) |
+| Search by text, vectors or both                             | [Search and pgvector](https://nokturnal3301.github.io/symmetria/api-search.html)             |
+| Handle specific PostgreSQL failures                         | [Error classes](https://nokturnal3301.github.io/symmetria/api-types.html#error-classes)      |
 
 ## License
 
-[MIT](https://opensource.org/license/mit).
+[MIT](https://github.com/nokturnal3301/symmetria/blob/main/LICENSE)

@@ -6,9 +6,9 @@ have a PostgreSQL plan, [review it offline](#review-a-saved-plan).
 
 ## Measure the whole request
 
-Use the `users` table from [Get started](../README.md#get-started). Wrap the
-driver's calls in the profiler and give the operation a name. Keep the server
-running while your application serves traffic.
+Use the `users` table from [Get started](../README.md#get-started). Save this as
+`profile.ts` beside `read.ts`. Run `bun profile.ts` or
+`node --env-file-if-exists=.env profile.ts` and leave the process running.
 
 ```ts
 import { createDatabase, createProfiler } from "symmetria";
@@ -23,12 +23,15 @@ const db = createDatabase({
 const server = await profiler.serve();
 console.log(server.url.href, server.token);
 const feed = () =>
-  profiler.trace("authors", () => db.users({ limit: 20 }).execute());
+  profiler.trace("authors", () =>
+    db.users({ orderBy: { id: "asc" }, limit: 20 }).execute(),
+  );
 await feed();
 ```
 
-In a second terminal, use the token printed by the first. Run `profile` to
-explore the request, then quit with **q** before running `advise`.
+In a second terminal, set the token printed by the first. Run `profile` and open
+the **authors** trace. Quit with **q** before running `advise`. Stop the first
+terminal with **Ctrl+C** when finished.
 
 ```sh
 export SYMMETRIA_PROFILE_TOKEN='token returned by serve'
@@ -41,21 +44,30 @@ npx --package symmetria-kit symmetria advise
 `profile` shows individual calls. Press **t** in the request list to rank
 SELECTs by total database time. Enter jumps to the slowest call in a group. Open
 a query and press **e** for an estimate or **a** to run it again with actual
-timings. `advise` groups completed SELECTs with identical SQL and ranks the
-groups by total time spent waiting for the driver. Ten calls taking 5 ms each
-use 50 ms in total, so they rank above a single 40 ms call.
+timings.
+
+`advise` groups completed SELECTs with identical SQL and ranks the groups by
+total time spent waiting for the driver. Ten calls taking 5 ms each use 50 ms in
+total, so they rank above a single 40 ms call.
 
 For the top five groups it asks PostgreSQL for an estimated plan of the slowest
 retained call. The report shows query IDs, times and possible indexes; it omits
 parameter values.
 
+The small example may produce no suggestions. For a comparison with repeated
+queries, run the [live profiler demo](../examples/README.md#live-profiler-demo).
+Compare the single nested read with the six calls used to fetch users and their
+posts separately.
+
 ## Review a saved plan
 
-The following example looks up the three published posts with the highest IDs
-for one author. Use the `posts` table from
-[Get started](../README.md#get-started). `EXPLAIN ANALYZE` **runs the
-statement** to measure it. Omit `ANALYZE` if you only want PostgreSQL's
-estimate.
+Export `DATABASE_URL` in the shell before calling `psql`; it doesn't load your
+project's `.env`. This example looks up the three published posts with the
+highest IDs for one author.
+
+Use the `posts` table from [Get started](../README.md#get-started).
+`EXPLAIN ANALYZE` **runs the statement** to measure it. Omit `ANALYZE` if you
+only want PostgreSQL's estimate.
 
 ```sh
 psql "$DATABASE_URL" -XAtc 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM posts WHERE author_id = 7 AND published ORDER BY id DESC LIMIT 3' > plan.json
@@ -82,11 +94,12 @@ const indexed = posts.indexes((row) => ({
 
 The two equality keys narrow the scan to one author's published posts. The third
 key puts the latest rows first so PostgreSQL can stop after three. Compare the
-plan, returned IDs and timings on representative data. Include the cost of
-maintaining the extra index during inserts and updates. The advisor suggests
-ordinary btree keys for simple equalities and sort columns. It skips complex
-expressions and checks the declared schema for equivalent indexes when
-available. It never creates an index.
+plan, returned IDs and timings on representative data.
+
+Include the cost of maintaining the extra index during inserts and updates. The
+advisor suggests ordinary btree keys for simple equalities and sort columns. It
+skips complex expressions and checks the declared schema for equivalent indexes
+when available. It never creates an index.
 
 ### Reproduce the comparison
 

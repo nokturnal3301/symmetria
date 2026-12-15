@@ -20,17 +20,20 @@ choose `vscode/dist/preview.vsix`.
 
 ## Preview a query
 
-Open this TypeScript file in a trusted workspace. Run **Symmetria: Preview SQL**
-from the command palette or editor context menu.
+Paste the following into `preview.ts` in a trusted workspace. Leave the
+selection empty to compile the entire file. Run **Symmetria: Preview SQL** from
+the command palette or editor context menu.
 
 ```ts
 import { schema, int, text } from "symmetria";
+
 const db = schema({
   users: {
     id: int,
     name: text,
   },
 });
+
 const query = db.users(({ name }) => ({ name }), { where: { id: 7 } });
 ```
 
@@ -43,17 +46,20 @@ WHERE "users"."id" = $1
 ```
 
 Change `7` to `42` and run the command again. The statement keeps `$1`; only the
-value in the parameters changes.
+value in the parameters changes. To see the same output from a script, install
+`symmetria` in the project and add `console.log(query.toSQL())`.
 
 ## Reuse a schema
 
 1. Select the import and the entire `db` declaration.
 2. Run **Symmetria: Use Selection as Preview Schema**.
-3. Select a query expression such as `db.users.byId(7)` and run **Symmetria:
-   Preview SQL**.
+3. On a new line, type `db.users.byId(7)`. Select just that expression and run
+   **Symmetria: Preview SQL**. The lookup selects both `id` and `name` because
+   it has no projection limiting the returned fields.
 
-The schema stays in this window until replaced. To clear it, run the schema
-command with no selection.
+The saved schema is prepended only to selected code. A full-file preview uses
+the file's own declarations. To clear the saved schema, run the schema command
+with no selection.
 
 ## Troubleshoot a preview
 
@@ -63,9 +69,12 @@ Only imports from `symmetria` are supported. Code runs in a disposable web
 worker with no database connection, using the compiler bundled from this
 checkout. The TypeScript editor handles type checking.
 
-If the file imports a local database module, select just the query and supply a
-self-contained preview schema first. If the commands are missing, check that the
-workspace is trusted and the editor is in TypeScript mode.
+| Symptom                            | What to check                                                                                                             |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| The compiler rejects an import     | Replace the local database import with a saved preview schema and select just the query.                                  |
+| The preview asks for `const query` | Select the query expression without `await` or `.execute()`. The preview needs the query object so it can call `toSQL()`. |
+| A name is declared twice           | Select just the query when using a saved schema, or clear the schema first.                                               |
+| Commands are missing               | Confirm the workspace is trusted and the editor is in TypeScript mode.                                                    |
 
 For extension development, run `bun run --cwd vscode build` and
 `code --extensionDevelopmentPath="$PWD/vscode"` from the repository root.

@@ -62,18 +62,26 @@ const eligible = totals(
 ```
 
 The result shape remains the API shape: `author` and `stats` are objects; `best`
-and `tags` are collections; an absent editor is `null`. The whole query is
-wrapped in `prepare({ since: timestamptz, top: int, minimumPosts: int }, ...)`,
-so changing `top` binds another parameter set to the prepared query.
+and `tags` are collections; an absent editor is `null`.
+
+The whole query is wrapped in
+`prepare({ since: timestamptz, top: int, minimumPosts: int }, ...)`, so changing
+`top` binds another parameter set to the prepared query.
 
 ### Exact output
 
-The normal seed produces Ada with three published posts, total views
-`"27021597764222979"`, and `typed-sql` / `relations` as the top two. Each post's
-`views` is `9007199254740993n`, beyond JavaScript's safe integer range.
-`sum(bigint)` is exact decimal text; individual bigint fields are converted to
-strings only at the JSON boundary. The second execution uses `top: 1` and
-returns one best post without changing the totals.
+The normal seed gives Ada three published posts. Run the prepared query twice
+with a different `top` value:
+
+| `top` | Posts in `best`          | Publications counted | Total views           |
+| ----: | ------------------------ | -------------------: | --------------------- |
+|     2 | `typed-sql`, `relations` |                    3 | `"27021597764222979"` |
+|     1 | `typed-sql`              |                    3 | `"27021597764222979"` |
+
+Only the displayed list shrinks. Each post has `9007199254740993n` views, beyond
+JavaScript's safe integer range. PostgreSQL adds all three values exactly.
+`sum(bigint)` arrives as decimal text; individual bigint fields are converted to
+strings only at the JSON boundary.
 
 In an HTTP handler, validate `top`, `minimumPosts` and the date before binding:
 column types describe SQL values, not application policy such as a maximum
@@ -118,10 +126,12 @@ const result = await db.$transaction((transaction) =>
 
 This boundary matters: batches limit SQL/parameter size, but they are **not
 separate commits**. An error in a later batch rolls back earlier batches,
-authors and links. The import keeps its normalized feed and maps in memory;
-batching SQL does not make the input a streaming pipeline. For much larger
-imports, choose bounded transaction units and durable checkpoints based on the
-application's atomicity requirements.
+authors and links.
+
+The import keeps its normalized feed and maps in memory; batching SQL does not
+make the input a streaming pipeline. For much larger imports, choose bounded
+transaction units and durable checkpoints based on the application's atomicity
+requirements.
 
 ### What replay means here
 
@@ -132,12 +142,13 @@ first:    { posts: 500, linksAdded: 1000 }
 repeated: { posts: 500, linksAdded: 0 }
 ```
 
-`posts` counts resolved keys, not newly created rows. The second upsert can
-still issue UPDATEs, produce WAL and fire triggers; idempotency here means the
-same logical state, not zero database work. Tag synchronization is **additive**:
-removing a tag from the source does not delete an existing link. To replace a
-post's tags, delete its previous links inside the same transaction before
-inserting the new set.
+`posts` counts distinct slugs processed. The repeated run finds the same 500
+posts and adds no links. PostgreSQL can still issue updates, write to its
+transaction log and fire triggers.
+
+Tag synchronization is **additive**: removing a tag from the source does not
+delete an existing link. To replace a post's tags, delete its previous links
+inside the same transaction before inserting the new set.
 
 The program also deliberately throws after an import, checks that `rolled-back`
 does not exist, and verifies the last-record-wins title, exact bigint and nested
@@ -189,20 +200,23 @@ const candidates = await transaction.jobs(
 );
 ```
 
-The row locks protect the SELECT→UPDATE gap. The lease token protects the later
-acknowledgement: completion must match ID, `running`, the current token and an
-unexpired deadline. A worker with an old token cannot acknowledge a reassigned
-job. `SKIP LOCKED` improves concurrency but does not guarantee strict global
-FIFO order.
+The row locks prevent two workers from claiming the same row between the SELECT
+and UPDATE. The lease token protects the later acknowledgement: completion must
+match ID, `running`, the current token and an unexpired deadline.
+
+A worker with an old token cannot acknowledge a reassigned job. `SKIP LOCKED`
+lets another worker take the next available job, so jobs can finish out of
+order.
 
 ### Delivery semantics
 
 This is **at-least-once processing**, not exactly-once delivery. A worker can
 deliver successfully and crash before acknowledging; a replacement worker then
-repeats the delivery. Send the stable event `key` as the downstream idempotency
-key. A lease token cannot prevent a stale worker from contacting an external
-system; the downstream service must enforce its own deduplication or fencing
-contract.
+repeats the delivery.
+
+Send the stable event `key` as the downstream idempotency key. A lease token
+cannot prevent a stale worker from contacting an external system; the downstream
+service must enforce its own deduplication or fencing contract.
 
 The example logs delivery instead of sending notifications. A long-running
 handler needs token-guarded lease renewal; a failed handler needs retry delay,

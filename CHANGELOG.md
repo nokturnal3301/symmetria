@@ -1,23 +1,37 @@
 # Changelog
 
+Release notes cover both [`symmetria`](packages/runtime/README.md) and
+[`symmetria-kit`](packages/kit/README.md). Install matching versions. If you are
+crossing a major version, read its upgrade notes before updating.
+
+| Release line | Start here                                                            |
+| ------------ | --------------------------------------------------------------------- |
+| 4.x          | [4.1.0 highlights](#410--2026-12-13) · [Upgrading to 4.0](#upgrading) |
+| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)      |
+| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                 |
+| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)         |
+
 ## 4.1.0 — 2026-12-13
 
 - Nested and batched `DISTINCT` reads now deduplicate equal PostgreSQL numeric
   values before converting them to text for JSON.
-- `symmetria advise` suggests indexes from saved PostgreSQL plans or a live
-  profiler. Press `t` in the profiler to find the most expensive SELECTs.
-- `symmetria graph schema.html` writes a searchable offline schema browser.
-- The quick start covers both empty databases and adopting existing data. Added
-  a [docs site and playground](site/README.md),
+- [`symmetria advise`](docs/performance.md) suggests indexes from saved
+  PostgreSQL plans or a live profiler. Press `t` in the profiler to find the
+  most expensive SELECTs.
+- [`symmetria graph schema.html`](docs/reference.md#schema-diagrams) writes a
+  searchable offline schema browser.
+- The quick start covers both [empty databases](README.md#new-database) and
+  [adopting existing data](README.md#existing-database). Added a
+  [documentation site](https://nokturnal3301.github.io/symmetria/),
+  [SQL playground](https://nokturnal3301.github.io/symmetria/playground.html),
   [web starters](starters/README.md) and a [VS Code preview](vscode/README.md).
 
 ## 4.0.0 — 2026-12-07
 
-Fixes from a bug hunt over 3.7.1 that looked from new sides: projects created
-with earlier releases, the static type of every result against the value
-PostgreSQL returns, what a failure leaves behind, table search and the
-better-auth adapter on a real database, and pairs of features against
-hand-written SQL.
+This release fixes differences between inferred types and PostgreSQL results,
+checks how earlier projects upgrade and improves recovery after failures. It
+also covers table search, the better-auth adapter and combinations of query
+features tested against hand-written SQL.
 
 ### Upgrading
 
@@ -2426,8 +2440,8 @@ and windows, search, concurrency and migrations) were run against databases of
 - `tags: many(tags.posts)` declares a many-to-many relation and creates its
   junction table (`posts_tags`, `db.postsTags`), with `.with({ … })` for its own
   columns, `.named()` and `.restrict`. `link(posts.tags, tags.posts, { … })`
-  declares that junction by itself, and `link({ a: users, b: teams })` is
-  `junction()` whose rows go with either side.
+  declares that junction separately. With named references, `link()` is like
+  `junction()` with cascading deletes on both sides.
 - `db.users.get(id)` and `db.users.find(id)` read one row by primary key, whole
   or through a shape; `find()` returns `null` when there is none.
 - A query given options and no fields reads the whole row:
@@ -2942,11 +2956,10 @@ First stable release of `symmetria` and `symmetria-kit`.
   `author: users.by("email").column("author_email")` stores the referenced
   column's value under its type, joins and nested `connect` use that column, and
   `pull` declares such foreign keys instead of demoting them.
-- Condition relations:
-  `table({...}).relations((post, { to }) => ({ author: to(users).one((user) => post.authorName.is(user.name)) }))`
-  joins tables by a predicate instead of a foreign key, with paths, nested
-  collections, aggregates, quantifiers, explicit JOINs and `.inverse()`; nothing
-  is added to DDL, migrations, drift or `pull`.
+- [Condition relations](docs/reference.md#relations-without-a-foreign-key):
+  `.relations()` joins tables by a predicate instead of a foreign key, with
+  paths, nested collections, aggregates, quantifiers, explicit JOINs and
+  `.inverse()`; nothing is added to DDL, migrations, drift or `pull`.
 - Shape-first queries: destructured projections plus a separate options object
   (`where`, `orderBy`, `limit`, `offset`, `groupBy`, `having`, `distinct`,
   `forUpdate`, `forShare`), options-only calls, nested collections with

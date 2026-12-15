@@ -326,6 +326,7 @@ footer .icon {
 }
 .params {
   border-top: 1px solid var(--line);
+  overflow-wrap: normal;
   padding: 8px 12px 8px 23px;
   gap: 12px;
   font-size: 13px;
@@ -364,14 +365,14 @@ footer .icon {
     background-color 140ms,
     box-shadow 140ms;
 }
-#sql [data-bind] {
+:is(#sql, .bound-query code) [data-bind] {
   line-height: 1.35;
   font-weight: 550;
   text-decoration: underline dotted
     color-mix(in srgb, currentColor 60%, transparent);
   text-underline-offset: 0.22em;
 }
-#parameters [data-bind] {
+.params [data-bind] {
   display: flex;
   align-items: baseline;
   max-width: 100%;
@@ -382,15 +383,14 @@ footer .icon {
   border-radius: 6px;
   text-align: left;
 }
-#parameters b {
+.params [data-bind] b {
   font-weight: 530;
 }
-#parameters [data-bind] span {
+.params [data-bind] span {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-#sql [data-bind].linked,
-#parameters [data-bind].linked {
+:is(#sql, .bound-query code, .params) [data-bind].linked {
   text-decoration: none;
   background-color: color-mix(in srgb, var(--bind) 14%, var(--panel));
   box-shadow:

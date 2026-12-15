@@ -1,5 +1,12 @@
 # Building and publishing
 
+For contributors: [build locally](#build-the-packages) or
+[check a release](#local-validation). For maintainers:
+[publish to npm](#release). GitHub Pages uses a
+[separate workflow step](../site/README.md#publishing-the-site).
+
+## Build the packages
+
 The repository is a private Bun workspace with **two public npm packages**:
 
 | Package         | Source                  | Build output             |
@@ -21,9 +28,11 @@ package and release.
 Bun workspaces manage the packages. `tsdown.config.ts` defines both build
 targets: Rolldown bundles ESM, the declaration plugin emits `.d.ts`, and
 `publint` validates the package exports. Each public package owns a
-self-contained npm README; the repository README is the visual project overview.
-The build copies LICENSE, emits source maps and preserves the CLI shebang and
-executable bit. `bun run build:watch` rebuilds on edits.
+self-contained npm README: [runtime](../packages/runtime/README.md) and
+[Kit](../packages/kit/README.md). The [repository README](../README.md) also
+supplies the website introduction. The build copies LICENSE, emits source maps
+and preserves the CLI shebang and executable bit. `bun run build:watch` rebuilds
+on edits.
 
 ```sh
 bun run build           # Both packages
@@ -37,6 +46,8 @@ Each package also exposes `bun run build` from its own directory. Package-local
 skips duplicate lifecycle builds while packing. Dependencies and Bun built-ins
 remain external, and the runtime declares `sideEffects: false` for application
 bundlers.
+
+## Source layout
 
 Runtime modules are grouped by responsibility:
 
@@ -89,7 +100,9 @@ bun run check:release
 `check:release` runs lint, formatting, typechecking, unit/CLI/type contracts,
 PostgreSQL integration through both adapters, native Node/Bun driver tests,
 installed-package checks (including a fresh build), and the runnable examples.
-It requires a PostgreSQL test URL.
+Use a [dedicated PostgreSQL server](../CONTRIBUTING.md#build-and-test) where the
+role can create schemas and databases. The quick start, migration verification
+and adoption tests create and remove disposable databases.
 
 The build emits ESM `.js` modules with explicit extensions and matching `.d.ts`
 files. Source tests do not substitute for tarball validation. `test:packages`
@@ -100,7 +113,8 @@ enum CASE, relation aggregates and direct-row writes, checks version/peer
 alignment and package-local README links, bundles and executes a runtime-only
 application, and runs the installed CLI's init/diff/generate workflow. Temporary
 application files are removed afterwards. Set `SYMMETRIA_TEST_DATABASE_URL` to
-also exercise installed migrations on PostgreSQL.
+also execute the schema and read script from the root README and exercise
+`pull`, `drift` and `adopt` on an existing database.
 
 Run examples independently:
 
@@ -114,35 +128,50 @@ Examples generate migrations into the ignored `.symmetria-examples/migrations/`
 directory. Their verification uses a separate temporary directory and cleans it
 up, so running checks does not generate files under `examples/`.
 
-GitHub Actions runs two independent jobs: lint/types/unit and CLI tests, plus
-package builds/installation, PostgreSQL integration and runnable examples. Both
-use the frozen lockfile. A newer push cancels the superseded workflow run.
+## What CI publishes
+
+The [Check workflow](../.github/workflows/check.yml) runs two sets of checks in
+parallel:
+
+- Formatting, lint, types and tests, then the documentation and VS Code builds.
+  A successful run of this job on `main` enables GitHub Pages deployment.
+- Installed packages, CLI database scenarios, integration tests, native driver
+  tests and examples on PostgreSQL 14, 17 and 18.
+
+The site can be live while PostgreSQL tests are still running. Check all three
+database jobs before an npm release. A newer push to the same ref cancels the
+previous run. npm publication is manual.
 
 ## Release
 
 1. Set the same version in the root `package.json`,
    `packages/runtime/package.json`, `packages/kit/package.json`, and Kit's exact
-   runtime peer dependency.
-2. Update `CHANGELOG.md` and run `bun run check:release` with the test database
-   URL.
+   runtime peer dependency. Review both pinned versions in each of the
+   [framework starters](../starters/README.md). Refresh `bun.lock` with
+   `bun install` if dependency metadata changed.
+2. Update the [changelog](../CHANGELOG.md) and both package READMEs. Run
+   `bun run check:release` with the test database URL.
 3. Run `bun run pack` and inspect the tarballs in `.build/packages/`. Only
    `dist`, README, LICENSE and package metadata ship. The visual README assets,
    examples and tests stay in the repository.
-4. Authenticate with the npm account that will own both names (`npm whoami`).
-5. Publish the runtime first, then Kit, from their respective directories:
+4. Confirm the registry and account with `npm config get registry` and
+   `npm whoami`. Check the versions in each package directory with
+   `npm pkg get name version`.
+5. From the repository root, publish the runtime first. Kit's peer dependency
+   requires that exact version to be available:
 
 ```sh
-cd packages/runtime
-npm publish --access public
-cd ../kit
-npm publish --access public
+npm publish ./packages/runtime --access public
+npm publish ./packages/kit --access public
 ```
 
 Package `prepack` scripts build the package and its workspace dependency. For a
-prerelease, use matching prerelease versions and
-`npm publish --tag next --access public`. Publishing is a separate manual step;
-local validation does not publish packages. The root and style workspace are
-marked `private`.
+prerelease, use matching prerelease versions and `--tag next` on both commands.
+Verify a stable release with `npm view symmetria version` and
+`npm view symmetria-kit version peerDependencies`. For a prerelease, query
+`symmetria@next` and `symmetria-kit@next` instead. Check the rendered README on
+both npm pages. They come from the tarballs, so changing Markdown on GitHub
+alone does not update an already published version.
 
 ## Formatting
 

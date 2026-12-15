@@ -3,6 +3,13 @@
 Start with one read against the **same PostgreSQL database**. Your current
 migration tool can continue deploying while you compare results.
 
+| Goal                          | Start here                                           | What to check                                                          |
+| ----------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------- |
+| Try a read                    | [Import the schema](#inspect-the-existing-database)  | Compare the returned rows. You can keep using your current migrations. |
+| Replace a Prisma lookup       | [Look up a unique email](#prisma-a-unique-lookup)    | Check both a matching email and a missing one.                         |
+| Replace a Drizzle query       | [Read a page](#drizzle-a-filtered-page)              | Check row order and the boundary between pages.                        |
+| Move migration history to Kit | [Record a baseline](#transfer-migrations-when-ready) | Verify `status` on each database before deploying further changes.     |
+
 ## Inspect the existing database
 
 Use a fresh directory with `DATABASE_URL` pointing to the database you already
@@ -21,9 +28,9 @@ Review the names and warnings in `src/database/schema.ts`. The examples below
 use a `users` table with `id`, `name` and `email`. If your keys differ, use the
 keys in that module. SQL names can stay unchanged via `.named("User")`.
 
-Use the same inputs and data for both versions of a query. Start with a known
-row, a missing row and an empty page. Compare the returned fields, ordering and
-how your caller handles a missing result.
+The examples below are independent replacements in a running application. Use
+the same values for both implementations. For a standalone script, close the
+generated pool with `await db.$close()` in `finally`.
 
 ## Prisma: a unique lookup
 
@@ -47,8 +54,10 @@ const after = await db.users.find({ email }, ({ id, name }) => ({ id, name }));
 
 If the imported schema doesn't declare `email` as unique, a lookup by this key
 is not available. Check the unique constraint in the database and the warnings
-from `pull`. For writes, set Prisma's `updatedAt` field explicitly when Prisma's
-`@updatedAt` attribute previously handled it for you. See
+from `pull`.
+
+For writes, set Prisma's `updatedAt` field explicitly when Prisma's `@updatedAt`
+attribute previously handled it for you. See
 [Prisma conventions](reference.md#moving-from-prisma) for implicit junction
 tables, named indexes, `SERIAL` and `_prisma_migrations`.
 
@@ -81,11 +90,17 @@ console.log(query.toSQL());
 const after = await query;
 ```
 
+If the stored IDs are `1`, `4` and `7`, a page after `4` contains only `7`. A
+page after `7` is empty. Using `atLeast(lastId)` would repeat the final row of
+the previous page.
+
 Compare the IDs in order, including the page after the last row. Declare
 relations recorded only in Drizzle's application code by hand: `pull` sees
-database foreign keys. If `__drizzle_migrations` lives in the application
-schema, add `--ignore-table __drizzle_migrations` to `pull`, `drift` and
-`adopt`, or configure `ignoreTables` for subsequent commands.
+database foreign keys.
+
+If `__drizzle_migrations` lives in the application schema, add
+`--ignore-table __drizzle_migrations` to `pull`, `drift` and `adopt`, or
+configure `ignoreTables` for subsequent commands.
 
 ## Transfer migrations when ready
 

@@ -1,0 +1,230 @@
+import {
+  bigint,
+  int,
+  jsonb,
+  many,
+  maybe,
+  schema,
+  table,
+  text,
+  when,
+} from "../../../packages/runtime/src";
+import { typescriptLanguage } from "@codemirror/lang-javascript";
+import { escape, highlight } from "../playground/syntax";
+import { icon } from "./icons";
+import { snippet } from "./snippet";
+
+// Compile at build time. Only the switch controls run in the browser.
+const users = table({
+  id: int,
+  name: text,
+  edited: many,
+});
+const posts = table({
+  id: int,
+  title: text,
+  views: bigint,
+  editor: maybe(users.edited),
+  metadata: jsonb<{ theme?: string | null }>(),
+});
+const db = schema({ users, posts });
+const searchPosts = (title?: string, minViews?: number) =>
+  db.posts(({ title, views }) => ({ title, views }), {
+    where: (post) => [
+      title && post.title.ilike(`%${title}%`),
+      when(minViews, (n) => post.views.atLeast(n)),
+    ],
+  });
+const titles = db.posts(({ title }) => ({ title }));
+const withEditor = db.posts((post) => ({
+  title: post.title,
+  editor: post.editor.name,
+}));
+
+// The four rows stay in place, including the ones the selected query excludes.
+const rows = ["Typed SQL", "SQL for teams", "Typed results", "SQL typed"];
+type Example = {
+  name: string;
+  expression: string;
+  explanation: string;
+  matches: number[];
+  query: { toSQL(): { sql: string; parameters: readonly unknown[] } };
+};
+type Lab = {
+  title: string;
+  values: [string, string, string, string];
+  examples: [Example, Example, Example];
+};
+const labs: Record<string, Lab> = {
+  filters: {
+    title: "Try optional filters",
+    values: ["42 views", "16 views", "35 views", "0 views"],
+    examples: [
+      {
+        name: "Both filters",
+        expression: 'searchPosts("SQL", 10)',
+        explanation:
+          "The third title doesn't contain SQL. The last post has fewer than ten views.",
+        matches: [1, 2],
+        query: searchPosts("SQL", 10),
+      },
+      {
+        name: "Keep zero",
+        expression: 'searchPosts("", 0)',
+        explanation:
+          "The empty title drops out. Zero stays bound to $1, so even a post with no views qualifies.",
+        matches: [1, 2, 3, 4],
+        query: searchPosts("", 0),
+      },
+      {
+        name: "No filters",
+        expression: "searchPosts()",
+        explanation:
+          "Same four results, different SQL. There is no WHERE clause and no parameter to bind.",
+        matches: [1, 2, 3, 4],
+        query: searchPosts(),
+      },
+    ],
+  },
+  joins: {
+    title: "Follow the editor",
+    values: ["Ada", "null", "Lin", "null"],
+    examples: [
+      {
+        name: "Left join",
+        expression: "editor: post.editor.name",
+        explanation:
+          "The editor is optional. Posts without one keep their place and return a null editor.",
+        matches: [1, 2, 3, 4],
+        query: withEditor,
+      },
+      {
+        name: "Inner join",
+        expression: "editor: innerJoin(post.editorId).name",
+        explanation:
+          "Only posts with a matching editor survive. The returned editor name is a string.",
+        matches: [1, 3],
+        query: db.posts((post, { innerJoin }) => ({
+          title: post.title,
+          editor: innerJoin(post.editorId).name,
+        })),
+      },
+      {
+        name: "Unassigned",
+        expression: "where: (post) => post.editorId.is(null)",
+        explanation:
+          "The left join keeps unassigned posts. The additional filter selects just those posts.",
+        matches: [2, 4],
+        query: withEditor({ where: (post) => post.editorId.is(null) }),
+      },
+    ],
+  },
+  search: {
+    title: "Compare search modes",
+    values: ["In order", "SQL only", "Typed only", "Reversed"],
+    examples: [
+      {
+        name: "All words",
+        expression: 'title.search("typed SQL", { mode: "plain" })',
+        explanation:
+          "Both words must appear. Their order doesn't matter, so the last title matches too.",
+        matches: [1, 4],
+        query: titles({
+          where: ({ title }) => title.search("typed SQL", { mode: "plain" }),
+        }),
+      },
+      {
+        name: "Phrase",
+        expression: 'title.search("typed SQL", { mode: "phrase" })',
+        explanation:
+          "The words must appear together in this order. Reversing them changes the result.",
+        matches: [1],
+        query: titles({
+          where: ({ title }) => title.search("typed SQL", { mode: "phrase" }),
+        }),
+      },
+      {
+        name: "Exclude",
+        expression: 'title.search("SQL -typed")',
+        explanation:
+          "The default web search parser treats the minus sign as an exclusion. Only SQL for teams remains.",
+        matches: [2],
+        query: titles({ where: ({ title }) => title.search("SQL -typed") }),
+      },
+    ],
+  },
+  json: {
+    title: "Compare JSON values",
+    values: ['"dark"', "Missing key", '"light"', "JSON null"],
+    examples: [
+      {
+        name: "Is null",
+        expression: 'metadata.path("theme").is(null)',
+        explanation:
+          "A missing key and an explicit JSON null both count as null.",
+        matches: [2, 4],
+        query: titles({
+          where: ({ metadata }) => metadata.path("theme").is(null),
+        }),
+      },
+      {
+        name: "Not dark",
+        expression: 'metadata.path("theme").isNot("dark")',
+        explanation:
+          "Only a known value different from dark matches. An unknown theme doesn't count as a different color.",
+        matches: [3],
+        query: titles({
+          where: ({ metadata }) => metadata.path("theme").isNot("dark"),
+        }),
+      },
+      {
+        name: "Has value",
+        expression: 'metadata.path("theme").isNot(null)',
+        explanation:
+          "Both named themes match. The two rows with no usable value drop out.",
+        matches: [1, 3],
+        query: titles({
+          where: ({ metadata }) => metadata.path("theme").isNot(null),
+        }),
+      },
+    ],
+  },
+};
+
+export function queryLab(id: string) {
+  const lab = labs[id];
+  if (!lab) throw new Error(`Unknown query example: ${id}`);
+  const { title, examples, values } = lab;
+  const choices = examples.map(
+    (example, i) =>
+      `<button aria-pressed="${i === 0}">${escape(example.name)}</button>`,
+  );
+  const cases = examples.map((example, i) => {
+    const { sql, parameters } = example.query.toSQL();
+    return `<div ${i ? "hidden" : ""} data-matches="${example.matches.join(" ")}">
+      ${snippet(sql, "sql", JSON.stringify(parameters, null, 2), `${id}-${i}-`)}
+    </div>`;
+  });
+  const html = `<div class="lab" id="try-${id}" hidden>
+    <div class="lab-head">${icon("trace")}${title}<span>Sample data</span></div>
+    <div class="lab-choices" role="group" aria-label="${title}">${choices.join("")}</div>
+    <div class="lab-code">${examples.map((v, i) => `<pre ${i ? "hidden" : ""}>${highlight(v.expression, typescriptLanguage)}</pre>`).join("")}</div>
+    <div class="lab-rows" role="list" aria-label="Sample posts">
+      ${rows
+        .map(
+          (name, i) => `<div role="listitem" class="lab-row">
+        <span>${name}</span><i aria-hidden="true"></i><span>${escape(values[i]!)}</span>
+        <span class="lab-mark" role="img">${icon("check")}</span>
+      </div>`,
+        )
+        .join("")}
+    </div>
+    <div class="lab-result" role="status" aria-atomic="true">${examples.map((v, i) => `<div ${i ? "hidden" : ""}><strong>${v.matches.length} of ${rows.length} ${v.matches.length === 1 ? "matches" : "match"}.</strong> ${escape(v.explanation)}</div>`).join("")}</div>
+    <details><summary>${icon("database")}Inspect SQL and parameters ${icon("down")}</summary>${cases.join("")}</details>
+  </div>`;
+  return {
+    html,
+    title,
+    body: examples.map((v) => `${v.name}: ${v.expression}`).join(" · "),
+  };
+}

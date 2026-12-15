@@ -28,18 +28,6 @@ const bash = StreamLanguage.define({
   },
 });
 
-export function inlineCode(text: string) {
-  let kind = "api";
-  if (/^symmetria(?:-kit)?(?:\/[\w/-]+)?$/.test(text)) kind = "package";
-  else if (/^[\w./-]+(?:\.(?:ts|js|json|sql|md|env|vsix)|\/)$/.test(text))
-    kind = "file";
-  else if (
-    /^(?:\$|--|[A-Z][A-Z0-9]*_|true$|false$|null$|undefined$|\d+$)/.test(text)
-  )
-    kind = "value";
-  return `<code class="inline-${kind}">${escape(text)}</code>`;
-}
-
 // Expand compact Markdown examples without splitting commas in arguments,
 // strings or nested expressions. The clipboard gets the same readable source.
 function expandTables(code: string) {
@@ -89,7 +77,12 @@ function expandTables(code: string) {
   return code;
 }
 
-export const snippet = (code: string, lang = "", parameters?: string) => {
+export const snippet = (
+  code: string,
+  lang = "",
+  parameters?: string,
+  prefix = "",
+) => {
   const [label, badge, language] =
     lang === "ts"
       ? (["TypeScript", ts, typescriptLanguage] as const)
@@ -101,16 +94,18 @@ export const snippet = (code: string, lang = "", parameters?: string) => {
             ? (["JSON", icon("reference"), typescriptLanguage] as const)
             : (["Text", "", undefined] as const);
   const file = lang === "ts" && code.match(/^\/\/ ([\w./-]+\.ts)\n/)?.[1];
-  const preview = parameters && queryPreview(code, parameters);
+  const preview = parameters && queryPreview(code, parameters, false, prefix);
   const lines = (
     preview
       ? preview.sql
       : highlight(lang === "ts" ? expandTables(code) : code, language)
   ).split("\n");
-  const source = preview ? `id="sql" data-source="${escape(code)}"` : "";
+  const source = preview
+    ? `id="${prefix}sql" data-source="${escape(code)}"`
+    : "";
   return `<figure class="snippet${lang === "ts" && lines.length > 3 ? " numbered" : ""}${preview ? " bound-query" : ""}">
     <figcaption>${badge}${file ? escape(file) : label}<button class="icon-button wrap-button" title="Wrap lines" aria-label="Wrap lines" aria-pressed="true">${icon("wrap")}</button>${copy("code")}</figcaption>
     <pre><code ${source} class="language-${escape(lang)}">${lines.map((line) => `<span class="line">${line}</span>`).join("\n")}</code></pre>
-    ${preview ? `<div class="params">Parameters<pre id="parameters" data-source="${escape(parameters!)}">${preview.parameters}</pre>${copy("parameters")}</div>` : ""}
+    ${preview ? `<div class="params">Parameters<pre id="${prefix}parameters" data-source="${escape(parameters!)}">${preview.parameters}</pre>${copy("parameters")}</div>` : ""}
   </figure>\n`;
 };

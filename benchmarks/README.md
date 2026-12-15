@@ -2,9 +2,21 @@
 
 [Results](report/README.md) · [Machine-readable summary](report/summary.json)
 
-Symmetria, Drizzle, Kysely, Prisma and Bun.SQL on the same PostgreSQL workload.
-The main README links to the generated chart; the report includes every
-scenario, pass range, sample count and environment detail.
+Compare Symmetria, Drizzle, Kysely, Prisma and hand-written Bun.SQL on one
+PostgreSQL dataset. The suite checks the rows returned by each implementation
+before measuring it.
+
+## Read the report
+
+Start with the operation closest to your application. The same implementation
+can be quick at one task and slower at another.
+
+| Question                                      | Where to look                                                                                                                                       |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| How long does one call take?                  | [Common operations](report/README.md#common-operations) shows typical times in milliseconds. For `INSERT 500` that time covers all 500 rows.        |
+| What happens with several requests in flight? | Expand a [read](report/README.md#reads) or [write](report/README.md#writes) to compare completed operations per second with 16 workers.             |
+| Why is a deep page slow?                      | Compare [OFFSET plans](report/README.md#plan-experiment-offset-depth) with the nested keyset read. Check when each query limits the users it loads. |
+| What does building SQL cost by itself?        | [Client only](report/README.md#client-only) excludes PostgreSQL and measures a new query each time.                                                 |
 
 ## Run
 
@@ -14,10 +26,10 @@ Requires Bun, Git and Docker Compose v2. From the repository root:
 bun run --cwd benchmarks docker
 ```
 
-The launcher builds the pinned runner, checks all adapters against an
-independent oracle, captures SQL/plans and measures three passes. Containers and
-the dedicated disk volume are removed on exit. Output: `.cache/runs/<run-id>/`
-inside this folder.
+The launcher builds the pinned runner, compares results with an independent
+implementation, captures SQL and execution plans and measures three passes.
+Containers and the dedicated disk volume are removed on exit. Output:
+`.cache/runs/<run-id>/` inside this folder.
 
 ## Workload
 
@@ -50,9 +62,11 @@ Includes empty relations, timestamp ties and bigint values above 2^53.
 - **Write timing:** fixed budgets equalize table growth; reset between phases.
   INSERT 1: 256 sequential / 64 per concurrent worker; INSERT 500: 32 / 4;
   UPDATE: 512 / 128. These are short bursts, not sustained ingestion tests.
-- **Statistics:** median of independent process percentiles, all passes
-  retained. Min–max is a range, not a confidence interval. p95/p99 require
-  100/1000 samples in every pass. SQL/op is measured in the sequential phase.
+- **Timing:** sort the times in each pass and take the middle value. With three
+  passes, the report shows the middle of those three values and puts the fastest
+  and slowest pass results in brackets. See
+  [Reading the results](report/README.md#reading-the-results) for slower calls
+  and SQL statement counts.
 - **Evidence:** source snapshots, manifests, SQL/plans and raw samples are
   hashed. Reporting validates completeness, budgets, durations and recomputes
   statistics.
@@ -68,19 +82,25 @@ CPU quotas do not reserve cores; macOS containers share the Docker VM and host.
 
 ## Develop and publish
 
-From this directory:
+From `benchmarks/`, use the run ID printed by the launcher. The example uses the
+run in the checked-in report. Replace it with the ID of your local run.
 
 ```sh
 bun install --frozen-lockfile
 bun run generate
 bun run check
-bun run report .cache/runs/<run-id>
-bun run publish .cache/runs/<run-id>
+run=.cache/runs/2026-12-13T00-16-47-003Z-f36372bf
+bun run report "$run"
 ```
 
-Publishing packages and verifies the raw evidence, generates the English report
-and summary, renders the static SVG chart and writes the results table into the
-README. The chart, table and report use the same run. For a pipeline check only:
+`bun run publish "$run"` is a local report generator. It verifies the evidence
+and updates `report/README.md`, `report/summary.json`, the SVG chart and the
+table between the benchmark markers in the root README. Edit the
+[report template](src/render/report.ts) to change the generated text. Keep the
+chart, table and report together so readers see one consistent run.
+
+For a short pipeline check only, run the following in `benchmarks/`. The report
+generator rejects this shortened run for publication:
 
 ```sh
 BENCH_PASSES=1 BENCH_SEQ_MS=50 BENCH_CONC_MS=50 BENCH_WARMUP_MS=0 BENCH_MIN_SAMPLES=5 bun run docker

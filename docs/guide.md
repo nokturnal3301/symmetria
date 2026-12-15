@@ -7,11 +7,16 @@ A post has one author and may have an editor. Use those two relationships to
 learn when to select a field, when to return a nested object and when to join
 tables explicitly.
 
-The examples use the schema below. In a new project, follow
-[Get started](../README.md#get-started), replacing its schema with this one
-before generating the first migration. You can also call `appSchema.posts(...)`
-instead of `db.posts(...)` and inspect the result with `toSQL()` without a
-database.
+The examples use the schema below. It adds an optional editor and omits the
+`published` flag from [Get started](../README.md#get-started). Choose how to
+follow along:
+
+- **Offline:** use `appSchema.posts(...)` instead of `db.posts(...)`. Call
+  `toSQL()` to see the SQL and parameters. Skip the connection and `await`.
+- **With PostgreSQL:** start a fresh project, run `init` and use this schema
+  before generating the initial migration. Run the
+  [transaction example](#5-write-rows-and-group-work-in-a-transaction) once to
+  give the reads a post with an author and no editor.
 
 ## 1. Describe data once, connect where needed
 
@@ -43,9 +48,11 @@ export const appSchema = schema({ users, posts });
 
 `author: one(users.posts)` declares a required foreign key. It gives a post an
 `authorId` column and an `author` relationship, and a user the `posts` it names
-on the other side. `editor` is optional, so `editorId` can be `null`, and its
-slot distinguishes a user's edited posts from authored posts. Both `one()` and
-`maybe()` create an index by default. Use `.noIndex` to skip it. See
+on the other side.
+
+`editor` is optional, so `editorId` can be `null`, and its slot distinguishes a
+user's edited posts from authored posts. Both `one()` and `maybe()` create an
+index by default. Use `.noIndex` to skip it. See
 [relations](reference.md#relations-one-maybe-many) for the available modifiers.
 
 ### Connect the schema
@@ -68,6 +75,7 @@ export const db = createDatabase({
 
 Official drivers ship in the same package. `symmetria/driver` and `symmetria/pg`
 use node-postgres (install `pg`); `symmetria/bun` uses Bun's native SQL pool.
+
 `createDatabase` preserves the schema's types and scopes and reuses its
 metadata. `await db.$close()` closes the supplied driver; database handles using
 the same driver share its lifetime.
@@ -98,11 +106,13 @@ const rows = await query; // { title: string; views: bigint }[]
 Options accept values or synchronous callbacks. Each callback also receives SQL
 tools as its second argument, for example `where: ({ views }, { and }) => ...`.
 The projection only selects fields; everything that picks or orders rows lives
-in the options object. Two tools of the projection are the exception, because
-the type of a field they return depends on the filter they add: an explicit
-`innerJoin()` ([section 4](#4-use-an-explicit-join-when-its-behavior-matters))
-and `whereNotNull(column)`, which adds `IS NOT NULL` and returns the column
-without `null` in its type.
+in the options object.
+
+Two tools of the projection are the exception, because the type of a field they
+return depends on the filter they add: an explicit `innerJoin()`
+([section 4](#4-use-an-explicit-join-when-its-behavior-matters)) and
+`whereNotNull(column)`, which adds `IS NOT NULL` and returns the column without
+`null` in its type.
 
 ### How many rows do you expect?
 
@@ -139,15 +149,19 @@ const cards = await db.posts(({ title, author, editor }) => ({
 ```
 
 The paths add SQL JOINs. The required author uses INNER JOIN; the optional
-editor uses LEFT JOIN. A post without an editor remains in the result with
-`editorName: null`.
+editor uses LEFT JOIN. For the post created by the transaction example you get:
+
+```json
+[{ "title": "A first post", "authorName": "Ada", "editorName": null }]
+```
 
 INNER JOIN only returns matching rows. If PostgreSQL row-level security hides
 the author, the author JOIN leaves that post out. This is how the returned
-`authorName` can remain a non-null `string`. A `$scope()` on `users` works
-differently: the path becomes a LEFT JOIN, so the post stays and `authorName`
-reads `null` there, although its type still says `string`
-([scoped databases](reference.md#scoped-databases)). Use
+`authorName` can remain a non-null `string`.
+
+A `$scope()` on `users` works differently: the path becomes a LEFT JOIN, so the
+post stays and `authorName` reads `null` there, although its type still says
+`string` ([scoped databases](reference.md#scoped-databases)). Use
 `innerJoin(post.author)` to keep only the posts whose author the scope admits.
 
 ### An object or collection inside the current row
@@ -211,6 +225,8 @@ const edited = await db.posts((post, { innerJoin }) => {
 // { title: string; editorName: string }[]
 ```
 
+<!-- explore:joins -->
+
 `innerJoin` requires a match; `leftJoin` retains unmatched parents and makes
 joined fields nullable. Both infer the target and ON condition from the foreign
 key. The shorthand `join` chooses a kind from the relationship:
@@ -261,9 +277,11 @@ transaction handle. Throwing rolls back the work. See
 [transactions](reference.md#transactions) for updates, conflicts and savepoints.
 
 A mistake in the query itself, such as an unknown column, throws where the query
-is built. A problem with the values, such as `null` for a required column or
-`1.5` for an `int`, rejects the promise when the write runs, before anything is
-sent, so `.catch()` and `try { await … }` handle request data in one place (see
+is built.
+
+A problem with the values, such as `null` for a required column or `1.5` for an
+`int`, rejects the promise when the write runs, before anything is sent, so
+`.catch()` and `try { await … }` handle request data in one place (see
 [when errors surface](reference.md#when-errors-surface)).
 
 ## 6. Keep large values exact at the JSON boundary
@@ -282,12 +300,15 @@ and losing precision.
 Arithmetic stays exact the same way, and its result type is what PostgreSQL
 returns. `quantity.multiply(price)` and `quantity.divide(2)` are decimal strings
 (division never drops the fraction); `quantity.quotient(2)` is the whole-number
-part, a `number`. A fraction next to an integer column is written as text,
+part, a `number`.
+
+A fraction next to an integer column is written as text,
 `quantity.multiply("1.5")`; `quantity.multiply(1.5)` rejects the query like
 `1.5` written to an `int`. `real` and `doublePrecision` columns stay floats (see
 [arithmetic](reference.md#arithmetic)).
 
-JSON has no bigint type. A response can encode these values as decimal strings:
+JSON has no bigint type. `JSON.stringify` throws on a JavaScript `bigint` by
+default. Use a replacer to convert only those values, including nested ones:
 
 ```ts
 const body = JSON.stringify(rows, (_key, value) =>
@@ -298,26 +319,53 @@ const response = new Response(body, {
 });
 ```
 
-Document those response fields as strings. Clients can opt into `BigInt(value)`
-when they need exact arithmetic.
+For example, `9007199254740993n` becomes `"9007199254740993"`. Converting it to
+`number` first would round it to `9007199254740992`. Document those response
+fields as strings. Clients can use `BigInt(value)` for exact arithmetic.
 
 ## 7. Search, vectors and relations without keys
 
 The same shapes cover PostgreSQL features that usually need hand-written SQL.
 `searchDocument()` builds a weighted full-text document from several columns;
 `.search()`, `.searchRank()` and `.searchHeadline()` filter, order and
-highlight. Declaring the same document with `index(...).using("gin")` makes the
-index usable by the query. `vector(n)` from `symmetria/vector` stores pgvector
-embeddings written as plain number arrays, with `cosineDistance()`,
-`l2Distance()`, `innerProduct()` and `l1Distance()` for ordering and HNSW or
-IVFFlat indexes.
+highlight.
 
-When rows should be found by a question, a table declares the search instead:
-`.search((chunk) => ({ about: { words: bm25(chunk.content), meaning: voyage4(chunk.content) } }))`
-creates the indexes and a hidden embedding column, `insert()` fills it, and
-`db.chunks.search({ about: "a question", limit: 6 })` ranks by words and meaning
-in one statement. See
-[search by words and meaning](reference.md#search-by-words-and-meaning).
+Declaring the same document with `index(...).using("gin")` makes the index
+usable by the query.
+
+`vector(n)` from `symmetria/vector` stores pgvector embeddings written as plain
+number arrays, with `cosineDistance()`, `l2Distance()`, `innerProduct()` and
+`l1Distance()` for ordering and HNSW or IVFFlat indexes.
+
+For a question like “How do I undo a migration?”, a relevant passage might say
+“roll back” instead of “undo”. Combine a word index with an embedding model to
+search for both the words and the idea.
+
+```ts
+import { bm25 } from "symmetria/search";
+import { voyage4 } from "symmetria/voyage";
+
+const chunks = table({
+  id: int.auto,
+  content: text,
+}).search((chunk) => ({
+  about: {
+    words: bm25(chunk.content),
+    meaning: voyage4(chunk.content),
+  },
+}));
+```
+
+The migration creates the indexes and a hidden vector column. Each insert fills
+that column. Once you register the table and connect, one statement ranks the
+passages and returns up to six matches:
+
+```ts
+await db.chunks.search({ about: "How do I undo a migration?", limit: 6 });
+```
+
+See [search by words and meaning](reference.md#search-by-words-and-meaning) for
+the PostgreSQL extensions, model credentials and ranking options.
 
 ### Relate tables without a foreign key
 
@@ -345,9 +393,11 @@ const byAuthor = legacy.posts((post) => ({
 
 `post.author.name`, nested `post.author(...)` and `innerJoin(post.author)` then
 work like any other relation; the to-one side is always optional because no key
-guarantees a match. When several users share the name, `one()` takes the first
-match by the target's primary key, so a post never appears twice. Nothing is
-added to the database or to migrations.
+guarantees a match.
+
+When several users share the name, `one()` takes the first match by the target's
+primary key, so a post never appears twice. Nothing is added to the database or
+to migrations.
 
 ## 8. Read large results in batches
 
@@ -366,10 +416,11 @@ for await (const row of exportPosts.stream({ size: 1000 })) {
 
 The loop receives one row at a time. The driver fetches up to 1,000 rows at a
 time through a PostgreSQL cursor and keeps one pool connection for the
-transaction. If another query is waiting for a connection and the consumer stops
-asking for rows for a minute, the stream releases the connection and the next
-read fails. See [streaming rows](reference.md#streaming-rows) for
-`idleTimeoutMs`.
+transaction.
+
+If another query is waiting for a connection and the consumer stops asking for
+rows for a minute, the stream releases the connection and the next read fails.
+See [streaming rows](reference.md#streaming-rows) for `idleTimeoutMs`.
 
 For a web page where the user might come back later, use
 [cursor pages](reference.md#cursor-pages) instead. Save the next cursor with the
@@ -402,6 +453,7 @@ serialization failure or deadlock, see the `retries` option in
 Application imports come from `symmetria`, a driver (`symmetria/bun` or
 `symmetria/pg`), the feature entries used above (`symmetria/vector`,
 `symmetria/search` and the embedding models such as `symmetria/voyage`) and
-`symmetria-kit`. `symmetria/driver` aliases the `pg` adapter;
-`symmetria/internal` is the private integration bridge used by the matching Kit
-release.
+`symmetria-kit`.
+
+`symmetria/driver` aliases the `pg` adapter; `symmetria/internal` is the private
+integration bridge used by the matching Kit release.

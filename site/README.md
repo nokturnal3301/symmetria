@@ -5,9 +5,9 @@
 ·
 [Explore the example schema](https://nokturnal3301.github.io/symmetria/schema.html)
 
-The [Check workflow](../.github/workflows/check.yml) publishes `site/dist/` to
-GitHub Pages after the checks job succeeds on `main`. To redeploy the current
-site, run **Actions → Check → Run workflow** on `main`.
+The site is built from Markdown in this repository. The homepage and playground
+compile TypeScript to SQL locally in the browser. You don't need PostgreSQL to
+preview the documentation.
 
 ## Local development
 
@@ -19,23 +19,57 @@ bun install --cwd site --frozen-lockfile
 bun run --cwd site dev
 ```
 
-Open [the documentation](http://127.0.0.1:4390/). Edit a query on the home page
-to see the SQL and parameters update. **Open in Playground** brings the current
-example into the [full editor](http://127.0.0.1:4390/playground.html) where you
-can also edit the schema. Press Ctrl/⌘ + Enter to compile. The worker uses the
-repository's PostgreSQL compiler; it strips TypeScript types and displays SQL
-and parameters without connecting to a database.
+Open [the documentation](http://127.0.0.1:4390/). `dev` builds once and serves
+`site/dist/`. After editing, run `bun run --cwd site build` in a second terminal
+and reload the page. To use another port, start with
+`PORT=4391 bun run --cwd site dev`.
 
-Press `/` to search the guides. Examples are highlighted at build time and can
-be wrapped or copied without their line numbers. On the home page, hover over an
-example or use the **Query trace** arrows to see how its TypeScript maps to SQL.
-The walkthrough hides when you edit the example. Small changes in the resulting
-SQL or parameter values light up briefly. Reset restores the walkthrough.
+## Editing the documentation
+
+| Page                                                                      | Source                                                                                                                                                                                     |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Introduction                                                              | [Root README](../README.md) starting at the first TypeScript block. The build supplies the introductory paragraph.                                                                         |
+| [First query](https://nokturnal3301.github.io/symmetria/first-query.html) | [Tutorial](content/first-query.md) and the first [playground sample](src/playground/samples.ts). The build compiles the SQL and parameters.                                                |
+| Guides                                                                    | [Core concepts](../docs/guide.md), [examples](../examples/README.md), [advanced recipes](../docs/advanced.md), [performance](../docs/performance.md) and [switching](../docs/switching.md) |
+| API catalog and chapters                                                  | [Shared reference](../docs/reference.md). [Chapter definitions](src/content.ts) assign headings to pages.                                                                                  |
+| Integrations                                                              | [Framework starters](../starters/README.md) and [VS Code](../vscode/README.md)                                                                                                             |
+
+Link between source files with relative Markdown paths. The build rewrites links
+to local pages, routes reference headings to their chapters and sends
+source-code links to GitHub. Preserve heading text when moving a section:
+`reference.html#…` bookmarks rely on the generated heading IDs. Assign new
+top-level reference sections in `src/content.ts` before building. Add search
+aliases for methods in [`keywords.ts`](src/client/keywords.ts).
+
+## Check the preview
+
+Edit a query on the home page to see the SQL and parameters update. **Open in
+Playground** brings the current example into the
+[full editor](http://127.0.0.1:4390/playground.html) where you can also edit the
+schema. Press Ctrl/⌘ + Enter to compile. The worker uses the repository's
+PostgreSQL compiler; it strips TypeScript types and displays SQL and parameters
+without connecting to a database.
+
+Press `/` to search the guides. Try `toSQL()` or `--online` to check method and
+flag results. Open an API chapter from the catalog and check its contents, focus
+mode and previous/next links on a narrow screen. Examples are highlighted at
+build time and can be wrapped or copied without their line numbers. On the home
+page, hover over an example or use the **Query trace** arrows to see how its
+TypeScript maps to SQL. The walkthrough hides when you edit the example. Small
+changes in the resulting SQL or parameter values light up briefly. Reset
+restores the walkthrough.
 
 Hover over a PostgreSQL placeholder like `$2` to see its value in Parameters, or
 hover over the value to locate it in SQL. Click or tap to pin the pair. Press
 Escape or click again to release it. The copy button beside Parameters copies
 the original JSON array.
+
+Try [optional filters](http://127.0.0.1:4390/api-reads.html#try-filters). Switch
+from **Keep zero** to **No filters** with the SQL panel open: the same four
+posts qualify, but the WHERE clause disappears. The other comparisons cover
+joins, text search and JSON. Each `<!-- explore:… -->` marker in Markdown loads
+a [sample](src/components/query-lab.ts) at build time. Symmetria compiles the
+SQL; the highlighted rows are examples, not a live database connection.
 
 Move the pointer over Drift to tilt the loop and pull nearby particles along.
 Click or tap the loop to push them away. Repeated taps add to the current
@@ -55,7 +89,21 @@ static SVG.
 - `public/` contains files copied as-is.
 - `bundle/` builds the same offline compiler for the site and VS Code extension.
 
-`bun run --cwd site build` creates a static `site/dist/` directory. Serve it
-over HTTP at any path. The site reads the Markdown guides at build time. For
-your own offline schema view run `symmetria graph schema.html` in your project
-and open the resulting file directly.
+## Publishing the site
+
+Run the same site checks as CI from the repository root:
+
+```sh
+bunx tsc -p site
+bun run --cwd site build
+bun run --cwd vscode build
+```
+
+The [Check workflow](../.github/workflows/check.yml) deploys `site/dist/` to
+GitHub Pages after the checks job succeeds on `main`. A push or a manual run of
+**Actions → Check** on `main` can publish the site. Review the local preview
+first. Pull requests build the site without publishing it.
+
+Serve the built directory over HTTP for a private preview. For a standalone
+schema browser, run `symmetria graph schema.html` in your application and open
+the resulting file directly.

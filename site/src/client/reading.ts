@@ -1,8 +1,39 @@
 import { linkParameters } from "../playground/bindings";
 import { methods, normalizeQuery } from "./keywords";
 
-const example = document.querySelector<HTMLElement>(".bound-query");
-if (example) linkParameters(example);
+document.querySelectorAll<HTMLElement>(".bound-query").forEach(linkParameters);
+
+for (const lab of document.querySelectorAll<HTMLElement>(".lab")) {
+  const buttons = lab.querySelectorAll<HTMLButtonElement>(
+    ".lab-choices button",
+  );
+  const cases = lab.querySelectorAll<HTMLElement>("[data-matches]");
+  const rows = lab.querySelectorAll<HTMLElement>(".lab-row");
+  const select = (index: number) => {
+    buttons.forEach((button, i) =>
+      button.setAttribute("aria-pressed", String(i === index)),
+    );
+    lab.style.setProperty("--choice", String(index));
+    cases.forEach((panel, i) => (panel.hidden = i !== index));
+    for (const group of lab.querySelectorAll(".lab-code, .lab-result")) {
+      Array.from(group.children).forEach((item, i) =>
+        item.toggleAttribute("hidden", i !== index),
+      );
+    }
+    const matches = cases[index]!.dataset.matches!.split(" ");
+    rows.forEach((row, i) => {
+      const match = matches.includes(String(i + 1));
+      row.classList.toggle("match", match);
+      row.lastElementChild!.setAttribute(
+        "aria-label",
+        match ? "Matches" : "Excluded",
+      );
+    });
+  };
+  buttons.forEach((button, i) => (button.onclick = () => select(i)));
+  select(0);
+  lab.hidden = false;
+}
 
 const focusButton = document.querySelector<HTMLButtonElement>("#focus");
 if (focusButton) {

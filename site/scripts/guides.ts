@@ -4,7 +4,8 @@ import GithubSlugger from "github-slugger";
 import { compileQuery } from "../bundle/compile-query";
 import { chapters, pages, repo } from "../src/content";
 import { layout } from "../src/layout";
-import { inlineCode, snippet } from "../src/components/snippet";
+import { snippet } from "../src/components/snippet";
+import { queryLab } from "../src/components/query-lab";
 import {
   catalog,
   heading,
@@ -31,7 +32,6 @@ const markdown = new Marked({
       }
       return snippet(text, lang);
     },
-    codespan: ({ text }) => inlineCode(text),
     table({ header, rows }) {
       const titles = header.map((c) => c.text.replaceAll("`", ""));
       const head = header
@@ -39,7 +39,7 @@ const markdown = new Marked({
         .join("");
       const body = rows
         .map((row) => {
-          const flag = flagName(row);
+          const flag = header[0]?.text === "Flag" && flagName(row);
           const cells = row
             .map(
               (cell, i) =>
@@ -225,7 +225,18 @@ export async function buildGuides() {
           body: row.map((cell) => cell.text.replaceAll("`", "")).join(" · "),
         });
       }
-      const html = rewrite(section.body, path, id, routes);
+      const html = rewrite(section.body, path, id, routes).replace(
+        /<!-- explore:([a-z]+) -->/g,
+        (_, example: string) => {
+          const lab = queryLab(example);
+          search.push({
+            title: `Interactive examples · ${lab.title}`,
+            url: `${id}.html#try-${example}`,
+            body: lab.body,
+          });
+          return lab.html;
+        },
+      );
       body += heading(section);
       body +=
         id === "index" && depth === 1

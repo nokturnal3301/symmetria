@@ -1,8 +1,29 @@
 # Runnable examples
 
-Start with a query that prints SQL without a database, or
-[choose an example by task](#find-an-example). Each file is a Bun program unless
+Try a query in the browser, print SQL locally or
+[choose a program by task](#find-an-example). Each file is a Bun program unless
 marked for Node.js.
+
+## Compare queries in the browser
+
+Switch between three versions of a query and watch which of four sample posts
+match. Open **Inspect SQL and parameters** to see what changed.
+
+| Question                                   | Interactive example                                                                      |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Does a minimum of zero count as a filter?  | [Optional filters](https://nokturnal3301.github.io/symmetria/api-reads.html#try-filters) |
+| What happens to posts without an editor?   | [Left and inner joins](https://nokturnal3301.github.io/symmetria/guide.html#try-joins)   |
+| Does the order of the words matter?        | [Text search](https://nokturnal3301.github.io/symmetria/api-search.html#try-search)      |
+| Is a missing key different from JSON null? | [JSON comparisons](https://nokturnal3301.github.io/symmetria/api-columns.html#try-json)  |
+
+## Run the examples locally
+
+| I want to…                                         | What I need                                                  |
+| -------------------------------------------------- | ------------------------------------------------------------ |
+| [See generated SQL](#print-sql-offline)            | The two built packages. No database connection.              |
+| [Read and change rows](#set-up-a-test-database)    | An empty PostgreSQL database for the shared schema and seed. |
+| [Try an isolated demo](#advanced-standalone-demos) | A test database where the role can create schemas.           |
+| [Trace a slow request](#live-profiler-demo)        | The same schema privileges and two terminals.                |
 
 ## Print SQL offline
 
@@ -17,13 +38,17 @@ bun examples/shapes.ts
 ```
 
 `queries.ts` prints two SQL statements and their parameters. Look at the
-projection to see which fields come back. The options object controls `where`,
-`orderBy` and `limit`. In the nested query, the limit applies to each author's
-posts, not to the entire result.
+projection to see which fields come back. In `authorFeed`, the outer
+`posts.some(...)` excludes users with no published posts.
+
+The inner `where` keeps drafts out of each author's list, and `limit: 3` caps
+that list. Remove only the outer `where` to keep users who have an empty list,
+as in the [opening README example](../README.md).
 
 The shared schema lives in [`users.ts`](schema/users.ts),
-[`posts.ts`](schema/posts.ts) and [`tags.ts`](schema/tags.ts). In these examples
-`state` is either `"draft"` or `"published"`; the smaller
+[`posts.ts`](schema/posts.ts) and [`tags.ts`](schema/tags.ts).
+
+In these examples `state` is either `"draft"` or `"published"`; the smaller
 [Get started](../README.md#get-started) schema uses a boolean instead. For a
 walkthrough, read [Core concepts](../docs/guide.md). For a new web project, use
 the [Next.js, Hono and Elysia starters](../starters/README.md).
@@ -41,15 +66,17 @@ bun packages/kit/src/cli/index.ts migrate --config examples/symmetria.config.ts
 bun examples/seed.ts
 ```
 
-The seed creates Ada, four posts and two tags. Run the first read:
+The seed creates Ada, four posts and two tags. Run the first read with Bun or
+run the Node.js example against the same tables:
 
 ```sh
 bun examples/read.ts
+node examples/node/read.ts
 ```
 
-Three posts are published; one is a draft. The first page contains two posts and
-a cursor. The second contains the third post and `nextCursor: null`. The draft
-appears on neither page.
+Three posts are published; one is a draft. In `examples/read.ts`, the first page
+contains two posts and a cursor. The second contains the third post and
+`nextCursor: null`. The draft appears on neither page.
 
 ## Find an example
 
@@ -70,20 +97,23 @@ Open a file to read its source. Run it from the repository root with
 
 Generation, migration and seeding can be repeated safely. Generated files live
 in the ignored `.symmetria-examples/` directory at the repository root, keeping
-`examples/` limited to runnable source and configuration. The write example
-removes its newly created post; the transaction example rolls back its temporary
-title change. All programs close their database pools. The live profiler runs
-until stopped. Cursor pagination uses a root-table query because `page()` does
-not accept joins; the joined feed is shown separately in `queries.ts`.
+`examples/` limited to runnable source and configuration.
+
+The write example removes its newly created post; the transaction example rolls
+back its temporary title change. All programs close their database pools. The
+live profiler runs until stopped. Cursor pagination uses a root-table query
+because `page()` does not accept joins; the joined feed is shown separately in
+`queries.ts`.
 
 `shapes.ts` prints SQL offline when `DATABASE_URL` is unset; with a connection
 it also executes its four queries against the seeded example schema.
 `join(post.authorId)` infers the target and condition; repeated JOINs get
-automatic aliases. An options-only call such as `feed({ limit: 5 })` preserves
-the projection. Its feed reuses a user card for author/editor, maps enum labels
-with `.match()` and aggregates filtered relations with `.sum` / `.maximum`.
-`write.ts` updates and deletes through a primary-key lookup and names the
-returned columns.
+automatic aliases.
+
+An options-only call such as `feed({ limit: 5 })` preserves the projection. Its
+feed reuses a user card for author/editor, maps enum labels with `.match()` and
+aggregates filtered relations with `.sum` / `.maximum`. `write.ts` updates and
+deletes through a primary-key lookup and names the returned columns.
 
 Reusable shapes contain selected fields; filtering and pagination belong in
 query or relation calls. The sum returns a decimal string or `null`; the maximum
@@ -116,9 +146,10 @@ contracts.
 The author report prints SQL offline, or runs against the regular
 migrated/seeded schema when `DATABASE_URL` is set. Bulk import, the queue, index
 advice, `search.ts`, `vectors.ts` and `legacy.ts` create their own isolated
-schemas and drop them when finished; none needs the regular seed. `vectors.ts`
-installs the `vector` extension into `public` and skips with a message when the
-server does not ship pgvector.
+schemas and drop them when finished; none needs the regular seed.
+
+`vectors.ts` installs the `vector` extension into `public` and skips with a
+message when the server does not ship pgvector.
 
 ```sh
 env -u DATABASE_URL bun examples/advanced/author-report.ts
@@ -148,10 +179,12 @@ required.
 DATABASE_URL=postgres://user:password@localhost/testdb bun examples/profile-live.ts
 
 # Terminal 2: interactive profiler, with the token from terminal 1.
-bun packages/kit/src/cli/index.ts profile --profile-token <token>
+export SYMMETRIA_PROFILE_TOKEN='paste-the-token-from-terminal-1'
+bun packages/kit/src/cli/index.ts profile
 ```
 
-Exporting `SYMMETRIA_PROFILE_TOKEN` in both terminals works as well.
+You can also set `SYMMETRIA_PROFILE_TOKEN` to the same value in both terminals
+before starting the demo. Look for these requests:
 
 - `/feed`: a joined page of 20 posts.
 - `/authors/nested`: five authors and their posts in one SQL statement.
@@ -162,7 +195,9 @@ Exporting `SYMMETRIA_PROFILE_TOKEN` in both terminals works as well.
 
 Use **↑/↓** to select, **Enter** to open a request and then its SQL/parameters,
 **e** for EXPLAIN, **a** for EXPLAIN ANALYZE on a SELECT, **Esc** to go back and
-**q** to close the viewer. Close the demo with **Ctrl+C** in terminal 1 or
+**q** to close the viewer.
+
+Close the demo with **Ctrl+C** in terminal 1 or
 `curl -X POST http://127.0.0.1:7332/stop`. `PROFILE_PORT` and `DEMO_PORT`
 override the default profiler/application ports 7331/7332.
 
@@ -181,10 +216,12 @@ bun packages/kit/src/cli/index.ts migrate --config examples/symmetria.config.ts
 
 Example SQL lives in `.symmetria-examples/migrations/<id>/`; snapshots and
 manifests live in `.symmetria-examples/migrations/meta/snapshot.json` and
-`.symmetria-examples/migrations/meta/migration.json`. These two files hold the
-latest generated schema and the whole migration journal. `--dir` overrides this
-location. `SYMMETRIA_EXAMPLE_SCHEMA` selects the migration history schema when
-using a custom PostgreSQL search path. It defaults to `public`.
+`.symmetria-examples/migrations/meta/migration.json`.
+
+These two files hold the latest generated schema and the whole migration
+journal. `--dir` overrides this location. `SYMMETRIA_EXAMPLE_SCHEMA` selects the
+migration history schema when using a custom PostgreSQL search path. It defaults
+to `public`.
 
 `SYMMETRIA_TEST_DATABASE_URL=... bun run test:examples` verifies these commands
 in an isolated schema and temporary migration directory, including repeated

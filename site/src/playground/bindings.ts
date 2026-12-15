@@ -4,7 +4,7 @@ import { reveal } from "./trace";
 // to their current buttons and disappears with the previous query.
 export function linkParameters(panels: HTMLElement) {
   const binding = (target: EventTarget | null) =>
-    target instanceof Element
+    target instanceof Element && panels.contains(target)
       ? target.closest<HTMLButtonElement>("[data-bind]")
       : null;
   const pinned = () => panels.querySelector('[data-bind][aria-pressed="true"]');

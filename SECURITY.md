@@ -7,23 +7,32 @@ receives security fixes.
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem. Use GitHub's private
-vulnerability reporting on the repository ("Security" → "Report a
-vulnerability") or email the maintainer listed in `package.json`. Include the
-affected package and version, a minimal reproduction and the impact you expect.
+Report security problems privately through
+[GitHub Security](https://github.com/nokturnal3301/symmetria/security/advisories/new)
+or [email the maintainer](mailto:demidoff.mikhail@gmail.com). Please keep
+details out of public issues and pull requests.
+
+Include the affected package and version, runtime, PostgreSQL version and
+adapter, a minimal reproduction with sample data, and what someone could read or
+change. Remove connection strings, profiler tokens and real parameter values
+from logs and screenshots.
 
 You will get an acknowledgement within a few days. Confirmed problems are fixed
-in a patch release and described in the changelog once the fix is published.
+in a patch release and described in the [changelog](CHANGELOG.md) once the fix
+is published.
 
 ## Scope notes
 
-- The runtime binds every value as a query parameter and quotes identifiers. Raw
-  `sql` template literals embed only the template's literal text; values
-  interpolated into them are parameters as well.
+- The runtime quotes identifiers and binds ordinary query inputs as parameters.
+  In a [tagged SQL template](docs/reference.md#raw-sql-expressions), scalar
+  values become parameters. Column handles and SQL expressions become SQL. Keep
+  the template text under application control. Fixed limits and offsets are
+  validated integers that can appear directly in the SQL.
 - The profiler HTTP listener binds to loopback only, checks `Host`, `Origin` and
   `Sec-Fetch-Site`, and requires the per-server token for every request. It
   still exposes SQL text and bound parameters to anything that holds the token,
   so treat the token like a credential and keep the listener out of production
   builds.
-- Migration `verify` creates and drops databases on the server given by
-  `--verify-url`; never point it at an application database.
+- Migration [verification](docs/reference.md#disposable-database-verification)
+  creates and drops databases on the server given by `--verify-url`. Use a
+  dedicated test server and a verification role with `CREATEDB`.

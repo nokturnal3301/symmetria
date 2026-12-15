@@ -9,7 +9,9 @@ Run: `2026-12-13T00-16-47-003Z-f36372bf`. All numbers are recomputed from this r
 
 ## Common operations
 
-Median sequential p50 across passes, **ms/op; lower is better**. INSERT 500 uses ms/batch. Includes build, bind, execute and decode.
+Each cell shows the typical time in **milliseconds** for one operation at a time. Lower is faster. The clock includes building the query, binding parameters, running the SQL and decoding the result. INSERT 500 measures the entire batch.
+
+Read down a column to compare the same work. Point looks up a user by ID. List + JOIN reads 20 posts with their authors. Nested keyset reads 50 users after a given ID, with up to three posts each and their tags.
 
 | Adapter | Point | List + JOIN | Nested keyset | INSERT 1 | INSERT 500 | UPDATE |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -21,15 +23,15 @@ Median sequential p50 across passes, **ms/op; lower is better**. INSERT 500 uses
 | Prisma (join) | 0.040 | 0.121 | 2.184 | 0.760 | 21.063 | 0.735 |
 | Prisma (query) | 0.043 | 0.214 | 1.992 | 0.799 | 21.283 | 0.798 |
 
-A warm synthetic workload, with latency, throughput, SQL-plan sensitivity and client construction reported separately.
+Expand a scenario below for slower calls, operations per second and SQL statement counts. The prepared Symmetria variant runs only in the three OFFSET scenarios, so it has no row in this overview.
 
 ## Reading the results
 
-- **p50 [min–max]**: median of process p50s and their full range across passes, not a confidence interval.
-- **p95 / p99**: median process percentiles, omitted below 100 / 1000 samples in any pass. Bulk INSERT has 32 sequential samples per pass, so its tails are omitted.
-- **Throughput ×16**: completed application operations / actual wall time, including in-flight drain. Closed-loop load, not a fixed arrival-rate test.
-- **SQL/op** is measured sequentially. Prisma supports concurrent unique-lookup batching; throughput counts application operations, not SQL statements.
-- Adapter order changes between measurement passes. No passes or outliers are discarded. Identical raw operations outside nested queries provide an additional indication of noise.
+- **p50** is the middle time in a pass: half the samples took that long or less. The overview and detailed tables report the middle of the pass results. Brackets give the lowest and highest pass results, not a prediction for a future run.
+- **p95 and p99** show slower calls. In a pass, about 95 or 99 out of 100 samples finished within those times. We take the middle result across passes. A dash means a pass had fewer than 100 or 1,000 samples respectively. Each bulk insert pass has only 32 sequential batches.
+- **Concurrent ×16** counts completed operations per second with 16 workers. Each worker starts its next operation when the last one finishes. Timing includes the wait for the final operations to finish.
+- **SQL/op** counts SQL statements per application operation in the sequential test. Prisma can batch concurrent unique lookups, so one SQL statement can serve several calls.
+- Adapter order changes between passes. Every pass and sample is included. The two raw SQL variants use identical queries outside nested reads. Differences between them on those operations show how much timings can vary even for the same SQL.
 
 ## Environment
 

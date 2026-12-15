@@ -3,34 +3,25 @@
 [← Symmetria](../README.md) · [Core concepts](guide.md) ·
 [Advanced recipes](advanced.md) · [Runnable examples](../examples/README.md)
 
-For installation and a first query, start with
-[Get started](../README.md#get-started). For result shapes, relationships,
-nullability and bigint, read [Core concepts](guide.md).
+Start with [installation](../README.md#get-started) or
+[compile your first query](https://nokturnal3301.github.io/symmetria/first-query.html).
+Use the links below to jump within this file, or
+[search the reference by task](https://nokturnal3301.github.io/symmetria/reference.html).
 
-- [Schema and connection](#schema-and-connection)
-- [SELECT, JOINs and relations](#select)
-- [Shape-first queries](#shape-first-queries)
-- [Reusable projections](#reusable-projections) and
-  [enum mappings](#enum-mappings)
-- [Query inspector](#query-inspector), [live profiler](#live-request-profiler)
-  and [OpenTelemetry](#opentelemetry)
-- [Prepared queries](#prepared-queries)
-- [Writes](#insert-update-delete), [unique lookups](#unique-key-lookups) and
-  [nested inserts](#atomic-nested-inserts)
-- [CTEs and windows](#ctes-and-window-functions),
-  [aggregates and subqueries](#aggregates-and-subqueries)
-- [Nested relations](#nested-relations) and [value codecs](#values-and-drivers)
-- [Relation aggregates](#relation-aggregates) and [cursor pages](#cursor-pages)
-- [Arrays](#arrays) and [full-text search](#full-text-search)
-- [Vectors](#vectors-pgvector) and
-  [search by words and meaning](#search-by-words-and-meaning)
-- [better-auth](#better-auth)
-- [Scoped databases](#scoped-databases) and
-  [PostgreSQL adapters](#postgresql-adapters)
-- [Computed fields, enums and JSON](#computed-fields-enums-and-json)
-- [Indexes](#indexes),
-  [primary keys and checks](#primary-keys-and-check-constraints)
-- [Transactions](#transactions) and [migrations](#migrations)
+| Task                           | Sections                                                                                                                                                                                             |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connect to PostgreSQL          | [Schema](#schema-and-connection) · [Relations](#relations-one-maybe-many) · [SQL names](#sql-names) · [Scopes](#scoped-databases)                                                                    |
+| Define columns and constraints | [Computed fields](#computed-fields-enums-and-json) · [Enums](#enum-types) · [JSON](#read-and-filter-json) · [Indexes](#indexes) · [Keys and checks](#primary-keys-and-check-constraints)             |
+| Build a query                  | [SELECT](#select) · [Shapes](#shape-first-queries) · [JOINs](#local-joins) · [Reusable projections](#reusable-projections) · [Enum mappings](#enum-mappings) · [Prepared queries](#prepared-queries) |
+| Read related rows and pages    | [Nested results](#nested-relations) · [Lookups](#unique-key-lookups) · [Batches](#several-reads-in-one-statement) · [Cursor pages](#cursor-pages) · [Streaming](#streaming-rows)                     |
+| Change data                    | [Writes](#insert-update-delete) · [Upserts](#upsert-by-a-unique-key) · [Nested inserts](#atomic-nested-inserts) · [Transactions](#transactions)                                                      |
+| Calculate totals and ranks     | [Aggregates](#aggregates-and-subqueries) · [Relation aggregates](#relation-aggregates) · [CTEs and windows](#ctes-and-window-functions)                                                              |
+| Handle values and connections  | [Codecs](#values-and-drivers) · [Arrays](#arrays) · [Errors](#error-classes) · [Drivers](#postgresql-adapters) · [better-auth](#better-auth)                                                         |
+| Search                         | [Full text](#full-text-search) · [pgvector](#vectors-pgvector) · [Words and meaning](#search-by-words-and-meaning)                                                                                   |
+| Inspect a request              | [Inspector](#query-inspector) · [Profiler](#live-request-profiler) · [Index advice](#index-advice) · [OpenTelemetry](#opentelemetry)                                                                 |
+| Generate migrations            | [Setup](#migrations) · [CLI flags](#cli-flags) · [Rename hints](#renames-and-using-conversions) · [Lint](#lint-saved-sql) · [Drift](#detect-schema-drift)                                            |
+| Deploy migrations              | [Adopt](#adopting-an-existing-database) · [Plan](#preview-a-migration-plan) · [Verify](#disposable-database-verification) · [Recover](#online-ddl-and-recovery)                                      |
+| Work on Symmetria              | [Development](#development) · [License](#license)                                                                                                                                                    |
 
 ## Schema and connection
 
@@ -63,7 +54,11 @@ const users = table({
   posts: many,
   edited: many,
 });
-const tags = table({ id: int.auto, label: text.unique, posts: many });
+const tags = table({
+  id: int.auto,
+  label: text.unique,
+  posts: many,
+});
 
 const posts = table({
   id: int.auto,
@@ -86,8 +81,9 @@ export const db = createDatabase({
 Names come from object keys; camelCase maps to snake_case. Columns are non-null
 by default. `author: one(users.posts)` creates the `authorId` column, the
 `author` relationship of a post and the `posts` of a user; `tags: many(…)` is a
-many-to-many relation with its own junction table. The next section describes
-these declarations, and
+many-to-many relation with its own junction table.
+
+The next section describes these declarations, and
 [the one after it](#reference-modifiers-and-the-earlier-spelling) the modifiers
 of a reference and the spelling without slots.
 
@@ -108,7 +104,11 @@ const users = table({
   profile: one, // user.profile, at most one row
   comments: many.cascade, // deleting a user deletes their comments
 });
-const tags = table({ id: int.auto, label: text.unique, posts: many });
+const tags = table({
+  id: int.auto,
+  label: text.unique,
+  posts: many,
+});
 const posts = table({
   id: int.auto,
   title: text,
@@ -116,7 +116,10 @@ const posts = table({
   editor: maybe(users.edited), // editor_id, nullable
   tags: many(tags.posts), // many-to-many: post.tags and tag.posts
 });
-const profiles = table({ id: int.auto, user: one(users.profile) }); // unique
+const profiles = table({
+  id: int.auto,
+  user: one(users.profile), // unique
+});
 const comments = table({
   id: int.auto,
   post: one(posts), // no slot named: posts.comments
@@ -129,10 +132,11 @@ export const appSchema = schema({ users, tags, posts, profiles, comments });
 ```
 
 `one(users.posts)` is a required foreign key to `users`, `maybe(…)` an optional
-one; both create an index on the key, which `.noIndex` leaves out. `users.posts`
-is a property of the table, so the editor completes it, a mistyped slot is a
-type error on that line, and "go to definition" jumps to the other side. A slot
-is a name, not a column: the row of `users` has no `posts` field.
+one; both create an index on the key, which `.noIndex` leaves out.
+
+`users.posts` is a property of the table, so the editor completes it, a mistyped
+slot is a type error on that line, and "go to definition" jumps to the other
+side. A slot is a name, not a column: the row of `users` has no `posts` field.
 
 - A slot claimed by a key is the reverse relation under that name. `one` as a
   slot (`profile: one`) makes the key unique: a one-to-one.
@@ -160,24 +164,40 @@ is a name, not a column: the row of `users` has no `posts` field.
 junction table: `posts_tags` with `posts_id` and `tags_id` (the two relation
 names), both keys as the primary key, an index on the second, and rows that go
 when either side is deleted. It is a table of the schema, `db.postsTags`.
+
 `.with({ addedAt: timestamptz.now })` adds columns to it, `.named("post_tags")`
 sets its SQL name and `.restrict` makes a linked row undeletable instead. When
 the junction should be declared by itself, both tables carry a bare slot and
 `link()` joins them:
 
 ```ts
-const tags = table({ id: int.auto, label: text.unique, posts: many });
-const posts = table({ id: int.auto, title: text, tags: many });
-const postTags = link(posts.tags, tags.posts, { addedAt: timestamptz.now });
+const tags = table({
+  id: int.auto,
+  label: text.unique,
+  posts: many,
+});
+const posts = table({
+  id: int.auto,
+  title: text,
+  tags: many,
+});
+const postTags = link(posts.tags, tags.posts, {
+  addedAt: timestamptz.now,
+});
 
 // Named references instead of slots, as junction() takes them:
-const members = link({ person: people, team: teams });
+const members = link({
+  person: people,
+  team: teams,
+});
 ```
 
 `link()` is `junction()` whose references cascade unless they say otherwise;
-`junction()` keeps PostgreSQL's stricter default. Inside a `schema()` callback a
-table is a keyed link and has no slots to name, so a key is written `one(users)`
-or `maybe(users.inverse("edited"))` there; `symmetria pull` writes this form.
+`junction()` keeps PostgreSQL's stricter default.
+
+Inside a `schema()` callback a table is a keyed link and has no slots to name,
+so a key is written `one(users)` or `maybe(users.inverse("edited"))` there;
+`symmetria pull` writes this form.
 
 A many-to-many of a table with itself joins two slots of that table:
 
@@ -195,8 +215,10 @@ const follows = link(users.following, users.followers);
 Each key of the junction is named after the collection its user appears in:
 `followers_id` is the user who follows and `following_id` the user who is
 followed, so `user.following` and `user.followers` read the same rows from
-either end. Both keys point at `users`, so `users` gets no collection of the
-link rows themselves; read them through the junction table (`db.follows`).
+either end.
+
+Both keys point at `users`, so `users` gets no collection of the link rows
+themselves; read them through the junction table (`db.follows`).
 
 ### Reference modifiers and the earlier spelling
 
@@ -212,41 +234,78 @@ const posts = table({
   author: users.index,
   editor: users.nullable.inverse("edited"),
 });
-const postTags = junction({ post: posts, tag: tags });
+const postTags = junction({
+  post: posts,
+  tag: tags,
+});
 ```
 
 `author: users` creates `authorId` and the `author` relationship; `users.unique`
-represents 1:1. `junction({ post: posts, tag: tags })` declares a many-to-many
-link table: both foreign keys form its primary key and each side gains an M:N
-relation. The primary key already serves lookups by its first key (`post_id`),
-so `junction()` also creates an index on the second one (`post_tags_tag_id_idx`)
+represents a one-to-one relation. The `postTags` junction links posts and tags
+in both directions. Its two foreign keys form the primary key.
+
+The primary key already serves lookups by its first key (`post_id`), so
+`junction()` also creates an index on the second one (`post_tags_tag_id_idx`)
 for the other direction. `.inverse("edited")` resolves ambiguous reverse names.
 
 A reference targets the primary key and creates a `<key>_id` column by default.
-`users.by("email")` references a unique column instead (the foreign-key column
-takes that column's type, so `authorId` is a `string`), and
-`users.column("created_by")` names the SQL column while the TypeScript name
-stays `ownerId`; both combine with the other modifiers:
-`author: users.by("email").column("author_email").nullable.inverse("written")`.
+Suppose the users table has a unique email address. To store that address
+instead of the numeric ID, select the unique column and name the foreign key:
+
+```ts
+const writers = table({
+  id: int.auto,
+  email: text.unique,
+});
+const articles = table({
+  id: int.auto,
+  author: writers
+    .by("email")
+    .column("author_email")
+    .nullable.inverse("written"),
+});
+```
+
+The SQL column is `author_email`. In TypeScript the field is still `authorId`,
+but its type follows the email column. In this example the reference is
+optional, so the field is `string | null`.
+
 `by()` accepts the primary key or a column marked `.unique`; a unique index
 declared in `.indexes()` is not enough. Nested inserts `connect` such a
 reference by the referenced value (`author: { connect: "ada@example.com" }`) or
 by a key object.
 
-`self` refers to the table being declared, with the same modifiers as any other
-reference: `parent: self.nullable.onDelete.cascade.inverse("children")` adds a
-`parentId` column, a `parent` relation and, through `.inverse()`, a `children`
-collection. A self-reference has no automatic reverse relation; name it with
-`.inverse()` when you need one. `.onUpdate.cascade`, `.onUpdate.restrict` and
-`.onUpdate.noAction` set the foreign key's `ON UPDATE` action (the default is
-PostgreSQL's `NO ACTION`); databases created by Prisma use `.onUpdate.cascade`.
+**Reference the same table.** Use `self` with the same modifiers as any other
+reference:
 
-Every foreign key, a junction's included, is created `ON DELETE RESTRICT` unless
-the reference says otherwise: deleting a row that other rows still point to
-fails, and nothing is deleted or set to NULL on its own. `.onDelete.cascade`
-deletes the referencing rows with it, `.onDelete.setNull` (the column becomes
-nullable) clears the reference, and `.onDelete.noAction` is PostgreSQL's own
-default, which checks at the end of the statement instead of immediately.
+```ts
+import { self } from "symmetria";
+
+const folders = table({
+  id: int.auto,
+  parent: self.nullable.onDelete.cascade.inverse("children"),
+});
+```
+
+Each folder has a `parentId` field, a `parent` relation and a `children`
+collection. A root folder has no parent.
+
+A self-reference has no automatic reverse relation; name it with `.inverse()`
+when you need one.
+
+`.onUpdate.cascade`, `.onUpdate.restrict` and `.onUpdate.noAction` set the
+foreign key's `ON UPDATE` action (the default is PostgreSQL's `NO ACTION`);
+databases created by Prisma use `.onUpdate.cascade`.
+
+**What happens when you delete a parent?** The same rules apply to junction
+tables.
+
+| Delete action                | Effect on rows that still refer to the parent                                                         |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Restrict (Symmetria default) | PostgreSQL refuses the deletion immediately.                                                          |
+| `.onDelete.cascade`          | PostgreSQL deletes the referencing rows too. In the folder example this deletes the subtree.          |
+| `.onDelete.setNull`          | The reference becomes nullable. PostgreSQL clears it and keeps the rows.                              |
+| `.onDelete.noAction`         | PostgreSQL checks for remaining references at the end of the statement. This is PostgreSQL's default. |
 
 ### SQL names
 
@@ -276,10 +335,13 @@ await db.post((post) => ({
 ```
 
 `schema(definitions, { casing: "preserve" })` keeps keys as written: `createdAt`
-stays `createdAt` and `author` becomes `authorId`. `.named("User")` on a table
-and `.named("LEGACY_CODE")` on a column set any SQL name, under either casing;
-`users.column("ownerID")` does the same for a foreign-key column. Constraint and
-index names follow the SQL names (`User_pkey`, `User_email_key`,
+stays `createdAt` and `author` becomes `authorId`.
+
+`.named("User")` on a table and `.named("LEGACY_CODE")` on a column set any SQL
+name, under either casing; `users.column("ownerID")` does the same for a
+foreign-key column.
+
+Constraint and index names follow the SQL names (`User_pkey`, `User_email_key`,
 `Post_authorId_fkey`, `Post_authorId_idx`), which are also Prisma's. Queries,
 writes and migrations use the SQL names; shapes and results keep the keys. Two
 tables or two columns that end up with the same SQL name are rejected when the
@@ -288,8 +350,11 @@ schema is built.
 Derived names longer than PostgreSQL's 63-byte limit keep their first 50 bytes
 and end in a 12-character hash of the full name, for constraints, indexes
 (including `.indexes()` keys and automatic `.index` names) and checks alike, so
-long table and column names never need shortening. A name written out in full,
-such as a schema-level index name or `.named()`, is used as it is and must fit.
+long table and column names never need shortening.
+
+A name written out in full, such as a schema-level index name or `.named()`, is
+used as it is and must fit.
+
 A result key is a JavaScript name, not an SQL one: a key longer than 63 bytes
 (22 Japanese characters, for example) is selected under an alias made of its
 first bytes and a hash of the whole key, and comes back under the key itself, at
@@ -317,6 +382,7 @@ const products = table({
 `text`, `varchar` and text-like custom types accept it, before or after
 `.array`; other types throw. Indexes on the column use its collation, and a
 reference to the column creates its foreign-key column with the same one.
+
 Migrations create the column with it, and a changed collation becomes
 `ALTER COLUMN … TYPE text COLLATE "C"`, which rebuilds the indexes on the
 column. `drift` reports a column whose collation differs (`collation-mismatch`)
@@ -347,15 +413,18 @@ const posts = table({
 `post.author.name`, nested `post.mentions(...)`, aggregates such as
 `post.mentions.count()`, quantifiers and `innerJoin(post.author)` work as with
 foreign-key relations; the predicate becomes the `ON` clause and tenant scopes
-are added to it. A `.one()` relation is always optional (LEFT JOIN, `null` when
-nothing matches) because no key guarantees a match; `.inverse("reviewed")` adds
-a collection on the target table.
+are added to it.
+
+A `.one()` relation is always optional (LEFT JOIN, `null` when nothing matches)
+because no key guarantees a match; `.inverse("reviewed")` adds a collection on
+the target table.
 
 Nothing guarantees a single match either: two users may share a name. A `.one()`
 relation therefore resolves to the first matching row ordered by the target's
 primary key, among the rows the target's `$scope()` admits, in every form: paths
-(`post.author.name`), nested objects, join helpers, `count()` and quantifiers. A
-post is never repeated and a nested `post.author(...)` never fails with "more
+(`post.author.name`), nested objects, join helpers, `count()` and quantifiers.
+
+A post is never repeated and a nested `post.author(...)` never fails with "more
 than one row". The JOIN compares the key with a subquery
 (`ON "author"."id" = (SELECT … ORDER BY "id" LIMIT 1)`), which PostgreSQL runs
 once per source row; an index on the compared column (`users.name`) keeps it
@@ -364,34 +433,38 @@ fast.
 The inverse agrees with it: `user.reviewed` lists a post only under the user the
 post resolves to, in the same forms and in write filters
 (`users.delete({ where: (user) => user.reviewed.some() })`), so a post is never
-counted under two users. A `.one()` relation to a table without a primary key
-throws when a query uses it or its inverse, because there is no stable "first";
-declare a primary key or use `.many()`. The relation adds no column, no
-constraint and nothing to migrations, drift or `pull`; it cannot be written
-through nested inserts.
+counted under two users.
 
-`to()` accepts a standalone table, a thunk, a plain column record or a keyed
-link
-(`posts: ({ users }) => table({...}).relations((post, { to }) => ({ author: to(users).one(...) }))`);
-keyed links carry no column types, so their target columns are loosely typed.
+A `.one()` relation to a table without a primary key throws when a query uses it
+or its inverse, because there is no stable "first"; declare a primary key or use
+`.many()`. The relation adds no column, no constraint and nothing to migrations,
+drift or `pull`; it cannot be written through nested inserts.
+
+`to()` accepts a standalone table, a function returning a table, a plain column
+record or a keyed link. For example, inside a `posts: ({ users }) => …` schema
+callback, pass `users` to `to()`.
+
+Keyed links carry no column types, so their target columns are loosely typed.
 The callback runs again for every JOIN with the query's own aliases, so keep it
 free of side effects.
 
 `appSchema` is an offline, reusable registry.
 `createDatabase({ schema, driver })` binds it to a connection, reusing its
 resolved metadata, codecs and scopes without rerunning declaration callbacks.
+
 Pass pool options to `postgres({ url, max: 10 })`. Each returned database
 retains its own executor and transaction contexts. Closing it closes that
 driver's pool; handles sharing a driver also share its lifetime.
 
 Official drivers are maintained and versioned with the `symmetria` package:
 import `postgres` from `symmetria/bun` for Bun.SQL or `symmetria/pg` for
-node-postgres. `symmetria/driver` aliases the `pg` adapter. Schemas and query
-APIs, including `createDatabase`, come from `symmetria`.
+node-postgres.
 
-Keyed callbacks also work:
-`posts: ({ users }) => table({ author: users, ... })`. Use them for cycles or to
-distinguish reference targets with identical structural types. Branded PKs also
+`symmetria/driver` aliases the `pg` adapter. Schemas and query APIs, including
+`createDatabase`, come from `symmetria`.
+
+Use [keyed callbacks](#import-tables-with-pull) for cycles or to distinguish
+reference targets with identical structural types. Branded primary keys also
 distinguish otherwise identical table declarations. An imported table must be
 included in the final registry; one declaration reused under several keys needs
 a keyed reference to identify the intended target.
@@ -399,22 +472,34 @@ a keyed reference to identify the intended target.
 Schema declaration creates metadata and query builders. Apply
 [migrations](#migrations) to create the database tables;
 [`examples`](../examples/README.md) generates its migrations into
-`.symmetria-examples/` and includes an idempotent seed. `int.auto` and
-`bigint.auto` are `GENERATED ALWAYS AS IDENTITY`; generated identities are
-omitted from writes. `int.auto.byDefault` is `GENERATED BY DEFAULT AS IDENTITY`:
-the database still numbers new rows, but an insert may also give its own id, as
-with `serial` (useful while another application, such as a Prisma client, still
-writes explicit ids). `smallint`, `real`, `doublePrecision`, `date`, `time`,
-`interval`, `bytea` and `inet` are first-class builders (see
-[Values and drivers](#values-and-drivers)). `numeric` and `varchar` work bare
-(`price: numeric`, `code: varchar`) or with arguments (`numeric(10, 2)`,
-`varchar(255)`). Passing a builder such as `jsonb` without calling it, a thunk
-that returns a column, or a non-column value is reported with the table and
-column name and a hint. `Infer<typeof db.users>` is the row type,
-`InferInsert<typeof db.users>` the insert input, `InferUpdate<typeof db.users>`
-the `update()` input and `InferShape<typeof card>` the row of a reusable shape
-or a built query; all four also accept standalone `table()` handles. `uuid.v4`
-works on PostgreSQL 14; `uuid.v7` needs PostgreSQL 18+.
+`.symmetria-examples/` and includes an idempotent seed.
+
+`int.auto` and `bigint.auto` are `GENERATED ALWAYS AS IDENTITY`; generated
+identities are omitted from writes.
+
+`int.auto.byDefault` is `GENERATED BY DEFAULT AS IDENTITY`: the database still
+numbers new rows, but an insert may also give its own id, as with `serial`
+(useful while another application, such as a Prisma client, still writes
+explicit ids).
+
+For small integers, floating-point numbers, dates, times, intervals, bytes and
+network addresses, see [Values and drivers](#values-and-drivers). `uuid.v4`
+works on PostgreSQL 14; `uuid.v7` needs PostgreSQL 18 or later.
+
+Use `numeric` and `varchar` on their own or specify limits, for example
+`numeric(10, 2)` and `varchar(255)`. Other builders such as `jsonb()` require a
+call. If you pass the function itself, a function returning a column or another
+invalid value, the error names the table and column and suggests a fix.
+
+**Infer a TypeScript type** from a table or query. All four helpers also accept
+standalone table handles.
+
+| Type                           | What it describes                                     |
+| ------------------------------ | ----------------------------------------------------- |
+| `Infer<typeof db.users>`       | A row read from the table.                            |
+| `InferInsert<typeof db.users>` | Values you can insert.                                |
+| `InferUpdate<typeof db.users>` | Changes you can pass to an update.                    |
+| `InferShape<typeof card>`      | One result of a reusable projection or a built query. |
 
 ## SELECT
 
@@ -430,23 +515,28 @@ await db.users.find({ name: "Ada" }); // by a unique key
 ```
 
 `get()` reads one row by its key and rejects with `NotFoundError` when there is
-none; `find()` resolves to `null` instead. The key is the primary key's value,
-or an object naming the columns of the primary key or of one unique key:
-`get({ name: "Ada" })` for the table above, or
+none; `find()` resolves to `null` instead.
+
+The key is the primary key's value, or an object naming the columns of the
+primary key or of one unique key: `get({ name: "Ada" })` for the table above, or
 `find({ tenant: "team", handle: "ada" })` for a unique index over two columns.
+
 Both take a shape as a second argument and reject (rather than throw) for a
 malformed key or an object that is not a key of the table.
 
 `get(42)` is `byId(42).one()` and `find(42)` is `byId(42).maybeOne()`; the
 longer form is a query like any other, for a lock, a write or another terminal.
+
 `one()` throws when there is no row or more than one, `maybeOne()` when there is
 more than one. The error names the source and carries `code`:
 `SYMMETRIA_RECORD_NOT_FOUND` for no row, `SYMMETRIA_TOO_MANY_ROWS` for several.
 
 `byId()` starts a query on a table's primary key and selects all its columns,
 including computed fields. It accepts the key's value type, including branded
-values and prepared parameters. A key named `code` works the same way as `id`;
-composite keys take an object with all key fields, for example
+values and prepared parameters.
+
+A key named `code` works the same way as `id`; composite keys take an object
+with all key fields, for example
 `memberships.byId({ tenantId: 1, userId: 42 })`. Keyless tables have no typed
 `byId()`. It composes with shape callbacks and terminal query methods.
 
@@ -483,9 +573,11 @@ Queries are immutable and thenable: `await query` runs it, as does `.execute()`.
 `join(reference)` chooses INNER for required forward FKs, and LEFT for nullable
 FKs, reverse relations and junction relations. LEFT propagates through optional
 ancestors. `innerJoin(reference)` and `leftJoin(reference)` set the kind
-explicitly. Relations and direct FK columns infer the target and ON condition.
-Repeated sources receive automatic aliases; `.as("reviewer")` assigns an
-explicit name. Ordinary JOINs retain SQL row multiplication.
+explicitly.
+
+Relations and direct FK columns infer the target and ON condition. Repeated
+sources receive automatic aliases; `.as("reviewer")` assigns an explicit name.
+Ordinary JOINs retain SQL row multiplication.
 
 `one()` requires exactly one result; `maybeOne()` allows zero or one and
 resolves to `null` when nothing matches. Both reject multiple results, fetching
@@ -509,19 +601,46 @@ db.posts((post, { innerJoin, join }) => {
 });
 ```
 
-Also supported: `crossJoin`, `distinct`, `groupBy`, `having`, `offset`,
-`ascending.nullsLast`, `is` / `isNot` (equality; `is(null)` compiles to
-`IS NULL`), ordering comparisons, `in` / `notIn` (lists longer than 1,000 values
-bind one array parameter on PostgreSQL: `= ANY($1::type[])`, or an untyped
-`= ANY($1)` that PostgreSQL types from the column, as an enum needs; a list of
-expressions binds one value each, and a statement over 65,535 values is refused
-with a `QueryError` before it is sent; a `null` in the list is rejected where
-the query is built, because SQL's `NOT IN (…, NULL)` matches no row: combine the
-list with `is(null)` or `isNot(null)`), `between`, `like` / `ilike`,
-`isDistinctFrom`, and `and` / `or` / `not`. On an enum, uuid, date, time,
-interval or inet column, `like`, `ilike` and full-text search read the value as
-text, as PostgreSQL prints it (`day.like("2024-%")`), and a comparison with a
-text column compares it as text.
+Use [local JOINs](#local-joins) to combine sources, including a `crossJoin` for
+every pair of rows. [Query options](#query-options) control grouping,
+duplicates, ordering and pagination.
+
+| To filter by                     | Use                                                                   |
+| -------------------------------- | --------------------------------------------------------------------- |
+| Equality or inequality           | `is` or `isNot`. Passing null generates a NULL check.                 |
+| A difference that includes nulls | `isDistinctFrom`                                                      |
+| A range                          | An ordering comparison or `between` for inclusive bounds              |
+| A list of values                 | `in` or `notIn`                                                       |
+| A text pattern                   | `like` or its case-insensitive counterpart `ilike`                    |
+| Several conditions               | [Combine conditions](#combine-conditions) with `and`, `or` and `not`. |
+
+**Check null separately.** SQL's `NOT IN (…, NULL)` never matches a row, so
+Symmetria rejects a null list element when you build the query. For example, to
+include unassigned posts as well as posts edited by two people:
+
+```ts
+import { or } from "symmetria";
+
+db.posts({
+  where: ({ editorId }) => or(editorId.in([7, 9]), editorId.is(null)),
+});
+```
+
+<details>
+<summary>How PostgreSQL receives long lists</summary>
+
+For more than 1,000 literal values, Symmetria binds one array parameter. The
+comparison uses `= ANY($1::type[])`. For types such as enums, PostgreSQL infers
+the array type from the column instead, using `= ANY($1)`.
+
+A list of expressions still binds each value separately. If the statement needs
+more than 65,535 parameters, Symmetria raises a `QueryError` before sending it.
+
+</details>
+
+On an enum, uuid, date, time, interval or inet column, `like`, `ilike` and
+full-text search read the value as text, as PostgreSQL prints it
+(`day.like("2024-%")`), and a comparison with a text column compares it as text.
 
 ### Shape-first queries
 
@@ -577,9 +696,9 @@ nullability.
 | `distinct`              | Boolean; replaces the DISTINCT flag when supplied                                    |
 | `forUpdate`, `forShare` | `true` or `{ of?, noWait?, skipLocked? }`; `false`/`undefined` omit the request      |
 
-`where` also takes an object of equalities, and `orderBy` an object of
-directions, `"asc"` or `"desc"` (`"ascending"` and `"descending"` mean the same,
-as `id.asc` and `id.desc` are short for `id.ascending` and `id.descending`):
+Use an object for simple equality filters or sort directions. Both the short and
+long names work: `asc` means `ascending` and `desc` means `descending`,
+including on columns such as `id.asc`.
 
 ```ts
 await db.posts({ where: { state: "published", editorId: null } });
@@ -590,19 +709,22 @@ db.users((user) => ({ name: user.name, written: user.posts.count() }), {
 
 Every key of a `where` object is a column of the source and must equal its
 value; `null` is `IS NULL` and an `undefined` value leaves the key out, so
-optional request fields can be passed through. It is the same SQL as
-`[state.is("published"), editorId.is(null)]`; lists, ranges and relation paths
-stay in the callback form. An `orderBy` key is a selected field or, failing
-that, a column of the source. Column names are completed and checked by the
-types; a selected field's name is checked when the query is built.
+optional request fields can be passed through.
+
+It is the same SQL as `[state.is("published"), editorId.is(null)]`; lists,
+ranges and relation paths stay in the callback form. An `orderBy` key is a
+selected field or, failing that, a column of the source. Column names are
+completed and checked by the types; a selected field's name is checked when the
+query is built.
 
 A query that is given options and no fields reads the source's own columns,
 computed fields included: `await db.users({ where: { active: true } })`. A CTE
 or a derived table reads the fields it was built with the same way,
-`await ranked({ where: (post) => post.position.atMost(3) })`. A bare table is
-not such a query (`await db.users` reads nothing and is refused when awaited),
-and neither is a grouped source. Inside a shape, the tools carry the same
-columns as `row`, for "everything plus":
+`await ranked({ where: (post) => post.position.atMost(3) })`.
+
+A bare table is not such a query (`await db.users` reads nothing and is refused
+when awaited), and neither is a grouped source. Inside a shape, the tools carry
+the same columns as `row`, for "everything plus":
 
 ```ts
 db.posts((post, { row }) => ({ ...row, author: post.author.name }));
@@ -610,10 +732,11 @@ db.posts((post, { row }) => ({ ...row, author: post.author.name }));
 
 Every option accepts the listed value or a synchronous
 `(source, tools) => value` callback. Callbacks receive the projection's full
-source and SQL tools, including columns that are not selected. `undefined`
-values are ignored. Empty predicate arrays add no restriction; unknown option
-names are rejected. The exported `QueryOptions<Source, Tools, Selected>` type
-can describe shared options.
+source and SQL tools, including columns that are not selected.
+
+`undefined` values are ignored. Empty predicate arrays add no restriction;
+unknown option names are rejected. The exported
+`QueryOptions<Source, Tools, Selected>` type can describe shared options.
 
 #### Sort and group by selected fields
 
@@ -646,34 +769,46 @@ db.posts(
 A selected field is the same expression as in the projection, not a reference to
 its alias: the SQL repeats the expression as the same text with the same
 parameters, which PostgreSQL requires in a grouped or `distinct` query and which
-lets it compute an expression that is selected and ordered by once. Only fields
-that are one value are offered: a nested object, a nested collection or a
-relation selected with a shape is a type error, and an error when the query is
-built for untyped code. `where` receives no selected fields, because a WHERE
-runs before aggregates and window functions exist; filter on source columns
-there and on aggregates in `having`. The fields also reach a relation's own
-options (`user.posts(shape, { orderBy })`), reusable shapes, prepared queries,
-and options added later to a selected query
+lets it compute an expression that is selected and ordered by once.
+
+Only fields that are one value are offered: a nested object, a nested collection
+or a relation selected with a shape is a type error, and an error when the query
+is built for untyped code.
+
+`where` receives no selected fields, because a WHERE runs before aggregates and
+window functions exist; filter on source columns there and on aggregates in
+`having`.
+
+The fields also reach a relation's own options
+(`user.posts(shape, { orderBy })`), reusable shapes, prepared queries, and
+options added later to a selected query
 (`feed({ orderBy: (post, { selected }) => … })`), where they are the selection
-the query already has. `page()` accepts a selected field in `orderBy` under its
-usual rule: an expression over the root table's columns, next to the primary
-key; an aggregate over a relation is not one.
+the query already has.
+
+`page()` accepts a selected field in `orderBy` under its usual rule: an
+expression over the root table's columns, next to the primary key; an aggregate
+over a relation is not one.
 
 #### Compose filters and limits
 
-A projection holds fields only; a `$`-prefixed key in it is rejected. Option
-callbacks run after the projection on the same source, so they can reach the
-JOINs it made: relation paths such as `post.author.name` reuse the JOIN of
-`innerJoin(post.authorId)`, `innerJoin(source)` without an ON callback returns
-the JOIN of a source the projection joined once, and `join`, `innerJoin` or
-`leftJoin` of a relation returns the JOIN of that relation and kind the
-projection made (in the projection itself, each call is a JOIN of its own). A
-source or relation joined several times is addressed through its explicit alias,
-for example `innerJoin(user.posts.as("first"))`; without one, such a call is
-refused. A `crossJoin` of a relation is a JOIN of its own: a path through the
-relation still reads the row's own related row. Filters, ordering and grouping
-append across calls; LIMIT/OFFSET and DISTINCT replace previous values when
-supplied.
+A projection holds fields only; a `$`-prefixed key in it is rejected.
+
+Each JOIN call in a projection creates a separate JOIN. Option callbacks run
+after the projection, so they can reuse its JOINs:
+
+- **Follow a path.** `post.author.name` uses the JOIN created by
+  `innerJoin(post.authorId)`.
+- **Refer to a source.** Calling `innerJoin(source)` without an ON callback
+  finds the source if the projection joined it once.
+- **Refer to a relation.** Use the same relation and JOIN kind as the
+  projection, whether you used `join`, `innerJoin` or `leftJoin`.
+
+If you joined the same source or relation twice, specify the alias, for example
+`innerJoin(user.posts.as("first"))`. An ambiguous call fails.
+
+A `crossJoin` of a relation is a JOIN of its own: a path through the relation
+still reads the row's own related row. Filters, ordering and grouping append
+across calls; LIMIT/OFFSET and DISTINCT replace previous values when supplied.
 
 An options-only branch preserves the previous projection:
 
@@ -688,8 +823,10 @@ result structure; they do not imply SQL grouping.
 An options-only call also starts a reusable filtered source:
 `db.posts({ where: ({ state }) => state.is.published })` reads every column of
 the published posts when awaited, and calling it with a shape selects fields
-from them. Relations accept the same form; applying a limit or offset removes
-their `some` / `none` / `every` methods, as with inline pagination.
+from them.
+
+Relations accept the same form; applying a limit or offset removes their `some`
+/ `none` / `every` methods, as with inline pagination.
 
 Fixed numeric LIMIT/OFFSET counts compile as validated integer literals.
 Explicit prepared count parameters remain placeholders and are validated when
@@ -698,11 +835,13 @@ including generic plans.
 
 For row-lock controls, PostgreSQL emits the requested lock. Choose one lock mode
 and one of `noWait` / `skipLocked`. `of` names must identify sources in the
-query, including aliases introduced by local JOINs. PostgreSQL cannot lock the
-rows of the optional side of a LEFT JOIN, which a path such as
-`post.editor.name` adds by itself. Without `of`, a query that has a LEFT JOIN
-therefore locks what can be locked, its root table and the tables joined with
-INNER JOIN (`FOR UPDATE OF "posts"`); a query without one locks every table.
+query, including aliases introduced by local JOINs.
+
+PostgreSQL cannot lock the rows of the optional side of a LEFT JOIN, which a
+path such as `post.editor.name` adds by itself. Without `of`, a query that has a
+LEFT JOIN therefore locks what can be locked, its root table and the tables
+joined with INNER JOIN (`FOR UPDATE OF "posts"`); a query without one locks
+every table.
 
 #### Local JOINs
 
@@ -713,12 +852,15 @@ through optional ancestors. Both SQL and handle types reflect that choice.
 
 A relation or direct FK column supplies its ON condition from the schema.
 Explicit `innerJoin` and `leftJoin` also accept a table, alias, CTE or derived
-table with an ON callback receiving the joined source's columns. A query with
-its own fields or options is refused as a join source (`db.users({ where })`,
-`db.users.byId(1)`), since its filter, limit and fields would be lost in a JOIN
-of its table; select its fields and name it with `.as("active_users")` to join
-it as a derived table. `crossJoin(source)` also accepts a relationship or FK
-column to infer the target, but always produces a Cartesian product without ON:
+table with an ON callback receiving the joined source's columns.
+
+A query with its own fields or options is refused as a join source
+(`db.users({ where })`, `db.users.byId(1)`), since its filter, limit and fields
+would be lost in a JOIN of its table; select its fields and name it with
+`.as("active_users")` to join it as a derived table.
+
+`crossJoin(source)` also accepts a relationship or FK column to infer the
+target, but always produces a Cartesian product without ON:
 
 ```ts
 db.posts(
@@ -761,6 +903,7 @@ do not carry FK provenance and cannot infer a JOIN target.
 `innerJoin(user.posts)` multiplies rows as an ordinary SQL JOIN;
 `posts: user.posts(...)` builds a nested array. Filtered relation builders
 remain callable for nested results; JOIN helpers accept unfiltered references.
+
 Local helpers are valid during their own synchronous projection and option
 callbacks. Their handles belong to that query; duplicate explicit aliases and
 foreign bindings are rejected.
@@ -785,6 +928,7 @@ Definition stores the callback without evaluating it. Each use evaluates against
 the current row and its local JOIN tools, preserving nested relations, codecs
 and nullable to-one results. A projection belongs to its defining table and
 contains one or more ordinary fields; pass options when applying the projection.
+
 Projections do not capture a connection. A row-local projection (columns and
 scalar SQL tools only) also serves as a `returning()` selector for writes on the
 same table; see [INSERT, UPDATE, DELETE](#insert-update-delete).
@@ -825,14 +969,18 @@ db.posts((post) => ({
 ```
 
 `match` emits SQL CASE. Every enum member is required and extra keys are
-rejected. Branches accept scalar literals or compatible SQL expressions;
-expression branches must share a SQL storage type, and literal branches take it:
-next to `post.views` (a `bigint`) the literal `0` reads as `0n`, and the result
-is typed `bigint`. Literals alone must share one type (`"Draft"` and `1` are a
-type error). Bigint, Date and expression codecs survive aliases, CTEs and nested
-JSON. NULL inputs produce NULL; nullable branch values also remain nullable.
-Literal values remain bound parameters. Only finite enum columns expose
-`.match()`; ordinary `text` columns do not.
+rejected.
+
+Branches accept scalar literals or compatible SQL expressions; expression
+branches must share a SQL storage type, and literal branches take it: next to
+`post.views` (a `bigint`) the literal `0` reads as `0n`, and the result is typed
+`bigint`.
+
+Literals alone must share one type (`"Draft"` and `1` are a type error). Bigint,
+Date and expression codecs survive aliases, CTEs and nested JSON. NULL inputs
+produce NULL; nullable branch values also remain nullable. Literal values remain
+bound parameters. Only finite enum columns expose `.match()`; ordinary `text`
+columns do not.
 
 #### SQL expression helpers
 
@@ -928,6 +1076,7 @@ plugin.
 Compose queries by calling them again. Options-only calls preserve the selected
 fields; supplying ordinary fields replaces the projection. Filters, ordering and
 grouping append, while LIMIT/OFFSET replace their previous values when supplied.
+
 JOINs made by an earlier call stay, as its filters do: an `innerJoin` still
 restricts and multiplies the rows after its fields are replaced. A row lock
 asked for by an earlier call stays too; `forUpdate: false` adds none and takes
@@ -942,23 +1091,33 @@ const recent = titles({ orderBy: (post) => post.id.descending, limit: 10 });
 Each branch is immutable. Callbacks receive the root source directly (`post`);
 local JOINs are accessed through their handles inside the callback.
 
-The selected query retains `.as()`, `.cte()`, `.recursive()`, `.prepare()`,
-`.inspect()`, `.first()`, `.one()`, `.maybeOne()`, `.count()`, `.exists()`,
-`.page()` and `.pages()`. `count()` and `exists()` also work before a selection:
-`db.posts.count()`, `db.posts({ where }).exists()` and
-`db.users.byId(7).exists()`. Both methods use result rows: a report selecting
-`count(*)` has one row even for empty input, and selecting `unnest(tags)` counts
-the emitted tags. A limited, grouped or distinct source likewise counts its
-result rows, and one with `forUpdate`/`forShare` locks every row it selects (see
-[transactions](#transactions)). An object selection containing exactly one
-scalar expression supports `.scalar()` and column `.in(query)` /
-`.notIn(query)`. For example,
+After selecting fields you can still:
+
+- Name or reuse the query with `as`, `cte` or `recursive`.
+- [Prepare](#prepared-queries) or [inspect](#query-inspector) it.
+- Read a single row with `first`, `one` or `maybeOne`.
+- Count results, check for a match or [read pages](#cursor-pages) with `page`
+  and `pages`.
+
+`count()` and `exists()` also work before a selection: `db.posts.count()`,
+`db.posts({ where }).exists()` and `db.users.byId(7).exists()`. Both methods use
+result rows: a report selecting `count(*)` has one row even for empty input, and
+selecting `unnest(tags)` counts the emitted tags.
+
+A limited, grouped or distinct source likewise counts its result rows, and one
+with `forUpdate`/`forShare` locks every row it selects (see
+[transactions](#transactions)).
+
+An object selection containing exactly one scalar expression supports
+`.scalar()` and column `.in(query)` / `.notIn(query)`. For example,
 `db.posts((post) => ({ id: post.id }), { limit: 1 }).scalar()` is a typed
-nullable scalar subquery. `.in(query)` accepts a subquery over a nullable column
-of the same type; its NULLs never match, and, as in SQL, `.notIn(query)` matches
-no row when the subquery returns a NULL. Pagination and recursive CTEs keep
-their existing SQL restrictions. Write/transaction APIs remain methods on the
-callable table and database; SELECT controls describe the read plan.
+nullable scalar subquery.
+
+`.in(query)` accepts a subquery over a nullable column of the same type; its
+NULLs never match, and, as in SQL, `.notIn(query)` matches no row when the
+subquery returns a NULL. Pagination and recursive CTEs keep their existing SQL
+restrictions. Write/transaction APIs remain methods on the callable table and
+database; SELECT controls describe the read plan.
 
 See [`examples/shapes.ts`](../examples/shapes.ts) for reusable projections, enum
 mappings, relation aggregates, explicit JOINs and multi-CTE analytics.
@@ -989,9 +1148,10 @@ db.posts((post, { join }) => {
 Object keys replace `.as(...)`; nested objects compile to PostgreSQL JSON
 builders with codec-aware decoding, including lossless bigint. Terminal
 projections can use JSON; intermediate expressions and
-equality/grouping-sensitive queries retain JSONB. LEFT-joined objects retain
-their shape with nullable fields. Object projections also work in RETURNING,
-prepared queries and derived tables.
+equality/grouping-sensitive queries retain JSONB.
+
+LEFT-joined objects retain their shape with nullable fields. Object projections
+also work in RETURNING, prepared queries and derived tables.
 
 ### Follow relations directly
 
@@ -1006,10 +1166,12 @@ db.posts((post) => ({
 For a longer path, declare a `country` relation on `users` and select
 `post.author.country.name`. Each step adds a JOIN automatically. Required
 forward FKs use INNER; nullable FKs and reverse one-to-one relations use LEFT,
-including optional ancestors. The same path is reused across SELECT, WHERE,
-ORDER BY, GROUP BY and HAVING, and can reuse an existing explicit relation JOIN.
-Each query branch remains immutable. `.toSQL()` exposes every generated JOIN.
-Explicit JOIN `ON` callbacks reference columns of their declared table aliases.
+including optional ancestors.
+
+The same path is reused across SELECT, WHERE, ORDER BY, GROUP BY and HAVING, and
+can reuse an existing explicit relation JOIN. Each query branch remains
+immutable. `.toSQL()` exposes every generated JOIN. Explicit JOIN `ON` callbacks
+reference columns of their declared table aliases.
 
 To-many relations expose collection operations instead of scalar fields:
 
@@ -1033,10 +1195,12 @@ db.users((user) => ({
 
 Collections compile to correlated JSON aggregation in **one statement**, with
 LIMIT/OFFSET applied per parent. They can contain further relation collections,
-including many-to-many and self relations. Empty collections are `[]`; a to-one
-shape returns an object or `null`. Use `orderBy` for deterministic array
-ordering. Bigint, numeric, dates and custom codecs decode recursively.
-Parameters in filters and LIMIT/OFFSET work with `prepare()`.
+including many-to-many and self relations.
+
+Empty collections are `[]`; a to-one shape returns an object or `null`. Use
+`orderBy` for deterministic array ordering. Bigint, numeric, dates and custom
+codecs decode recursively. Parameters in filters and LIMIT/OFFSET work with
+`prepare()`.
 
 Method names (`count`, `exists`, `as`, etc.) belong to the relation API. If a
 related table has a column with such a name, access it inside its shape
@@ -1067,56 +1231,115 @@ db.users(
 );
 ```
 
-`some` uses EXISTS; `none` and `every` use NOT EXISTS. `some()` / `none()` also
-accept no predicate, and all three take a list of predicates joined by `AND`, as
-`where` does. For an empty relation, `some` is false and `none` / `every` are
-true. `every` treats SQL NULL as a failed predicate (`IS NOT TRUE`). Filters can
-nest and follow to-one paths. Quantifiers apply before LIMIT/OFFSET; paginated
-collections still support shape callbacks, aggregates and `.exists()`, with
-pagination included in their result.
+| Filter  | Which users qualify?                                            | User with no posts |
+| ------- | --------------------------------------------------------------- | ------------------ |
+| `some`  | At least one post matches.                                      | Excluded           |
+| `none`  | No post matches.                                                | Included           |
+| `every` | All posts match. A SQL NULL condition counts as a failed match. | Included           |
+
+Omit the condition from `some()` or `none()` to test whether any related rows
+exist. All three accept a list of conditions joined with AND. You can nest
+another relation filter or follow a path to one related row.
+
+PostgreSQL checks `some` with EXISTS. It checks `none` and `every` with NOT
+EXISTS, looking for a match or a counterexample respectively.
+
+These checks run before pagination. To test just the selected page, call
+`.exists()` on the paginated collection. Projections and aggregates on that
+collection also respect the page boundaries.
 
 ### Conditional filters and narrowing
 
+Suppose a search form has two optional fields: a title and a minimum view count.
+An empty title should leave the search open, but **zero is a valid minimum**.
+
 ```ts
-query({
+import { when } from "symmetria";
+
+const searchPosts = (title?: string, minViews?: number) =>
+  db.posts(({ title, views }) => ({ title, views }), {
+    where: (post) => [
+      title && post.title.ilike(`%${title}%`),
+      when(minViews, (n) => post.views.atLeast(n)),
+    ],
+  });
+```
+
+<!-- explore:filters -->
+
+| Call                     | Filter PostgreSQL receives                                      |
+| ------------------------ | --------------------------------------------------------------- |
+| `searchPosts("SQL", 10)` | Title contains “SQL”, ignoring case, and views are at least 10. |
+| `searchPosts("", 0)`     | Only the view count matters. It must be at least zero.          |
+| `searchPosts()`          | No filter. All posts qualify.                                   |
+
+**Use a guard** like `title && …` when an empty value should skip the filter.
+Condition lists ignore false, empty strings, zero (including bigint zero),
+`null` and `undefined`.
+
+**Use `when`** when the value itself matters. Only `null` and `undefined` skip
+the callback. An explicit check such as `minViews !== undefined` also keeps
+zero.
+
+#### Combine conditions
+
+A list in `where` requires every remaining condition to match. Use `or` for
+alternatives. Here a post qualifies if it is published and has either an editor
+or at least 100 views:
+
+```ts
+import { and, or } from "symmetria";
+
+const featured = db.posts({
   where: (post) =>
     and(
-      when(search, (search) => post.title.ilike(`%${search}%`)),
-      when(authorId, (authorId) => post.authorId.is(authorId)),
+      post.state.is.published,
+      or(post.editorId.isNot(null), post.views.atLeast(100)),
     ),
 });
+```
 
-db.posts((post, { whereNotNull }) => ({
-  editorId: whereNotNull(post.editorId), // number, not number | null
+You can also chain `.and()` and `.or()` on a condition. Successive calls of the
+same kind form one group. Group helpers, JOIN conditions, `having` and write
+filters skip the same empty entries as a read.
+
+An empty AND group matches every row. An empty OR group matches none.
+
+> **Before updating or deleting:** if every condition drops out, Symmetria
+> refuses the write. Returning `false` directly from a write callback is also an
+> error. See [whole-table writes](#whole-table-writes).
+
+#### Return only rows with an editor
+
+`whereNotNull` does two things: PostgreSQL excludes posts without an editor, and
+TypeScript knows every returned editor ID is a number.
+
+```ts
+const edited = db.posts((post, { whereNotNull }) => ({
+  editorId: whereNotNull(post.editorId),
 }));
 ```
 
-A predicate also chains: `views.above(10).and(state.is.published)` and `.or(…)`
-are `and(a, b)` and `or(a, b)`, a chain of the same kind stays one flat group,
-and falsy arguments are skipped the same way.
+#### Use a PostgreSQL operator
 
-Import `and` and `when` from `symmetria`. `when` skips only null/undefined;
-zero, false and empty strings are values. Empty AND is TRUE; empty OR is FALSE.
-Predicate lists in `where`, `having`, JOIN conditions, `and()`, `or()` and
-mutation `where()` skip falsy entries (`undefined`, `null`, `false`, `""`, `0`),
-which is every value `condition && predicate` can produce, so optional filters
-read `[q && title.ilike(q), minPrice !== undefined && price.atLeast(minPrice)]`
-without branching and type-check for `q: string | undefined`. An empty search
-string adds no filter; use `when()` or an explicit comparison when `0` or `""`
-is a real value. A read whose list filters down to nothing reads every row; an
-UPDATE or DELETE whose list does is refused, because `[userId && …]` without a
-user would otherwise write the whole table (see
-[INSERT, UPDATE, DELETE](#insert-update-delete)). A single `false` returned from
-a mutation callback is an error rather than "no filter". `whereNotNull()` adds a
-predicate and returns a narrowed expression.
+For a case-insensitive regular expression, use PostgreSQL's `~*` operator.
+Declare the result as boolean so Symmetria can use it as a condition:
 
-A condition Symmetria has no method for is written as SQL:
-``sql<boolean>`${post.title} ~* ${pattern}` `` is accepted wherever a predicate
-is (`where`, `having`, a predicate list, `and()`, `or()`, `not()`, a JOIN's
-condition, a mutation's `where()`, a scope) and has `.and()` and `.or()` itself.
-It compiles to `(…) = (TRUE)`, which PostgreSQL folds away while planning. The
-template must be typed as boolean; an untyped `` sql`…` `` is not a condition
-for the compiler.
+```ts
+import { sql } from "symmetria";
+
+const pattern = "^SQL";
+const matching = db.posts({
+  where: (post) => sql<boolean>`${post.title} ~* ${pattern}`,
+});
+```
+
+The pattern is a bound parameter. The expression works anywhere a condition
+does, including joins, scopes and writes. You can combine or negate it like any
+other condition.
+
+An untyped template isn't a condition. The boolean form compiles to
+`(…) = (TRUE)`, which PostgreSQL simplifies while planning.
 
 ### Several reads in one statement
 
@@ -1142,36 +1365,42 @@ const page = await db.$batch((db) => ({
 `$batch()` sends the reads its callback starts as one SQL statement: each read
 is a JSON subquery of a single `SELECT`, the way a nested query in a projection
 is rendered. That is one round trip on either driver and one snapshot of the
-data, so a list and its total cannot disagree. It also works inside
-`$transaction`, where separate reads would otherwise run one after another, and
-under `$scope()`. Every read keeps its own type and result: queries, `get()`,
-`find()`, `one()`, `first()`, `count()`, `exists()`, `aggregate()` and `page()`.
+data, so a list and its total cannot disagree.
+
+It also works inside `$transaction`, where separate reads would otherwise run
+one after another, and under `$scope()`.
+
+Each read keeps its result type. You can mix lists, single-row lookups, counts,
+existence checks, aggregates and cursor pages in the same batch.
 
 The callback is synchronous and returns the reads at once, as an array or an
 object; other values pass through. Like the reads, the batch starts when it is
 awaited, and the callback runs then; the reads the callback makes join it when
 they are made, also when the callback wraps them in `Promise.all()` or an async
-helper. A read that cannot run by itself (a malformed key, no row for `get()`)
-fails alone. A statement PostgreSQL rejects fails every read in it.
+helper.
+
+A read that cannot run by itself (a malformed key, no row for `get()`) fails
+alone. A statement PostgreSQL rejects fails every read in it.
 
 A callback that throws, or that does not return its reads at once, rejects the
 batch with that error and nothing is sent. The reads it had made fail with the
 same error: one nobody holds is not reported as an unhandled rejection, and one
 that other code kept fails when that code awaits it, as a read of a failed
-statement does. A promise the callback itself made from a read (`Promise.all()`,
-`.then()`, an async helper) and did not return fails like any promise nobody
-handles, so return such promises or handle their failure.
+statement does.
 
-Writes, row locks (also `count()`, `exists()` and `aggregate()` of a source with
-`forUpdate`/`forShare`), streams and transactions are not reads and are refused
-on the batch's handle. Its types leave out a table's `insert`, `upsert`,
-`update`, `delete` and `search` and the database's `$transaction`; a lookup's
-`update()` and `delete()`, row locks and streams are refused when they run. A
-table search is not part of the one statement either. Reads that each define a
-CTE of the same name, as a helper called once per read does, stay in the one
-statement: an identical CTE is defined once and shared, a different one gets its
-own name in the statement (`ranked_2`), while each read still names it as it
-did.
+A promise the callback itself made from a read (`Promise.all()`, `.then()`, an
+async helper) and did not return fails like any promise nobody handles, so
+return such promises or handle their failure.
+
+**Batches are read-only.** TypeScript leaves table writes, table search and
+transactions off the batch handle. At execution time, Symmetria also rejects
+writes through a lookup, streams and row locks. Counting, checking for a match
+or aggregating a locked source still requests locks.
+
+**Shared queries.** Reads that each define a CTE of the same name, as a helper
+called once per read does, stay in the one statement: an identical CTE is
+defined once and shared, a different one gets its own name in the statement
+(`ranked_2`), while each read still names it as it did.
 
 Beyond 1,000 reads or 65,535 bound values the batch becomes several statements,
 sent in order. Each of them then reads its own snapshot outside a transaction,
@@ -1218,15 +1447,19 @@ for await (const page of pageQuery.pages({ size: 500 })) {
 
 Instead of skipping rows with `OFFSET`, PostgreSQL compares the ordering keys
 with the last row of the previous page. Symmetria requests one extra row to tell
-whether another page exists. ORDER BY must use root columns, computed fields or
-raw SQL over root columns, and include a full PK or a non-null unique column.
-Both directions and NULLS FIRST/LAST work; ordering keys can be omitted from the
-projection. Cursor values preserve PostgreSQL timestamp microseconds, array
-bounds and storage precision. Long text sort keys produce proportionally long
-cursors. Cursors are checked against the query, its parameters (including
-distinct `NaN`, `Infinity` and `-Infinity` filters), ordering and the value
-formats of the ordering columns; expressions are treated as nullable. Use
-`sql.of(column)` to declare the storage type of raw expressions. Pages cover
+whether another page exists.
+
+ORDER BY must use root columns, computed fields or raw SQL over root columns,
+and include a full PK or a non-null unique column. Both directions and NULLS
+FIRST/LAST work; ordering keys can be omitted from the projection. Cursor values
+preserve PostgreSQL timestamp microseconds, array bounds and storage precision.
+
+Long text sort keys produce proportionally long cursors. Cursors are checked
+against the query, its parameters (including distinct `NaN`, `Infinity` and
+`-Infinity` filters), ordering and the value formats of the ordering columns;
+expressions are treated as nullable.
+
+Use `sql.of(column)` to declare the storage type of raw expressions. Pages cover
 root-table queries without joins, grouping, DISTINCT, LIMIT or OFFSET.
 
 Every page carries `nextCursor` and `previousCursor`: pass `after` to move
@@ -1237,13 +1470,17 @@ that finds no rows cannot name a next cursor, so keep the cursor you came from.
 A cursor is not encrypted or signed: it carries the text of the row's ordering
 values (also of ordering columns the projection leaves out) and a hash of the
 query, so do not order a client-visible page by a column the client must not
-see. A damaged or made-up cursor is refused with
+see.
+
+A damaged or made-up cursor is refused with
 `invalid page cursor or cursor from another query` before any SQL is sent, also
 when a value has the right form but no type of its column's family could hold
-it: an integer beyond `bigint`, February 31. A value that only its own column
-cannot hold (`40000` for a `smallint`), or an enum label the schema does not
-declare, is PostgreSQL's error: the database may be a migration ahead of a
-running process, with the column already widened or the label already added.
+it: an integer beyond `bigint`, February 31.
+
+A value that only its own column cannot hold (`40000` for a `smallint`), or an
+enum label the schema does not declare, is PostgreSQL's error: the database may
+be a migration ahead of a running process, with the column already widened or
+the label already added.
 
 With `forUpdate` or `forShare` a page is read from the table itself and locks
 its rows and the one extra row it fetches. PostgreSQL refuses a row lock beside
@@ -1251,10 +1488,12 @@ a window function or a set-returning function in the projection.
 
 Without a row lock, a page over a projection that holds raw SQL is read through
 a derived table, so that raw SQL which returns several rows or ranks them sees
-every filtered row. PostgreSQL folds that table away for ordinary expressions,
-which cost nothing extra. Raw SQL it cannot inline (a volatile function such as
-`random()`, a set-returning function such as `unnest()`) makes every page read
-all the filtered rows.
+every filtered row.
+
+PostgreSQL folds that table away for ordinary expressions, which cost nothing
+extra. Raw SQL it cannot inline (a volatile function such as `random()`, a
+set-returning function such as `unnest()`) makes every page read all the
+filtered rows.
 
 ### Streaming rows
 
@@ -1274,25 +1513,30 @@ for await (const row of exportPosts.stream({ size: 1000 })) {
 `stream()` runs any SELECT through a PostgreSQL server-side cursor: it reserves
 a connection, declares a `NO SCROLL` cursor, fetches `size` rows at a time
 (default 1000) and closes the cursor when iteration ends, including on an early
-`break` or an error. Memory stays flat regardless of the result size. Inside
-`$transaction` the stream uses the transaction's connection and sees its
-uncommitted writes; the transaction stays usable between rows, and a stream
-still open when the callback returns rolls the transaction back.
+`break` or an error.
+
+Memory stays flat regardless of the result size. Inside `$transaction` the
+stream uses the transaction's connection and sees its uncommitted writes; the
+transaction stays usable between rows, and a stream still open when the callback
+returns rolls the transaction back.
 
 Such a stream then stops: reading on fails with "the transaction of this stream
 ended while the stream was open and was rolled back", also for rows it had
-fetched before, and a `break` there just ends the loop. Inside one of the
-transaction's savepoints, reading on a stream of the transaction itself is
-refused like any query through the parent ("await the nested transaction before
-using its parent context"); breaking out of it there ends the loop, and its
-cursor is closed when the savepoint ends.
+fetched before, and a `break` there just ends the loop.
+
+Inside one of the transaction's savepoints, reading on a stream of the
+transaction itself is refused like any query through the parent ("await the
+nested transaction before using its parent context"); breaking out of it there
+ends the loop, and its cursor is closed when the savepoint ends.
 
 `$close()` and `driver.close()` do not wait for a stream: they refuse new work
 at once (also a stream started after the call), end the open streams'
 transactions, and a loop that reads on fails with "the database was closed while
-this stream was open". Unlike `pages()`, no ordering key is required, but the
-reserved connection is held until the loop finishes, so do not keep a stream
-open while waiting on unrelated work.
+this stream was open".
+
+Unlike `pages()`, no ordering key is required, but the reserved connection is
+held until the loop finishes, so do not keep a stream open while waiting on
+unrelated work.
 
 #### Queries inside a stream
 
@@ -1300,49 +1544,64 @@ Outside a transaction the loop holds one of the pool's connections. A query the
 loop body sends through the database asks the pool for another, and when the
 loop and the transactions or loops around it hold all of them (with `max: 1`,
 the loop alone), it is refused at once ("…from inside a stream() loop that holds
-the only one, and would wait forever"). That holds whether the loop awaits the
-query or only starts it, to await after the loop: when the query is called, the
-library cannot tell the two apart, and one the loop waits for would never get a
-connection. Start such queries after the loop, raise `max`, or stream inside a
+the only one, and would wait forever").
+
+That holds whether the loop awaits the query or only starts it, to await after
+the loop: when the query is called, the library cannot tell the two apart, and
+one the loop waits for would never get a connection.
+
+Start such queries after the loop, raise `max`, or stream inside a
 `$transaction` and query through the transaction, whose statements run on the
 stream's connection between fetches.
 
 Only a `for await` loop's body is known to read the stream. Rows can also be
 read where the library cannot see it: through `ReadableStream.from()`, Node's
-`Readable.from()`, an async generator that maps them, or `next()` by hand. So
-the code where the stream's iterator is made (where `for await`,
+`Readable.from()`, an async generator that maps them, or `next()` by hand.
+
+So the code where the stream's iterator is made (where `for await`,
 `ReadableStream.from()` or `[Symbol.asyncIterator]()` is called) counts as
-having started the stream. When streams started in the querying code's async
-context (by it, or by the code that called it) hold all of the pool's
-connections, a query is not sent at once: it waits while one of those streams is
-still being read, is sent once one gives its connection back, and is refused
-with the same "would wait forever" error once all of them have waited a second
-for their readers to ask for the next row.
+having started the stream.
+
+When streams started in the querying code's async context (by it, or by the code
+that called it) hold all of the pool's connections, a query is not sent at once:
+it waits while one of those streams is still being read, is sent once one gives
+its connection back, and is refused with the same "would wait forever" error
+once all of them have waited a second for their readers to ask for the next row.
 
 A stream that is fetching rows, or handing out a row its reader asked for,
 counts as being read, however long the fetch takes. A query that would wait for
 a stream its own code reads, outside a `for await` body, thus fails after a
-second instead of waiting. An async helper with a `for await` loop, called
-without `await`, leaves its caller's queries to wait their turn, unless the
-loop's body spends longer than a second on a row (awaiting other work before it
-asks for the next one): the caller's query is then refused too. Await the
-helper, raise `max`, or start the helper outside the caller's async context, as
-in `setImmediate(() => exportAll())`.
+second instead of waiting.
+
+An async helper with a `for await` loop, called without `await`, leaves its
+caller's queries to wait their turn, unless the loop's body spends longer than a
+second on a row (awaiting other work before it asks for the next one): the
+caller's query is then refused too.
+
+Await the helper, raise `max`, or start the helper outside the caller's async
+context, as in `setImmediate(() => exportAll())`.
 
 #### Idle streams
 
 While the loop body runs, the stream waits for its reader to ask for the next
-row. When the reader has asked for none for `idleTimeoutMs` (default 60000, one
+row.
+
+When the reader has asked for none for `idleTimeoutMs` (default 60000, one
 minute) while other queries wait for one of the pool's connections, the stream
 ends its transaction and gives the connection back; reading on fails with "this
 stream was ended because its reader asked for no row for 60000 ms while other
-queries waited for a connection". This frees the pool, within about a minute,
-from an iterator read partly and dropped without `return()`, which Bun gives
-back once it is garbage-collected but Node.js may not collect for a long time,
-and from loops whose bodies each wait for a connection another loop holds. While
-no query waits, a reader may pause as long as it likes, and a body that calls a
-slow model or service per row keeps its stream under load as long as each row
-takes less than the minute. Pass a shorter time to free a stalled pool sooner,
+queries waited for a connection".
+
+This frees the pool, within about a minute, from an iterator read partly and
+dropped without `return()`, which Bun gives back once it is garbage-collected
+but Node.js may not collect for a long time, and from loops whose bodies each
+wait for a connection another loop holds.
+
+While no query waits, a reader may pause as long as it likes, and a body that
+calls a slow model or service per row keeps its stream under load as long as
+each row takes less than the minute.
+
+Pass a shorter time to free a stalled pool sooner,
 `stream({ idleTimeoutMs: 5000 })`, a longer one for bodies that pause longer, or
 `Infinity` to keep the connection. Inside `$transaction` the transaction holds
 the connection, and the option has no effect.
@@ -1422,23 +1681,33 @@ Bun.serve({
 
 Open `bunx --package symmetria-kit symmetria profile`. Select a request, then a
 SQL statement with Enter. `e` requests an estimated plan; `a` explicitly runs
-`EXPLAIN ANALYZE`; both show the plan tree of the query inspector. Escape goes
-back; `q` exits. Narrow terminals shorten request labels and list only the
-database time and rows of each statement. Repeated SQL shapes are marked `↻`.
+`EXPLAIN ANALYZE`; both show the plan tree of the query inspector.
+
+Escape goes back; `q` exits. Narrow terminals shorten request labels and list
+only the database time and rows of each statement. Repeated SQL shapes are
+marked `↻`.
+
 `--profile-url` selects another endpoint, path included (a profiler behind a
 proxy at `http://host/prefix/` is read at `http://host/prefix/requests`; an
 address ending in `/requests` names that endpoint); `--json` returns the
-retained requests. Request labels, SQL, parameters and errors are shown without
-control characters or escape sequences, and `bytea` parameters as `\x…` hex.
+retained requests.
+
+Request labels, SQL, parameters and errors are shown without control characters
+or escape sequences, and `bytea` parameters as `\x…` hex.
 
 Every request to the endpoint needs the server's token in an `X-Symmetria-Token`
 header, because captured SQL and parameters are as sensitive as
-`EXPLAIN ANALYZE`, which re-executes the statement. `serve()` takes the token
-from its `token` option, else from `SYMMETRIA_PROFILE_TOKEN`, else generates one
-and returns it as `profilingServer.token`. The simplest setup exports
-`SYMMETRIA_PROFILE_TOKEN` (at least 16 printable characters) in both terminals:
-`symmetria profile` reads the same variable, or takes `--profile-token`. The
-server binds to `127.0.0.1` or `::1`, validates the request Host, rejects
+`EXPLAIN ANALYZE`, which re-executes the statement.
+
+`serve()` takes the token from its `token` option, else from
+`SYMMETRIA_PROFILE_TOKEN`, else generates one and returns it as
+`profilingServer.token`.
+
+The simplest setup exports `SYMMETRIA_PROFILE_TOKEN` (at least 16 printable
+characters) in both terminals: `symmetria profile` reads the same variable, or
+takes `--profile-token`.
+
+The server binds to `127.0.0.1` or `::1`, validates the request Host, rejects
 cross-origin browser requests and answers with `Cache-Control: no-store`.
 
 `createProfiler({ capacity, queryCapacity })` keeps the last 200 requests and
@@ -1463,6 +1732,7 @@ Timings have distinct meanings:
 Instrumentation is opt-in and adds overhead. Build is request-level; compile,
 database and decode are per statement. `one()`/pagination execution helpers are
 outside the build timer. Parallel query durations need not add up to total.
+
 EXPLAIN runs on the pool's connection context, so a saved transactional query's
 plan may reflect different data or session settings. Only retained SELECTs can
 be explained. Parameters remain visible in the local development endpoint. Stop
@@ -1474,9 +1744,11 @@ the endpoint with `await profilingServer.stop()` during shutdown.
 without a file, uses the profiler's `--profile-url` and `--profile-token`. It
 groups retained successful SELECTs by exact SQL, adds up their database times
 and requests estimates for the slowest call in each of the five most expensive
-groups. `--json` includes the representative ID, total and maximum time, call
-count and candidate keys. Plans opened in the profiler and query inspector also
-show candidate indexes. See [query performance](performance.md).
+groups.
+
+`--json` includes the representative ID, total and maximum time, call count and
+candidate keys. Plans opened in the profiler and query inspector also show
+candidate indexes. See [query performance](performance.md).
 
 `advisePlan(plan, optionalSchemaSnapshot)` returns `IndexAdvice[]`. Pass a
 schema to check existing indexes and obtain `index(row.field, …)` examples.
@@ -1506,12 +1778,15 @@ const db = createDatabase({
 
 A statement is a client span named after its operation and table
 (`SELECT users`) and is a child of the span active when it runs, such as the
-HTTP request's. A read of a CTE is named after the table the CTE reads, and a
-`$batch()` statement, whose reads are subqueries, after the table of its first
-subquery (`count()`, `exists()` and `aggregate()` reads come before other
-reads). `$transaction` is a `transaction` span with its statements as children;
-a nested transaction is a `savepoint` span. Following a transaction's statements
-needs a context manager, which the OpenTelemetry Node SDK registers.
+HTTP request's.
+
+A read of a CTE is named after the table the CTE reads, and a `$batch()`
+statement, whose reads are subqueries, after the table of its first subquery
+(`count()`, `exists()` and `aggregate()` reads come before other reads).
+
+`$transaction` is a `transaction` span with its statements as children; a nested
+transaction is a `savepoint` span. Following a transaction's statements needs a
+context manager, which the OpenTelemetry Node SDK registers.
 
 | Attribute                   | Value                                                                     |
 | --------------------------- | ------------------------------------------------------------------------- |
@@ -1526,10 +1801,12 @@ needs a context manager, which the OpenTelemetry Node SDK registers.
 
 Values are never recorded: they travel as parameters, and the text holds `$1` in
 their place. A failed statement records the exception and sets the span's status
-to error, as does the transaction it aborts. Both name the error by its class,
-SQLSTATE and constraint (`QueryError (23505) on constraint "users_email_key"`)
-and leave out its message and stack, where PostgreSQL may quote a value.
-`traced()` wraps any driver, including one that already carries a profiler.
+to error, as does the transaction it aborts.
+
+Both name the error by its class, SQLSTATE and constraint
+(`QueryError (23505) on constraint "users_email_key"`) and leave out its message
+and stack, where PostgreSQL may quote a value. `traced()` wraps any driver,
+including one that already carries a profiler.
 
 ## Prepared queries
 
@@ -1561,58 +1838,79 @@ const posts = await searchPosts({ authorId: 1, title: "%SQL%", size: 20 });
 
 A prepared query is callable: `await searchPosts(values)` executes it, and the
 detached `searchPosts.execute(values)` and `searchPosts.toSQL(values)` methods
-do the same without the object (`const { execute } = searchPosts`). Prepared
-SELECTs keep the query terminals with the values as their first argument:
-`one(values)`, `maybeOne(values)`, `first(values)`, `count(values)`,
-`exists(values)` and `inspect(values, options?)`. Lookup writes are prepared the
-same way:
+do the same without the object (`const { execute } = searchPosts`).
+
+Prepared SELECTs keep the query terminals with the values as their first
+argument: `one(values)`, `maybeOne(values)`, `first(values)`, `count(values)`,
+`exists(values)` and `inspect(values, options?)`.
+
+Lookup writes are prepared the same way:
 `prepare({ id: int }, (p) => db.users.byId(p.id).update({ active: false }))`.
 
 The factory runs once and SQL is compiled once. Each execution binds a fresh set
 of typed values through the column codecs, typed like writes: a `jsonb(schema)`
-parameter takes the schema's input. SELECT, INSERT, UPDATE, DELETE, RETURNING,
-subqueries, and parameterized LIMIT/OFFSET share this mechanism. Parameter names
-and values are required; use `.nullable` to accept `null`. Query structure,
-selected fields and the number of IN-list elements stay fixed.
+parameter takes the schema's input.
 
-Placeholders belong to their factory and cannot escape into another query. A
-parameter stands for a whole value: a list or a JSON object is bound as one
-parameter, so a parameter inside one (`labels.overlaps([p.label])`,
-`update({ meta: { theme: p.theme } })`) is refused when the query is built, as a
-column, an expression, a query or a table there is, in filters and in the values
-of a write; declare the list or object itself
-(`{ labels: text.array, meta: jsonb() }`) and pass it when the statement runs.
+SELECT, INSERT, UPDATE, DELETE, RETURNING, subqueries, and parameterized
+LIMIT/OFFSET share this mechanism. Parameter names and values are required; use
+`.nullable` to accept `null`. Query structure, selected fields and the number of
+IN-list elements stay fixed.
 
-A value with a `toJSON()` and a `customType()` value with its own `encode` are
-bound as they write themselves. An `in()` list is not one value: each of its
-items may be a parameter. A parameter compared with a literal or with another
-parameter, with no column beside it, is compared in its declared type (that of
-the first, when two parameters declare different ones): the statement writes the
-type on both sides (`$1::integer < $2::integer`), without length or scale, for
-integers, numeric, double precision, boolean, dates, times, timestamps,
-interval, uuid, inet and bytea, and for a `customType()` named after one of them
-(`customType("int8")`).
+Placeholders belong to their factory and cannot escape into another query.
+
+**Bind one complete value.** Declare the parameter as `text.array` for a list of
+labels or `jsonb()` for a metadata object. Pass the whole list or object when
+you run the statement.
+
+The following choices differ in where the parameter appears:
+
+| Expression                             | What happens                                                          |
+| -------------------------------------- | --------------------------------------------------------------------- |
+| `labels.overlaps(p.labels)`            | One parameter supplies the whole array.                               |
+| `labels.overlaps([p.label])`           | Rejected. The parameter is inside an array value.                     |
+| `update({ meta: p.meta })`             | One parameter supplies the whole JSON document.                       |
+| `update({ meta: { theme: p.theme } })` | Rejected. The parameter is nested inside JSON.                        |
+| `id.in([p.first, p.second])`           | Valid. An IN list contains separate expressions, not one array value. |
+
+An array or JSON value cannot contain a column, expression, query or table
+either. The builder checks this in filters and writes. Objects with `toJSON()`
+and custom types with an encoder supply their own serialized values.
+
+**Comparisons without a column.** When a parameter meets a literal or another
+parameter, the first parameter's type determines how PostgreSQL compares the two
+sides. For example, an integer comparison becomes `$1::integer < $2::integer`.
+The cast omits length and scale.
+
+This rule covers integers, numeric and double precision values, booleans, dates,
+times, timestamps, intervals, UUIDs, network addresses and bytes. It also covers
+custom types named for these types, such as `customType("int8")`.
 
 A real, a jsonb value and an array carry a cast of their own, which the value
 compared with them takes. Texts, enums and every other type (money, citext, a
 domain) are sent without one, and PostgreSQL compares two of them as text.
+
 Prepared LIMIT/OFFSET parameters accept nonnegative safe integers, including
-zero. Fixed counts still compile as literals, even inside a prepared query. With
-a parameterized root LIMIT, `first(values)` binds the smaller of the limit and
-1, and `one()` / `maybeOne()` the smaller of the limit and 2 to detect a second
-row: a limit of 1 therefore reads at most one row and never reports two, and a
-limit of 0 finds none. `$scope()` values are not frozen into a prepared query:
-each execution binds the current ones (see
-[scoped databases](#scoped-databases)).
+zero. Fixed counts still compile as literals, even inside a prepared query.
+
+With a parameterized root LIMIT, `first(values)` binds the smaller of the limit
+and 1, and `one()` / `maybeOne()` the smaller of the limit and 2 to detect a
+second row: a limit of 1 therefore reads at most one row and never reports two,
+and a limit of 0 finds none.
+
+`$scope()` values are not frozen into a prepared query: each execution binds the
+current ones (see [scoped databases](#scoped-databases)).
 
 A query with fixed values can use `query.prepare()` and then call the result
 without arguments. Prepared queries retain the original executor and transaction
-lifetime. Every query object also compiles its SQL once: repeated `.execute()`,
-`await`, `one()`, `first()` and `toSQL()` calls on the same object reuse the
-compiled text and only rebuild the parameters array. Server-side statement
-caching is managed by the configured driver; a parameterized LIMIT/OFFSET keeps
-one SQL text across page values, while literal counts produce one text per
-value.
+lifetime.
+
+Every query object also compiles its SQL once: repeated `.execute()`, `await`,
+`one()`, `first()` and `toSQL()` calls on the same object reuse the compiled
+text and only rebuild the parameters array.
+
+Server-side statement caching is managed by the configured driver; a
+parameterized LIMIT/OFFSET keeps one SQL text across page values, while literal
+counts produce one text per value.
 
 ## INSERT, UPDATE, DELETE
 
@@ -1655,7 +1953,9 @@ await db.users.update(
 The filter of an UPDATE or DELETE is the `where` option: a callback, a list of
 predicates or an object of equalities. An object that names no column (`{}`, or
 every value `undefined`) throws rather than write every row; `.all()` remains
-the only way to say that. The chained form is the same statement:
+the only way to say that.
+
+The chained form is the same statement:
 `db.posts.update(values).where((post) => …)` and
 `db.posts.delete().where((post) => …)`.
 
@@ -1678,12 +1978,13 @@ await db.users
 `by` is the primary key or a unique key: a column, an array of the columns of a
 composite key, or the name of a unique index as `by.<name>` takes it
 (`upsert(row, { by: "identity" })` for `identity: index(…).unique`). The same
-name works as the target of `onConflict("identity")`. An existing row takes the
-columns in `update`, by default every column the rows carry except the key; rows
-of a bulk upsert must then carry the same columns, because a column some rows
-leave out would be overwritten with its default. It is
-`insert(…).onConflict(…).doUpdate(…)`, with the same scope checks and the same
-refusal of two rows with one key.
+name works as the target of `onConflict("identity")`.
+
+An existing row takes the columns in `update`, by default every column the rows
+carry except the key; rows of a bulk upsert must then carry the same columns,
+because a column some rows leave out would be overwritten with its default. It
+is `insert(…).onConflict(…).doUpdate(…)`, with the same scope checks and the
+same refusal of two rows with one key.
 
 `returning("id", "name")` returns those columns and `returning()` the whole row,
 next to the callback and reusable-shape forms.
@@ -1693,110 +1994,148 @@ next to the callback and reusable-shape forms.
 Bulk INSERT accepts arrays, including rows with different omitted defaults. From
 100 rows on, rows that all carry the same columns as plain values are sent as
 one array per column (`INSERT … SELECT * FROM unnest($1::integer[], …)`): the
-statement has as many parameters as columns, whatever the number of rows. A row
-with a `defaultValue`, an SQL expression, a prepared parameter, an enum or an
-array column keeps the whole insert in the `VALUES` form, and so does a row that
-leaves out a column the others carry. A `VALUES` insert whose parameters exceed
-the driver's wire-protocol limit (65,535 on PostgreSQL) runs as several INSERT
-statements in one transaction, or in a savepoint inside one, with `RETURNING`
-rows concatenated in order.
+statement has as many parameters as columns, whatever the number of rows.
+
+A row with a `defaultValue`, an SQL expression, a prepared parameter, an enum or
+an array column keeps the whole insert in the `VALUES` form, and so does a row
+that leaves out a column the others carry.
+
+A `VALUES` insert whose parameters exceed the driver's wire-protocol limit
+(65,535 on PostgreSQL) runs as several INSERT statements in one transaction, or
+in a savepoint inside one, with `RETURNING` rows concatenated in order.
 
 An `undefined` field is omitted, as with query options, so optional request
 fields can be passed through; required columns still fail when `undefined`, and
-unknown keys fail even when `undefined`. Nullable references accept `undefined`
-in the nested form too (`editor: body.editor` with `{ connect }` or nothing).
-`insert([])` executes no statement and resolves to `{ affectedRows: 0 }` or `[]`
-with `returning()`; its `toSQL()` throws. `defaultValue` explicitly emits SQL
-`DEFAULT`. Mutations resolve to `{ affectedRows }` without `returning()`. With
-`returning()`, `insert(object)` resolves to one row (`null` when
+unknown keys fail even when `undefined`.
+
+For a nullable reference, you can supply a nested `connect` object or leave its
+value undefined.
+
+An empty insert sends no SQL. Without `returning()` it reports zero affected
+rows; with it you get an empty array. Calling `toSQL()` throws because there is
+no statement to show.
+
+`defaultValue` explicitly emits SQL `DEFAULT`. Mutations resolve to
+`{ affectedRows }` without `returning()`.
+
+With `returning()`, `insert(object)` resolves to one row (`null` when
 `onConflict().doNothing()` skipped it) and `insert(array)`, UPDATE and DELETE
-resolve to arrays. `bigint` columns accept safe integers on write and in
-comparisons. Relation paths in `where()` compile to a primary-key subquery
+resolve to arrays.
+
+`bigint` columns accept safe integers on write and in comparisons. Relation
+paths in `where()` compile to a primary-key subquery
 (`WHERE "posts"."id" IN (SELECT ... JOIN ...)`), so they need a primary key.
 
 ### Whole-table writes
 
 UPDATE/DELETE without `where()` are refused when compiled; `.all()` spells out a
-deliberate whole-table write. A lookup (`byId()`, `by.email()`) counts as a
-filter; a `$scope()` does not: it bounds the write, and every row inside it
-still takes `.all()`. `where()` may return an array of predicates combined with
-`AND`, like the `where` option.
+deliberate whole-table write.
+
+A lookup (`byId()`, `by.email()`) counts as a filter; a `$scope()` does not: it
+bounds the write, and every row inside it still takes `.all()`. `where()` may
+return an array of predicates combined with `AND`, like the `where` option.
 
 #### When a filter matches every row
 
-A filter that holds for every row is refused like a missing one, with "where()
-leaves no condition". The check looks for these forms:
+If the compiler can tell that a filter matches every row, it reports
+`where() leaves no condition`. For example, a search prefix supplied by a form
+can accidentally turn into a wildcard that matches every title.
 
-- Nothing left: an empty array, a list whose entries were all skipped
-  (`[userId && post.authorId.is(userId)]` without a user), `and()`, `not(or())`.
-- An emptied list or a query that finds nothing: `notIn([])`,
-  `not(overlaps([]))`, and `notIn()`, `not(in())` or `notExists()` of a query
-  that finds nothing (an emptied `in([])`, `limit: 0`); an aggregate of such a
-  relation compared so that it holds for every row
-  (`user.posts({ where: (post) => post.id.in([]) }).count().is(0)`).
-- An empty value that every stored value matches: `contains()` of an empty list
-  or object (`tags.contains([])`, `meta.contains({})`, a JSON path's
-  `contains([])`) matches every row that holds a value (an array, or for `[]`
-  and `{}` a JSON array or object), and `like()` or `ilike()` of a pattern of
-  only `%` (`like(prefix + "%")` with an empty prefix) every row that holds a
-  text. A request list or prefix that came empty would write all of them, so the
-  message says so and names `isNot(null)` and `.all()` instead.
-- A test every row passes: `exists()` of an aggregate without `groupBy` (one row
-  even over no rows), a count compared with what every count passes
-  (`count().atLeast(0)`), `length()` of an array compared with what every length
-  passes (`tags.length().atLeast(0)`), `isNot(null)` of a NOT NULL column or of
-  a `coalesce()` with a value that is never NULL
-  (`coalesce(score, 0).isNot(null)`), `not(between(5, 1))` of a NOT NULL number
-  column.
-- A condition together with its opposite, in an `or()` (or an `and()` below a
-  `not()`): the condition and its `not()`, or the pair of methods that say the
-  opposite of each other (`is` and `isNot`, `in` and `notIn`, `atLeast` and
-  `below`, `atMost` and `above`, `some()` and `none()`, `exists()` and
-  `notExists()`), comparing the same thing. It counts only where neither side
-  can be NULL, since a row where it is NULL passes neither: a NOT NULL column, a
-  never-NULL `coalesce()`, a relation quantifier or `exists()`, a NULL check.
-  Examples on NOT NULL columns: `or(active.is(true), active.is(false))`,
-  `or(id.notIn([2]), id.is(2))`, `or(not(id.in([1, 2])), id.in([2, 1]))`,
-  `or(id.in([1, 1]), id.notIn([1]))`, `or(name.atLeast("m"), name.below("m"))`
-  and a column compared with another (`or(id.is(visits), id.isNot(visits))`). On
-  any column: `or(score.is(null), score.isNot(null))`,
-  `or(score.is(null), score.above(0), score.atMost(0))` (the NULL check takes
-  the rows where `score` is NULL), `or(user.posts.some(), user.posts.none())`,
-  and pairs with `isDistinctFrom()` (`or(score.isDistinctFrom(2), score.is(2))`,
-  `or(meta.isDistinctFrom(null), meta.is(null))`, also on an expression such as
-  `id.plus(1)`), which also hold where the value is NULL or JSON null.
-- Comparisons of one NOT NULL number column with numbers that together admit
-  every value: `or(id.atLeast(5), id.below(6))`,
-  `or(id.below(5), id.is(5), id.above(5))`, `or(id.isNot(5), id.atLeast(5))`,
-  `or(id.isNot(1), id.isNot(2))`, `between()` as one piece,
-  `or(id.below(5), and(id.atLeast(5), id.atLeast(4)))`, and a group below a
-  `not()` read by De Morgan (`not(and(a, b))` as `or(not(a), not(b))`:
-  `or(id.below(5), not(or(id.below(5), id.below(4))))`).
-- Any of these interpolated alone into a template, also in parentheses or
-  followed by `= true` or `IS TRUE` (``sql<boolean>`(${id.notIn([])})` ``;
-  `IS TRUE` is read as the condition with NULL as FALSE, so below a `not()` it
-  holds where the condition is NULL).
+```ts
+const prefix = "";
+
+// Refused: every required title matches "%".
+db.posts
+  .delete()
+  .where((post) => post.title.like(prefix + "%"))
+  .toSQL();
+```
+
+Check the input before constructing the write. If you mean to include all
+non-null values, say so with `isNot(null)` on a nullable field. Use `.all()`
+when you mean the whole table.
+
+| What made the filter ineffective?                     | Example                                                                                                                                    |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Every optional condition was skipped                  | A missing user ID empties the list. An empty AND or a negated empty OR has the same effect.                                                |
+| An exclusion list or subquery is empty                | `notIn([])` excludes nothing. A subquery limited to zero rows cannot eliminate a match either.                                             |
+| An empty value matches every stored value of its kind | An array contains the empty array. A JSON object contains the empty object. A pattern made entirely of percent signs matches every string. |
+| A result is guaranteed                                | A count or array length is always at least zero. An aggregate without grouping returns one row even for empty input.                       |
+| A value cannot be null                                | A not-null check on a required column or a `coalesce` with a non-null fallback cannot filter anything.                                     |
+| Alternatives cover every case                         | A post either has an editor or it doesn't. The two conditions together select every post.                                                  |
+
+<details>
+<summary>How the check handles opposites, nested groups and SQL templates</summary>
+
+**Empty results.** The check recognizes a negated overlap with an empty array,
+negated membership or existence checks on impossible queries, and counts over an
+empty relation compared with zero. It also checks empty containers on JSON paths
+and case-insensitive wildcard matches.
+
+**Opposites.** A condition or its negation covers every row only when neither
+side can return SQL NULL. Required fields, non-null fallbacks, relation
+quantifiers, existence checks and null checks meet this rule.
+
+```ts
+// Every required ID is either in this list or outside it.
+or(id.in([1, 2]), id.notIn([2, 1]));
+
+// The first condition also covers a missing score.
+or(score.is(null), score.above(0), score.atMost(0));
+
+// Even a missing value or JSON null has a definite distinctness result.
+or(meta.isDistinctFrom(null), meta.is(null));
+```
+
+The compiler recognizes opposite equality, membership, ordering, relation and
+existence tests on the same operands. This includes comparisons between columns,
+both values of a required boolean, repeated or reordered list elements and
+distinctness comparisons on expressions.
+
+**Ranges.** On a required number, “below 5 or at least 5” covers the whole
+column. The compiler also recognizes overlapping ranges, a single missing point
+covered by equality, and a negated range with reversed bounds. It follows nested
+groups: negating an AND is equivalent to joining the negated conditions with OR.
+
+**SQL templates.** The same check applies to a condition interpolated on its
+own, including parentheses and comparisons with TRUE. `IS TRUE` treats NULL as
+false, so negating that test includes NULL rows.
+
+</details>
 
 #### Limits of the filter check
 
-The check is not a proof. Other filters that hold for every row are written as
-given: a part it cannot tell is never NULL (arithmetic such as
-`or(id.plus(1).atLeast(5), id.plus(1).below(5))`, a relation path such as
-`post.author.name`, other SQL in a template), numbers written as different text
-(`or(balance.is("5"), balance.isNot("5.0"))` of a numeric column), and ranges of
-text or dates with different bounds (`or(name.atLeast("m"), name.below("n"))`).
-In an `or()` (or `and()`) of more than 1,024 conditions, a group of the same
-operator inside it is not searched for opposites or ranges either.
+Some filters match every row even though the compiler cannot tell. Review these
+cases yourself:
 
-A prepared write is checked again with the values of each execution and refuses
-those that make its filter hold for every row, as the same filter written with
-them is refused: `isNot(p)` or `isDistinctFrom(p)` of a NOT NULL column with `p`
-bound to null, `count().atLeast(p)` with 0, `contains(p)` with `[]`, `like(p)`
-with `%`, `limit: p` with 0 in a `notIn()` subquery, and two parameters bound so
-that the two halves are opposites (`or(status.is(a), status.isNot(b))` with `a`
-equal to `b`). A column compared with a parameter that no other part of the
-filter compares (`or(name.is("x"), id.is(p))`) is a condition whatever it binds,
-and is not checked again.
+- Arithmetic, paths through relations and custom SQL can hide whether an
+  expression ever returns NULL. For example, comparing `id.plus(1)` with the
+  same bound in both directions can cover every row.
+- Different strings can represent the same number. On a numeric column, testing
+  for equality with `"5"` or inequality with `"5.0"` can match every non-null
+  value.
+- Two ranges with different bounds can overlap. Every non-null name is either at
+  least “m” or below “n”.
+
+In a group with more than 1,024 conditions the compiler also skips the search
+for opposites and ranges inside a nested group of the same kind.
+
+**Prepared writes.** Symmetria checks the filter again with the actual values on
+every execution. It refuses the same whole-table filters it would reject if you
+had written those values directly.
+
+| Bound value     | Example that can remove the restriction                              |
+| --------------- | -------------------------------------------------------------------- |
+| Null            | Testing a non-nullable column with `isNot(p)` or `isDistinctFrom(p)` |
+| Zero            | Asking whether a count is at least zero                              |
+| Empty array     | Checking whether an array contains every item in the empty list      |
+| `%`             | Matching any text in a non-nullable column with `like(p)`            |
+| A limit of zero | Excluding values returned by a subquery that cannot return a row     |
+| Equal arguments | `or(status.is(a), status.isNot(b))` on a non-nullable status         |
+
+A column compared with a parameter that no other part of the filter compares
+(`or(name.is("x"), id.is(p))`) is a condition whatever it binds, and is not
+checked again.
 
 Several `where()` calls make one filter: it is refused only when every part
 holds for every row, and `.all()`, before or after them, accepts it as a write
@@ -1807,11 +2146,14 @@ to every row. A filter no row passes, such as `in([])`, `overlaps([])` or
 
 `onConflict().doNothing()` skips a conflicting row. `doUpdate("name", "active")`
 assigns those fields from `excluded`; object and callback forms support custom
-assignments. `doUpdate(values, { where: (current, incoming) => … })` updates the
-conflicting row only when the condition holds, for example
+assignments.
+
+`doUpdate(values, { where: (current, incoming) => … })` updates the conflicting
+row only when the condition holds, for example
 `incoming.version.above(current.version)`; otherwise nothing is written,
-`affectedRows` is `0` and a single-row `returning()` resolves to `null`. In a
-scoped database, a conflicting row outside the scope throws
+`affectedRows` is `0` and a single-row `returning()` resolves to `null`.
+
+In a scoped database, a conflicting row outside the scope throws
 `SYMMETRIA_OUT_OF_SCOPE` instead (see [scoped databases](#scoped-databases)).
 Generated and computed fields cannot be written through the shorthand.
 
@@ -1819,15 +2161,22 @@ PostgreSQL refuses to `DO UPDATE` the same row twice in one statement, and a
 large insert split into several statements would otherwise let the later
 duplicate win silently, so two rows with the same conflict key reject with code
 `SYMMETRIA_DUPLICATE_CONFLICT_KEY` before anything is sent, whatever the size;
-merge or remove the duplicates first. Keys are compared as their column's type
-and collation compare them: `"1"`, `"1.0"` and `"1e0"` are one `numeric` key, as
-are two values that round to the same number at the column's scale, a UUID in
-either letter case, a `char(n)` value with or without its padding, and `"Alpha"`
-and `"ALPHA"` in a column declared `text.collate(…)` with a case-insensitive
-(nondeterministic) collation. An array column (`text.array.unique`) can be the
-key of an upsert of any size. Keys that are NULL or SQL expressions are left to
-PostgreSQL. `doNothing()` accepts duplicates: the first row is inserted and the
-rest are skipped, in one statement or several.
+merge or remove the duplicates first.
+
+PostgreSQL's column type and sorting rules determine what counts as a duplicate.
+Two different inputs can still represent **one key**:
+
+| Column                                                   | Examples of equal keys                                                                    |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `numeric`                                                | `"1"`, `"1.0"` and `"1e0"`, or values that round to the same number at the column's scale |
+| `uuid`                                                   | The same UUID in uppercase and lowercase                                                  |
+| `char(n)`                                                | The same value with or without padding                                                    |
+| Text with a case-insensitive, nondeterministic collation | `"Alpha"` and `"ALPHA"`                                                                   |
+
+An array column (`text.array.unique`) can be the key of an upsert of any size.
+Keys that are NULL or SQL expressions are left to PostgreSQL. `doNothing()`
+accepts duplicates: the first row is inserted and the rest are skipped, in one
+statement or several.
 
 ### Select fields with returning
 
@@ -1835,9 +2184,12 @@ rest are skipped, in one statement or several.
 `or`, `not`, `when`, `coalesce`, `sql`).
 
 `returning()` also accepts a reusable projection of the same table, in flat and
-nested inserts, updates and deletes. The projection must stay row-local: plain
-columns and scalar SQL tools such as `sql`, `coalesce` or `when`; its `row` tool
-is the written row's own columns, as in a query (`{ ...row, extra }`).
+nested inserts, updates and deletes.
+
+The projection must stay row-local: plain columns and scalar SQL tools such as
+`sql`, `coalesce` or `when`; its `row` tool is the written row's own columns, as
+in a query (`{ ...row, extra }`).
+
 Relations, aggregates, window functions, subqueries and `$` controls are
 rejected, and a projection of another table is rejected as well:
 
@@ -1872,10 +2224,21 @@ await db.users
 ## Unique-key lookups
 
 ```ts
-const users = table({ id: int.auto, email: text.unique, name: text });
-const handles = table({ id: int.auto, tenant: text, handle: text }).indexes(
-  (handle) => ({ identity: index(handle.tenant, handle.handle).unique }),
-);
+import { createDatabase, index, int, schema, table, text } from "symmetria";
+import { postgres } from "symmetria/pg";
+
+const users = table({
+  id: int.auto,
+  email: text.unique,
+  name: text,
+});
+const handles = table({
+  id: int.auto,
+  tenant: text,
+  handle: text,
+}).indexes((handle) => ({
+  identity: index(handle.tenant, handle.handle).unique,
+}));
 const db = createDatabase({
   schema: schema({ users, handles }),
   driver: postgres({ url: process.env.DATABASE_URL! }),
@@ -1894,14 +2257,18 @@ await db.handles.by.identity({ tenant: "team", handle: "ada" }).delete();
 
 `.by` is inferred from `.unique` columns and table-local named, unconditional
 unique indexes over plain columns; `get()` and `find()` accept the same keys as
-an object of their columns and read the one row at once. Composite keys require
-all fields. Lookups select all root columns, including computed fields, and
-compose with ordinary query methods and prepared parameters. A key takes what a
-filter on its column takes, so a `bigint` key accepts a safe integer
-(`db.events.find(42)`, `byId(42)`, `connect: 42`) as well as `42n`. A null or
-undefined key rejects when the lookup runs. Partial and expression indexes are
-excluded; use explicit predicates for them. Primary-key lookup remains
-`.byId(...)`, including non-`id` and composite keys.
+an object of their columns and read the one row at once.
+
+Composite keys require all fields. Lookups select all root columns, including
+computed fields, and compose with ordinary query methods and prepared
+parameters.
+
+A key takes what a filter on its column takes, so a `bigint` key accepts a safe
+integer (`db.events.find(42)`, `byId(42)`, `connect: 42`) as well as `42n`.
+
+A null or undefined key rejects when the lookup runs. Partial and expression
+indexes are excluded; use explicit predicates for them. Primary-key lookup
+remains `.byId(...)`, including non-`id` and composite keys.
 
 `.update()` and `.delete()` on a lookup keep the source's write types, `$scope`
 filters and transaction binding, accept prepared parameters in the key, and
@@ -1926,86 +2293,110 @@ await db.posts
 
 ### Connect or create related rows
 
-- To-one relations accept exactly one of `connect`, `create`, `connectOrCreate`.
-- Collections accept arrays under those keys; operations can be combined.
-- `connect` accepts a primary-key value or a complete unique-key object. A key
-  value can be an object in JavaScript: a `Date` for a `timestamptz` key, a
-  `Uint8Array` or `Buffer` for a `bytea` key, a `customType()` value. An object
-  whose fields are a unique key of the target is read as a key object. A missing
-  row throws with code `SYMMETRIA_RECORD_NOT_FOUND`.
-- `create` recursively inserts the target. Reverse child inserts infer the
-  parent's foreign key; junction relations insert both target and linking rows.
-- `connectOrCreate` takes a **flat insert payload**, including every required
-  target field. `undefined` fields, operations and relations are omitted: a
-  relation field in the payload is left out, whether the row is found or
-  created. It chooses the first populated unique key (PK, unique columns, then
-  indexes) and first reads the row by those key fields; under a reverse
-  relation, a key that holds the new parent's foreign key comes last, since no
-  row has it yet.
+For a single related row, choose one operation. For collections, supply arrays
+under the keys below. You can combine operations in one collection.
 
-  Only when there is none does it insert, with `ON CONFLICT DO UPDATE` on the
-  key in case another transaction created the row meanwhile. An existing row is
-  therefore not locked or rewritten, and its non-key fields are preserved.
-  Several `connectOrCreate` entries of one relation are resolved, and rows that
-  are missing created, in key order, not input order, so two inserts that create
-  the same rows cannot deadlock; the links keep the input order. The key order
-  compares the values as they are sent: numbers, bigints and decimal text by
-  value, Dates by time, other text by character codes, never by locale, and a
-  composite key column by column. Two spellings PostgreSQL takes for one value
-  (a `citext` key in another case) are not ordered as one, so two inserts that
-  create the same new rows spelled differently can still deadlock. Supply only
-  the intended identifying key when several alternatives exist.
+| Operation         | What to supply                                                 | What happens                                                                                                      |
+| ----------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `connect`         | A primary-key value or complete unique-key object              | Links an existing row. A missing row raises `SYMMETRIA_RECORD_NOT_FOUND`.                                         |
+| `create`          | A new row, including any nested inserts                        | Infers the parent's foreign key for children. For many-to-many relations it creates both the target and the link. |
+| `connectOrCreate` | A flat insert with a unique key and all required target fields | Reuses the existing row without changing its other fields, or inserts the missing row.                            |
+
+A primary key can itself be a JavaScript object, such as a Date, a byte buffer
+or a custom value. An object whose fields form a unique key on the target is
+interpreted as a key object.
+
+**Choosing the key.** A flat insert skips undefined fields, operations and
+relations, even if the row is new. Supply just the identifying key you intend to
+use when several alternatives exist.
+
+Symmetria tries the first complete key in this order: primary key, unique
+columns, then indexes. In a reverse relation, keys containing the new parent's
+foreign key come last because no row can have that key yet.
+
+<details>
+<summary>What happens if two transactions create the same rows?</summary>
+
+Symmetria looks up each target first. A row found at this point needs no lock or
+rewrite. For a missing row it inserts with ON CONFLICT DO UPDATE in case another
+transaction inserted that key in the meantime.
+
+Within one relation, lookups and inserts run in key order to avoid deadlocks
+when two requests supply the same rows in different orders. The links keep their
+input order.
+
+Numbers, bigints and decimal strings sort by value, dates by time and other text
+by character code rather than locale. Composite keys compare one column at a
+time. Two spellings PostgreSQL considers equal, such as different cases of a
+`citext` key, may still sort differently and deadlock.
+
+</details>
 
 Reverse `connect` reparents the existing child; junction `connect` adds a link.
+
 The children a one-to-many relation's `connect` and `connectOrCreate` entries
 name are all found (or created) first, then moved to the parent together, in
 primary-key order, so two inserts that move the same rows cannot deadlock,
-whatever order, key or operation names them. They are moved where the relation's
-last `connect` or `connectOrCreate` stands: a `create` given after it is written
-after them. Supply a forward relation or its scalar FK, never both. Relation
-targets require a single-column PK; `byId` and ordinary writes still support
-composite keys. Junction writes require its normal inferred two-FK unique key
-and no additional required payload. Self-relations need explicitly named
-inverses.
+whatever order, key or operation names them.
+
+They are moved where the relation's last `connect` or `connectOrCreate` stands:
+a `create` given after it is written after them. Supply a forward relation or
+its scalar FK, never both.
+
+Relation targets require a single-column PK; `byId` and ordinary writes still
+support composite keys. Junction writes require its normal inferred two-FK
+unique key and no additional required payload. Self-relations need explicitly
+named inverses.
 
 ### What a nested insert returns
 
 The whole insert, including an array of root inputs, executes in one
 transaction. A nested insert inside `$transaction` uses a savepoint and inherits
 its isolation. `returning` projects the inserted root; it does not load the
-newly created graph. A single input resolves to one row, an array to an array;
-without `returning` the result is `{ affectedRows }` counting root rows. Nested
-inserts are multi-statement operations with `.returning()`/`.execute()`; they do
-not expose `.toSQL()`, `.prepare()` or root `.onConflict()`. Ordinary flat
-inserts keep the full SQL builder.
+newly created graph.
+
+A single input resolves to one row, an array to an array; without `returning`
+the result is `{ affectedRows }` counting root rows.
+
+Nested inserts are multi-statement operations with `.returning()`/`.execute()`;
+they do not expose `.toSQL()`, `.prepare()` or root `.onConflict()`. Ordinary
+flat inserts keep the full SQL builder.
 
 ### Batching child rows
 
 Children created under a one-to-many relation are written together: an order
 with three `items: { create: [...] }` is two INSERTs, one for the order and one
 multi-row INSERT for its items, split into several only above PostgreSQL's limit
-of 65,535 parameters. Rows are inserted in the order given, so generated
-identities follow the input. A child that has nested relations of its own is
-written by itself, between the groups of plain children before and after it.
+of 65,535 parameters.
+
+Rows are inserted in the order given, so generated identities follow the input.
+A child that has nested relations of its own is written by itself, between the
+groups of plain children before and after it.
 
 Rows connected by the same column are read together, once, before the first
 write: twenty posts that each `connect` an author are one SELECT of the authors
 and one INSERT of the posts. A row or child whose only nested operations connect
 what it references (an order item and its product) therefore joins the multi-row
-INSERT of its neighbours. Rows read together are matched to the values as
-PostgreSQL compares them: a `Date` of `12:00:00.123` connects the row whose
-`timestamptz` key is stored as `.123`, never one stored as `.123456`, which
-reads as the same `Date`. A row this insert creates itself is still found by a
-later `connect`, with a statement of its own; when it waits in the multi-row
-INSERT the connecting row would join (a reply to the comment before it), that
-INSERT is written first. Foreign keys take the key as PostgreSQL stores it: a
-`timestamptz` key keeps its microseconds, a `customType()` key is not decoded
-and encoded again. Dates and timestamps are copied in ISO form and doubles with
-all their digits, whatever the session's `DateStyle`, time zone and
-`extra_float_digits`; a `customType()` over one of them does so when it declares
-its `base`. `connectOrCreate` and targets created through a junction resolve one
-by one (a row a `connect` of the same insert has read already is not read
-again); the junction rows of one operation are then one multi-row INSERT.
+INSERT of its neighbours.
+
+Rows read together are matched to the values as PostgreSQL compares them: a
+`Date` of `12:00:00.123` connects the row whose `timestamptz` key is stored as
+`.123`, never one stored as `.123456`, which reads as the same `Date`.
+
+A row this insert creates itself is still found by a later `connect`, with a
+statement of its own; when it waits in the multi-row INSERT the connecting row
+would join (a reply to the comment before it), that INSERT is written first.
+
+Foreign keys take the key as PostgreSQL stores it: a `timestamptz` key keeps its
+microseconds, a `customType()` key is not decoded and encoded again.
+
+Dates and timestamps are copied in ISO form and doubles with all their digits,
+whatever the session's `DateStyle`, time zone and `extra_float_digits`; a
+`customType()` over one of them does so when it declares its `base`.
+
+`connectOrCreate` and targets created through a junction resolve one by one (a
+row a `connect` of the same insert has read already is not read again); the
+junction rows of one operation are then one multi-row INSERT.
 
 ## CTEs and window functions
 
@@ -2033,23 +2424,35 @@ await ranked({ where: (post) => post.position.atMost(3) });
 Call `.cte(name)` after selecting fields. The result is a typed table source:
 select from it, join it, or alias it; given options and no fields, it reads all
 its fields. Dependencies are emitted once in a single `WITH` statement;
-conflicting names throw. A CTE cannot take the SQL name of a table
-(`.cte("posts")` throws): in PostgreSQL a `WITH` name hides the table of that
-name everywhere in the statement, so `FROM "posts"` would silently read the CTE.
+conflicting names throw.
+
+A CTE cannot take the SQL name of a table (`.cte("posts")` throws): in
+PostgreSQL a `WITH` name hides the table of that name everywhere in the
+statement, so `FROM "posts"` would silently read the CTE.
 `materialized: true | false` emits the PostgreSQL hint; omission uses the
 database default. CTEs support SELECT bodies.
 
 `rowNumber()`, `rank()` and `denseRank()` return number after `.over(...)`.
 `lag(column, offset?, fallback?)` and `lead(...)` retain the column codec and a
-nullable result. An aggregate becomes a window the same way,
-`sum(post.views).over(options)`, for `count`, `sum`, `average`, `minimum` and
-`maximum`; `over(expression, options)` is the same as a function. Sums and
-averages retain numeric precision. `partitionBy` takes columns, `orderBy` takes
-one or multiple orderings. `rows: [start, end]` accepts `"unbounded preceding"`,
-`"current row"`, `"unbounded following"`, `{ preceding: number }` and
-`{ following: number }`. Offsets must be nonnegative safe integers. PostgreSQL
-validates expression legality and frame ordering. Use a CTE to filter a window
-result because windows cannot appear directly in WHERE.
+nullable result.
+
+An aggregate becomes a window the same way, `sum(post.views).over(options)`, for
+`count`, `sum`, `average`, `minimum` and `maximum`; `over(expression, options)`
+is the same as a function.
+
+Sums and averages retain numeric precision. To choose which rows contribute:
+
+- `partitionBy` starts a separate calculation for each group of columns.
+- `orderBy` takes one or more sort expressions.
+- `rows: [start, end]` sets the window around the current row.
+
+For example, `rows: [{ preceding: 2 }, "current row"]` includes the current row
+and up to two earlier rows. You can also look ahead with `following`, or extend
+to a partition boundary with `"unbounded preceding"` or `"unbounded following"`.
+
+Offsets must be nonnegative safe integers. PostgreSQL validates expression
+legality and frame ordering. Use a CTE to filter a window result because windows
+cannot appear directly in WHERE.
 
 Recursive example for a table with `id`, nullable `parentId`, and `name`:
 
@@ -2075,9 +2478,11 @@ await tree((node) => ({ id: node.id, name: node.name }));
 
 The recursive term must return the anchor's fields in the same order and with
 compatible types. `UNION ALL` is the default; `{ unionAll: false }` deduplicates
-whole rows using `UNION`. Bound the traversal when the data can contain cycles.
-The callback's self-reference is scoped to that CTE. Prepared anchors, nullable
-columns and codecs are preserved through the resulting table source.
+whole rows using `UNION`.
+
+Bound the traversal when the data can contain cycles. The callback's
+self-reference is scoped to that CTE. Prepared anchors, nullable columns and
+codecs are preserved through the resulting table source.
 
 ## Aggregates and subqueries
 
@@ -2132,41 +2537,58 @@ const { orders, total } = await db
 The aggregates read the rows the source selects: with `limit` or `offset`, the
 rows its ordering puts first (`db.orders({ orderBy, limit: 10 })` aggregates
 those ten); with `distinct`, its distinct rows; with `forUpdate`/`forShare`, the
-rows it locks, in the order its ordering gives. Otherwise an ordering alone
-changes nothing. Relation paths (`order.customer.name`) and relation aggregates
-(`sum(customer.orders.count())`) work on all of them. A grouped source keeps its
-groups, with its `limit` and `offset` applying to them, so a shape that yields
-several rows (a `groupBy`) rejects with `TooManyRowsError`, and one that yields
-no row (a grouped source with no groups) with `NotFoundError`. A query with
-`distinct` and selected fields returns distinct values of those fields rather
-than rows of its table, so `aggregate()` on it is refused: `count()` counts its
-rows, and `query.as("name").aggregate(…)` aggregates its fields.
+rows it locks, in the order its ordering gives.
 
-`count()` returns `number`. `sum()` and `average()` take numbers, bigints and
-decimals (not text) and return lossless decimal strings or `null`: integers,
-bigints and decimals are added exactly, and the sum or average of a `real` or
-`doublePrecision` column is the float PostgreSQL computes, read with all its
-digits (`0.1` and `0.2` sum to `"0.30000000000000004"`). `minimum()` and
-`maximum()` retain the value type and codec and add `null` (no rows, or only
-NULLs). `coalesce()` supplies a non-null fallback, written like the column (a
-`jsonb(schema)` fallback in its input form); JSON `null` falls back as SQL NULL
-does, since both read as `null`. A selected query's `.as("recent")` creates a
-typed derived table; single-column queries support `in()` and `.scalar()`.
-Automatic aliases distinguish repeated sources when correlating a table with
-itself.
+Otherwise an ordering alone changes nothing. Relation paths
+(`order.customer.name`) and relation aggregates (`sum(customer.orders.count())`)
+work on all of them.
 
-`minimum()` and `maximum()` use PostgreSQL's ordering of the value's type, also
-where PostgreSQL has no `MIN` / `MAX` of its own: booleans compile to `bool_and`
-/ `bool_or` (`false` is the smaller), and JSON values, `uuid`, `bytea`,
-`tsvector`, `vector` and ranges to the first element of
-`MIN(ARRAY[value]) FILTER (WHERE value IS NOT NULL)`. This also holds for a
-`customType()` that spells the type another way (`customType("BOOLEAN")`,
-`customType("UUID")`) or declares it as its `base`. JSON values order as jsonb
-does: numbers numerically (`10` above `9`), strings by their text, and between
-types objects above arrays above booleans above numbers above strings; JSON
-`null` and missing paths are skipped like NULL. This holds for plain aggregates,
-grouped queries, relation aggregates and windows
-(`over(maximum(post.metadata.path("views")), { … })`).
+A grouped source keeps its groups, with its `limit` and `offset` applying to
+them, so a shape that yields several rows (a `groupBy`) rejects with
+`TooManyRowsError`, and one that yields no row (a grouped source with no groups)
+with `NotFoundError`.
+
+A query with `distinct` and selected fields returns distinct values of those
+fields rather than rows of its table, so `aggregate()` on it is refused:
+`count()` counts its rows, and `query.as("name").aggregate(…)` aggregates its
+fields.
+
+**Return types.** A count is a JavaScript number. Sums and averages accept
+numbers, bigints and decimals, not text. The result is a decimal string or
+`null`.
+
+Integers, bigints and decimals add exactly. For a floating-point column, the
+string preserves every digit of PostgreSQL's result. For example, adding 0.1 and
+0.2 as double precision values can return `"0.30000000000000004"`.
+
+`minimum()` and `maximum()` retain the value type and codec and add `null` (no
+rows, or only NULLs). `coalesce()` supplies a non-null fallback, written like
+the column (a `jsonb(schema)` fallback in its input form); JSON `null` falls
+back as SQL NULL does, since both read as `null`.
+
+A selected query's `.as("recent")` creates a typed derived table; single-column
+queries support `in()` and `.scalar()`. Automatic aliases distinguish repeated
+sources when correlating a table with itself.
+
+**Ordering.** Minimum and maximum follow PostgreSQL's order for the value type,
+even when PostgreSQL has no native aggregate for it:
+
+- For booleans, false sorts first. Symmetria uses `bool_and` for the minimum and
+  `bool_or` for the maximum.
+- For JSON, UUIDs, bytes, search vectors, embeddings and ranges, Symmetria
+  compares single-element arrays and takes the first element of the result. For
+  example, the minimum uses
+  `MIN(ARRAY[value]) FILTER (WHERE value IS NOT NULL)`.
+
+Custom types follow the same rule when their name or declared `base` identifies
+the underlying type.
+
+JSON values order as jsonb does: numbers numerically (`10` above `9`), strings
+by their text, and between types objects above arrays above booleans above
+numbers above strings; JSON `null` and missing paths are skipped like NULL.
+
+This holds for plain aggregates, grouped queries, relation aggregates and
+windows (`over(maximum(post.metadata.path("views")), { … })`).
 
 ### Relation aggregates
 
@@ -2196,18 +2618,23 @@ db.users((user) => ({
 
 Aggregates over the same relation with the same filter share one subquery:
 `posts.count()`, `posts.sum.views` and `posts.maximum.createdAt` in one shape
-read a user's posts once. The shared subquery is a `LEFT JOIN LATERAL`, joined
-where it cannot cost more than separate subqueries: when every row is returned,
-or after the page of a limited query has been cut.
+read a user's posts once.
+
+The shared subquery is a `LEFT JOIN LATERAL`, joined where it cannot cost more
+than separate subqueries: when every row is returned, or after the page of a
+limited query has been cut.
 
 A plain column aggregates through a property (`posts.sum.views`); expressions
-use the callback form. `sum` and `average` accept numeric, bigint and decimal
-columns only; `minimum` and `maximum` accept any column and order it as
-described [above](#aggregates-and-subqueries), JSON paths included
-(`posts.maximum((post) => post.metadata.path("views"))`). Both forms compile to
-the same SQL. Value aggregates ignore SQL NULL; an all-NULL input also produces
-`null`. Filtering applies before aggregation. LIMIT/OFFSET select the input rows
-per parent:
+use the callback form.
+
+`sum` and `average` accept numeric, bigint and decimal columns only; `minimum`
+and `maximum` accept any column and order it as described
+[above](#aggregates-and-subqueries), JSON paths included
+(`posts.maximum((post) => post.metadata.path("views"))`).
+
+Both forms compile to the same SQL. Value aggregates ignore SQL NULL; an
+all-NULL input also produces `null`. Filtering applies before aggregation.
+LIMIT/OFFSET select the input rows per parent:
 
 ```ts
 db.users((user) => {
@@ -2262,19 +2689,26 @@ of them is `Decimal | null`. Results keep computing as their type:
 
 `divide()` never truncates. Integers and bigints divide as exact `numeric`,
 which PostgreSQL gives at least 16 significant digits (`7 / 2` is
-`"3.5000000000000000"`). `quotient()` is integer division, truncated toward zero
-(`-7` by `2` is `-3`), in the integer type; a decimal quotient is `div()` and a
-float's is `trunc(a / b)`. Dividing by zero, either way, fails the query with
-PostgreSQL's `division by zero`.
+`"3.5000000000000000"`).
+
+`quotient()` is integer division, truncated toward zero (`-7` by `2` is `-3`),
+in the integer type; a decimal quotient is `div()` and a float's is
+`trunc(a / b)`. Dividing by zero, either way, fails the query with PostgreSQL's
+`division by zero`.
 
 A JavaScript number takes the type of the side it is combined with. Next to an
 `int`, `smallint` or `bigint` column it must be an integer in range, as in
 writes and filters: `quantity.multiply(1.5)` fails the query when it runs, with
-the same error on both drivers. Write a fraction as decimal text,
-`quantity.multiply("1.5")`, for an exact `Decimal`. Next to a `smallint` a
-number is an `integer`, as a SQL literal is, so `small.plus(1000)` does not
-overflow at 32767. Floats compute in double precision: `real` columns and
-integer operands are cast to it, so both drivers return the same `number`.
+the same error on both drivers.
+
+Write a fraction as decimal text, `quantity.multiply("1.5")`, for an exact
+`Decimal`.
+
+Next to a `smallint` a number is an `integer`, as a SQL literal is, so
+`small.plus(1000)` does not overflow at 32767. Floats compute in double
+precision: `real` columns and integer operands are cast to it, so both drivers
+return the same `number`.
+
 `count()`, the ranking functions and `length()` compute as integers and read as
 numbers; JSON values compute as described in
 [JSON paths](#computed-fields-enums-and-json).
@@ -2282,23 +2716,26 @@ numbers; JSON values compute as described in
 On a text, enum or date column these methods do not exist, also for enum labels
 or `match()` literals that look like numbers (`"1"` is text, not a `Decimal`);
 the type error names the method and what it needs, and such an operand throws
-where the query is built. A `sql<Value>` template has no SQL type Symmetria
-knows, so arithmetic on it, or with it as the operand, is a type error and
-throws where the query is built; type the template with `sql.of(int)` (or
-another column) instead.
+where the query is built.
+
+A `sql<Value>` template has no SQL type Symmetria knows, so arithmetic on it, or
+with it as the operand, is a type error and throws where the query is built;
+type the template with `sql.of(int)` (or another column) instead.
 
 ### Raw SQL expressions
 
 `sql<Value>` is a typed template escape hatch: interpolated values become
 parameters and column expressions remain identifiers. It is a template tag only:
-`sql(text)` called as a function would run its argument as SQL and throws. The
-caller supplies the result type and any PostgreSQL casts needed by raw SQL, for
-example:
+`sql(text)` called as a function would run its argument as SQL and throws.
+
+The caller supplies the result type and any PostgreSQL casts needed by raw SQL,
+for example:
 ``sql<string>`concat(${"Hello "}::text, ${users.name})`.as("greeting")``.
 
 `sql.of(column)` types and decodes the fragment like that column type, on every
 driver and inside nested JSON: ``sql.of(bool)`${posts.views} > 0` `` returns
 booleans, ``sql.of(timestamptz)`…` `` Dates and ``sql.of(bigint)`…` `` bigints.
+
 It also computes and compares as that column: ``sql.of(int)`…`.divide(2)`` is a
 `Decimal`, ``sql.of(real)`…`.divide(2)`` a `number`. Raw fragments are
 parenthesized wherever they are operands.
@@ -2312,25 +2749,32 @@ An interpolated column, expression or `sql` fragment becomes its SQL, a
 condition becomes its SQL in parentheses
 (``sql<boolean>`${post.title.is("a")} OR ${post.views} > 10` ``) and an ordering
 its SQL with the direction
-(``sql`row_number() OVER (ORDER BY ${post.views.descending})` ``). Every other
-value is bound as a parameter: strings, numbers, bigints, booleans, `null`,
-Dates, Buffers, plain JSON objects and arrays of these. A query, a function, a
-`Map` or `Set`, a class instance, or an array or object that holds a column, an
-expression or a prepared parameter at any depth, is refused when the template is
-built, rather than bound as `{}`; interpolate `query.scalar()` for a subquery's
-value.
+(``sql`row_number() OVER (ORDER BY ${post.views.descending})` ``).
+
+Every other value is bound as a parameter: strings, numbers, bigints, booleans,
+`null`, Dates, Buffers, plain JSON objects and arrays of these.
+
+A query, a function, a `Map` or `Set`, a class instance, or an array or object
+that holds a column, an expression or a prepared parameter at any depth, is
+refused when the template is built, rather than bound as `{}`; interpolate
+`query.scalar()` for a subquery's value.
 
 Symmetria writes SQL after a fragment (` AS "key"`, ` DESC`, the next `SET`
 assignment, the `$scope()` check of a write), so a fragment must not reach into
-it. A fragment that ends in a `--` comment gets a line break after it. One that
+it.
+
+A fragment that ends in a `--` comment gets a line break after it. One that
 leaves a `/*` comment, a `'…'` string, a `"…"` quoted name or a dollar-quoted
-string open is refused when the template is built. A value interpolated inside a
-comment or quoted text is refused when the query compiles, because PostgreSQL
-does not read a parameter there: write
+string open is refused when the template is built.
+
+A value interpolated inside a comment or quoted text is refused when the query
+compiles, because PostgreSQL does not read a parameter there: write
 ``sql`${post.title} LIKE '%' || ${term} || '%'` ``, not
-``sql`${post.title} LIKE '%${term}%'` ``. Fragments are read the way PostgreSQL
-reads them with `standard_conforming_strings` on, its default: a backslash is an
-escape only inside `E'…'`.
+``sql`${post.title} LIKE '%${term}%'` ``.
+
+Fragments are read the way PostgreSQL reads them with
+`standard_conforming_strings` on, its default: a backslash is an escape only
+inside `E'…'`.
 
 The template's text is read with JavaScript's escapes, so a backslash in the SQL
 is written `\\`: ``sql`replace(${file.path}, '\\', '/')` ``. An escape that
@@ -2338,11 +2782,13 @@ JavaScript cannot read (`\u` without hex digits, `\x`, `\1`) is refused with the
 escape named.
 
 Pass JSON to a raw fragment as text and cast it `::text::jsonb`, not `::jsonb`:
-``sql`${JSON.stringify(value)}::text::jsonb` ``. With Bun's native driver a JSON
-string bound to a bare `$1::jsonb` is stored as a JSON _string_ that contains
-the JSON text (`"{\"theme\":\"dark\"}"`, whose `jsonb_typeof` is `string`),
-while node-postgres stores the object; with `::text::jsonb` both drivers store
-the object. Symmetria casts its own JSON parameters this way.
+``sql`${JSON.stringify(value)}::text::jsonb` ``.
+
+With Bun's native driver a JSON string bound to a bare `$1::jsonb` is stored as
+a JSON _string_ that contains the JSON text (`"{\"theme\":\"dark\"}"`, whose
+`jsonb_typeof` is `string`), while node-postgres stores the object; with
+`::text::jsonb` both drivers store the object. Symmetria casts its own JSON
+parameters this way.
 
 ### Date buckets
 
@@ -2363,25 +2809,36 @@ db.orders(
 ```
 
 `dateTrunc(unit, value, options?)` is PostgreSQL's `date_trunc`: the start of
-the hour, day, week, month or other unit a value falls in. It works in
-projections, `where`, `groupBy` and `orderBy`, on `timestamptz`, `timestamp` and
-`date` columns and expressions (raw SQL as ``sql.of(timestamptz)`…` ``). The
-unit is one of `microseconds`, `milliseconds`, `second`, `minute`, `hour`,
-`day`, `week`, `month`, `quarter`, `year`, `decade`, `century` and `millennium`;
-it is checked when the query is built and written into the SQL, never taken from
-a parameter.
+the hour, day, week, month or other unit a value falls in.
+
+It works in projections, `where`, `groupBy` and `orderBy`, on `timestamptz`,
+`timestamp` and `date` columns and expressions (raw SQL as
+``sql.of(timestamptz)`…` ``).
+
+Choose a fixed unit when you build the query. Symmetria validates the name and
+writes it into the SQL, so you cannot supply it as a parameter.
+
+| Scale                 | Accepted units                            |
+| --------------------- | ----------------------------------------- |
+| Fractions of a second | `microseconds`, `milliseconds`            |
+| Time of day           | `second`, `minute`, `hour`                |
+| Calendar              | `day`, `week`, `month`, `quarter`, `year` |
+| Longer periods        | `decade`, `century`, `millennium`         |
 
 The result is a `Date`, `null` where the input is NULL. A `timestamptz` stays a
-`timestamptz` and a `timestamp` a `timestamp` (read as UTC, like its column). A
-`date` becomes a `timestamptz`, as in PostgreSQL: the midnight that starts the
-unit in the session's time zone. Where a day or month begins depends on the time
-zone: for a `timestamptz` it is the session's zone unless
-`{ timeZone: "Europe/Berlin" }` names one, which compiles to the three-argument
-`date_trunc(unit, value, zone)` with the zone as a bound parameter (a string or
-a prepared parameter). `timeZone` applies to `timestamptz` values only; with a
-`timestamp` or `date` it is rejected when the query is built. Text and other
-types are rejected there as well; the types cannot tell a `date` from `text`,
-both being strings.
+`timestamptz` and a `timestamp` a `timestamp` (read as UTC, like its column).
+
+A `date` becomes a `timestamptz`, as in PostgreSQL: the midnight that starts the
+unit in the session's time zone.
+
+Where a day or month begins depends on the time zone: for a `timestamptz` it is
+the session's zone unless `{ timeZone: "Europe/Berlin" }` names one, which
+compiles to the three-argument `date_trunc(unit, value, zone)` with the zone as
+a bound parameter (a string or a prepared parameter).
+
+`timeZone` applies to `timestamptz` values only; with a `timestamp` or `date` it
+is rejected when the query is built. Text and other types are rejected there as
+well; the types cannot tell a `date` from `text`, both being strings.
 
 ## Nested relations
 
@@ -2414,12 +2871,16 @@ order.
 When a paginated query projects nested collections, relation aggregates or
 `exists()`, Symmetria restricts the root rows first in a derived table that
 keeps the root alias, and evaluates the subqueries only for the resulting page;
-the outer `ORDER BY` is repeated. The rewrite applies at every nesting level and
-is skipped for `distinct`, `groupBy`, `having`, row locks, local JOINs, window
-functions, bare aggregates, raw SQL in projections or orderings, orderings by a
-correlated subquery and shared aggregates. Raw SQL is opaque: it may hide a
-window, aggregate or volatile expression, so it keeps its original evaluation
-scope. Raw expressions inside a nested query block only that query's rewrite.
+the outer `ORDER BY` is repeated.
+
+The rewrite applies at every nesting level and is skipped for `distinct`,
+`groupBy`, `having`, row locks, local JOINs, window functions, bare aggregates,
+raw SQL in projections or orderings, orderings by a correlated subquery and
+shared aggregates.
+
+Raw SQL is opaque: it may hide a window, aggregate or volatile expression, so it
+keeps its original evaluation scope. Raw expressions inside a nested query block
+only that query's rewrite.
 
 ## Values and drivers
 
@@ -2434,202 +2895,266 @@ scope. Raw expressions inside a nested query block only that query's rewrite.
 
 ### Numeric precision, dates and JSON
 
-- `bigint` → JavaScript `bigint`, `numeric(precision, scale)` → `Decimal`, exact
-  decimal text such as `"202.10"` (the type is `` `${number}` `` with `"NaN"`,
-  `"Infinity"` and `"-Infinity"`, the three values a `numeric` holds that are
-  not finite numbers, so it is a `string` everywhere one is expected). Writes,
-  filters and prepared parameters accept any string for decimal columns and safe
-  integers for `bigint` columns; an enum whose labels look like numbers
-  (`oneOf("1", "2")`) stays text and accepts only its labels.
+Use this table to choose a column type. Both PostgreSQL drivers return the same
+JavaScript values unless a driver limit is noted below.
 
-  `sum()` and `average()` return `Decimal | null`. The type is `string` because
-  decimals usually arrive as text from a request; the text itself is checked
-  when the query runs, before anything is sent: digits with an optional sign,
-  fraction and exponent (`"12.50"`, `"-.5"`, `"1e3"`), `NaN`, `Infinity` and
-  `-Infinity` (`inf` too, in any letter case), with spaces around it allowed, as
-  PostgreSQL reads them. Anything else, such as `"abc"`, `""` or `"1,5"`,
-  rejects the query with
-  `numeric values are decimal text such as "12.50", received "abc"` (see
-  [when errors surface](#when-errors-surface)), in writes, filters, arithmetic
-  operands and prepared parameters alike.
+| Column                     | JavaScript value      | Example or rule                                                      |
+| -------------------------- | --------------------- | -------------------------------------------------------------------- |
+| `int`, `smallint`          | Number                | Whole numbers within range. `smallint.auto` generates an identity.   |
+| `bigint`                   | Bigint                | Writes, comparisons and parameters also accept safe integer numbers. |
+| `numeric`                  | Decimal string        | `"202.10"` keeps both decimal places.                                |
+| `real`, `doublePrecision`  | Number                | Floating-point values, including negative zero and infinities.       |
+| `jsonb<Value>()`           | The declared value    | See [JSON paths](#read-and-filter-json) for missing keys.            |
+| `timestamp`, `timestamptz` | Date                  | Use precision 3 for milliseconds.                                    |
+| `date`                     | Calendar date as text | `"0999-05-05"`, `"0044-03-15 BC"` or `"infinity"`                    |
+| `time`, `interval`         | PostgreSQL text       | `"12:30:00"` or `"1 day 02:00:00"`                                   |
+| `inet`                     | Text                  | An IP address or network                                             |
+| `bytea`                    | `Uint8Array`          | Raw bytes                                                            |
 
-  PostgreSQL 16's `0x1F` and `1_000` forms are refused too, since versions 14
-  and 15 do not read them. A JavaScript `number` is a type error on purpose: it
-  is a binary float, so `0.1 + 0.2` is `0.30000000000000004` and integers above
-  2^53 lose digits before they would reach the column. Write money and other
-  exact values as text (`price: "19.99"`, or `amount.toFixed(2)` when a number
-  is all there is).
+**Exact decimals.** Write money as text, for example `price: "19.99"`.
+JavaScript numbers use binary floating point. Adding 0.1 and 0.2 gives
+0.30000000000000004, and above 2⁵³ adjacent integers can become the same number
+before PostgreSQL sees them. If you only have a number, `amount.toFixed(2)`
+formats it to two places.
 
-- `jsonb<Value>()` → `Value`, `timestamptz` → `Date`. JSON `null` follows the
-  column: on a non-nullable jsonb column (`jsonb<string | null>()`) a JS `null`
-  is written as the JSON value `null` (`'null'::jsonb`), reads back as `null`
-  and is found by `is(null)`; on a `.nullable` column `null` is SQL NULL. A JSON
-  `null` can still reach a nullable column (copied from a JSON path, or written
-  with SQL) and also reads back as `null`, so there `is(null)` and `isNot(null)`
-  count it as null too. In both columns the other comparisons count it as null
-  as well, as they do for a [JSON path](#read-and-filter-json): `isNot(3)`,
-  `notIn([3])` and `not(is(3))` leave it out, and `isDistinctFrom(null)` does
-  not hold for it. JSON has no `NaN` or `±Infinity`, which `JSON.stringify`
-  writes as `null`: a value bound for a json or jsonb column, path or parameter
-  that holds one at any depth fails the query before it is sent, instead of
-  writing or comparing JSON `null`.
+`Decimal` is a string type for numeric text and PostgreSQL's three non-finite
+values: `NaN`, `Infinity` and `-Infinity`. Sums and averages return a decimal or
+null. Enums with numeric-looking labels still accept only their declared
+strings.
 
-  A default follows the column as a written value does:
-  `jsonb<Value | null>().default(null)` is the JSON value `null` on a
-  non-nullable column and SQL NULL on a `.nullable` one. Every value default is
-  checked like a write of that value when `schema()` builds the schema: one a
-  write would reject (`NaN` inside JSON, a fractional `int`, a function, `null`
-  for a non-nullable column that is not JSON) throws there, naming the column.
+<details>
+<summary>Which inputs pass numeric validation?</summary>
 
-- `timestamp` (without time zone) → `Date`, read and written as UTC: the
-  convention of Prisma, Drizzle and Rails, independent of the server's and the
-  process's time zone, on both drivers. `timestamp(3)` and `timestamptz(3)` set
-  the fractional-second precision. Both types send a `Date` as UTC ISO text, so
-  historic instants whose local offset has seconds (Kyiv before 1924) are stored
-  exactly whatever the process time zone; BC years and years past 9999 read and
-  write as Dates on both drivers. A `Date` used as a column default follows the
-  same UTC and BC-year conventions as an explicit insert. An invalid `Date`
-  (`new Date("x")`) fails the query before it is sent, and PostgreSQL's
-  `infinity` throws on read: it has no `Date` form.
-- `int` and `smallint` → `number`; writes, comparisons and arithmetic accept
-  only integers in the column's range (arithmetic: `integer`'s range), so
-  `count.above(6.5)`, `small.is(70000)` or `quantity.multiply(1.5)` fails the
-  query with the same Symmetria error on both drivers before it is sent
-  (`smallint.auto` is an identity column). `real` and `doublePrecision` →
-  `number` (`NaN`, `±Infinity` and `-0` round-trip, except that `-0` reads as
-  `0` inside a nested object of a CTE, derived table, `distinct` or grouped
-  read, which PostgreSQL builds as `jsonb`, whose numbers have no `-0`). `real`
-  and `doublePrecision` also accept `NaN`, `±Infinity` and `-0` as column
-  defaults. `real` reads as the shortest decimal that is the same
-  single-precision value, as PostgreSQL prints it: `0.1`, not
-  `0.10000000149011612`; `searchRank()` (a `real`) reads the same way.
-- `date` → `"YYYY-MM-DD"` text with no time-zone shift, in PostgreSQL's form on
-  both drivers (`"0999-05-05"`, `"0044-03-15 BC"`, `"infinity"`), `time` →
-  `"HH:MM:SS"` text, `interval` → PostgreSQL's text form such as
-  `"1 day 02:00:00"`, `inet` → text, `bytea` → `Uint8Array`. The `symmetria/pg`
-  adapter reads `date` and `interval` as text so both drivers agree. Bun.SQL
-  makes a `date` a JavaScript `Date`, which ends at 275760-09-13: a later date
-  fails to read with an error saying so, and reads through `symmetria/pg` or as
-  text.
+Decimal inputs accept strings so request data can pass through directly.
+Symmetria validates the text before sending a write, filter, arithmetic operand
+or prepared parameter.
+
+- A sign, fraction, exponent and surrounding spaces are allowed. Examples:
+  `"12.50"`, `"-.5"` and `"1e3"`.
+- Non-finite values are case-insensitive. The spelling `inf` works too.
+- Empty strings, letters and a comma as decimal separator fail. The newer forms
+  `0x1F` and `1_000` are rejected because PostgreSQL 14 and 15 cannot read them.
+
+Integer inputs must fit the column. Arithmetic operands use the integer range.
+Fractional inputs, such as multiplying an integer quantity by 1.5, fail on both
+drivers before the query is sent. See
+[when errors surface](#when-errors-surface).
+
+</details>
+
+**JSON null.** The column decides what JavaScript null means when you write it
+or set a default:
+
+| Column                              | What PostgreSQL stores  |
+| ----------------------------------- | ----------------------- |
+| Required JSON allowing a null value | The JSON literal `null` |
+| Nullable JSON                       | SQL NULL                |
+
+A nullable column can also contain JSON null, for example after a SQL copy from
+a JSON path. Both representations read back as null and follow the same
+[comparison rules](#missing-keys-and-json-null).
+
+JSON has no representation for non-finite numbers. Symmetria rejects them at any
+depth in a document, path value or parameter instead of silently substituting
+null as `JSON.stringify` would.
+
+Defaults are checked like writes when you build the schema. A function, a
+fractional integer, an invalid JSON number or null for a required non-JSON
+column throws an error naming that column.
+
+<details>
+<summary>Floating-point precision and negative zero</summary>
+
+Both floating-point types round-trip NaN, infinities and negative zero,
+including as defaults. PostgreSQL's jsonb numbers have no negative zero. A
+nested object built through a CTE, derived table, distinct query or grouped read
+therefore returns zero in that case.
+
+A `real` uses the shortest decimal that preserves its single-precision value.
+You get `0.1` rather than `0.10000000149011612`. The same applies to
+`searchRank()`.
+
+</details>
+
+<details>
+<summary>Time zones, historical dates and driver limits</summary>
+
+Both drivers treat a timestamp without a time zone as UTC, as do Prisma, Drizzle
+and Rails. Process and server time zones do not change the result. Both
+timestamp types send dates as UTC ISO text, preserving historical instants even
+where local offsets included seconds, as in Kyiv before 1924.
+
+Both drivers support BC years and years beyond 9999. Date defaults follow the
+same rules. An invalid JavaScript Date fails before execution. Reading an
+infinite timestamp throws because JavaScript has no corresponding Date.
+
+Calendar dates have no time-zone shift. The pg adapter reads dates and intervals
+as text. Bun.SQL first converts a date to a JavaScript Date, whose range ends on
+275760-09-13. Read later dates as text or use the pg adapter.
+
+</details>
 
 ### Validate JSON and define custom types
 
-- `jsonb(schema)` takes any [Standard Schema](https://standardschema.dev) object
-  (Zod, Valibot, ArkType, …) and validates every written and read value
-  synchronously; invalid input fails the query with the issue paths, and an
-  invalid stored value fails the read. The database stores the schema's
-  **input** form: a write is validated but stored exactly as given, and a read
-  validates the stored JSON and returns the schema's **output**, so transforms
-  run once, on read.
+`jsonb(schema)` accepts [Standard Schema](https://standardschema.dev) validators
+such as Zod, Valibot and ArkType. The database stores the **input**. A read
+returns the validated **output**.
 
-  Inserts, updates and upserts are typed with the schema's input type, results
-  with its output type. With
-  `jsonb(z.object({ at: z.string().transform((text) => new Date(text)) }))`,
-  write `{ at: "2026-11-09T10:00:00Z" }` and read `{ at: Date }`; writing back
-  what was read fails validation (a `Date` is not a string) instead of drifting.
-  The input form must be plain JSON. Filters compare the stored JSON, so they
-  take the input form and type it with the input type: `is()`, `isNot()`,
-  `in()`, `notIn()`, the comparisons, `contains()`, `coalesce()` fallbacks and
-  prepared parameters, through joins and CTEs as well.
+For example, this schema accepts a timestamp string and returns a Date:
 
-  A value given to them is validated as input. `path()` follows the stored keys
-  and returns stored values: `event.payload.path("at")` is the ISO `string`, not
-  a `Date`. The one exception is a whole element of a `jsonb(schema).array`
-  column, reached by its index alone: `log.history.path(0)` is read through the
-  schema like the column's elements (the output, compared as input), while
-  `path(0, "at")` goes inside the element and is the stored `string`. A nested
-  result (a relation, a selected query, a nested object in a CTE) holds the
-  field in its stored form too: a path to the field reads it like the column
-  (the output, compared as input), and a path inside it reads the stored JSON,
-  so `audit.path("entry", "at")` is the `string`.
+```ts
+import { z } from "zod";
+import { jsonb } from "symmetria";
 
-- `text.array`, `int.array`, `uuid.array`, `timestamptz.array`, … → `string[]`,
-  `number[]`, … stored as PostgreSQL arrays. See [Arrays](#arrays) and
-  [full-text search](#full-text-search).
-- `customType<Value>(sqlType, { encode, decode })` defines application codecs.
-  The runtime knows the type by any name PostgreSQL gives it (`int8`, `BIGINT`,
-  `decimal(30,10)`, `dec(30,10)`, `bool`, `_int8` for `int8[]`): such values
-  nest, batch and aggregate like the builder's, so a 64-bit or decimal value
-  reaches `decode` as exact text inside nested results and `$batch()`. A
-  domain's name does not tell its base type, so it is stated:
-  `customType<Decimal>("amount", { base: "numeric(30,10)" })` reads and writes
-  values as `numeric(30, 10)` does (decimal text everywhere, also nested and in
-  `$batch()`), and `{ base: "timestamptz" }` reads `Date`s.
+const payload = jsonb(
+  z.object({
+    at: z.string().transform((text) => new Date(text)),
+  }),
+);
+```
 
-  With `encode` and `decode` as well, `decode` receives the value as the base
-  type reads it and `encode`'s result is written as the base type. The base is
-  not part of the DDL: the column keeps its declared type. A value compared with
-  a domain column takes the domain's base type, as PostgreSQL compares it, not
-  the domain, so it is not rounded to the domain's precision or checked against
-  its constraints first. The declared `base` does not change how a value
-  compares: a `citext` column declared with `base: "text"` still compares
-  without letter case, and an enum declared with one compares as the enum. A
-  value searched in an array of a domain (`contains()`, `overlaps()`) is an
-  element of that domain, since PostgreSQL compares a domain's array only with
-  another.
+| Operation                   | Which form to use                                                                                                                                           |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Insert, update or upsert    | Plain JSON such as `{ at: "2026-11-09T10:00:00Z" }`. Validation is synchronous. Invalid input reports the issue paths.                                      |
+| Read the whole field        | The output has a Date in `at`. Invalid stored data fails the read. Writing this output straight back fails because the input expects a string.              |
+| Filter or supply a fallback | Use the input form. Comparisons, list membership, containment, prepared parameters and `coalesce` operate on stored JSON, including through joins and CTEs. |
+| Read inside a field         | `event.payload.path("at")` returns the stored string.                                                                                                       |
 
-- `uuid.v4.brand("UserId")` adds a TypeScript brand inherited by FK fields. Use
-  `Branded<string, "UserId">` to name the value type; SQL remains ordinary UUID.
-- `schema(definitions, { executor })` accepts a custom execution function
-  returning `{ rows, affectedRows }`. A node-postgres result (`rowCount`) and an
-  array of rows that carries `count` (Bun.SQL, postgres.js) work as they are. A
-  plain array of rows is counted, which a write without `returning()` cannot be:
-  it returns no rows, so such a write is refused after it ran, with an error
-  that asks for `{ rows, affectedRows }`. JSON parameters use serialized text
-  with explicit SQL casts. Selected aliases identify result keys.
-- `await db.$close()` closes the configured driver's pool.
+**Whole elements versus paths.** Reading a whole element of a validated array
+with `log.history.path(0)` runs the schema, just like reading the column. Going
+one level deeper with `path(0, "at")` returns the string. Comparison values
+still use the input type.
+
+This distinction also applies to a nested object returned through a relation,
+selected query or CTE. For example, `audit.path("entry")` reads the validated
+field, while `audit.path("entry", "at")` reads inside the stored JSON.
+
+For native PostgreSQL arrays, use the column's `.array` modifier. For example,
+`text.array` returns an array of strings. See [Arrays](#arrays) and
+[full-text search](#full-text-search).
+
+**Custom types.** Define a conversion with `customType` and an encoder and
+decoder. The runtime recognizes PostgreSQL aliases, including `int8` for bigint,
+`dec` for decimal and `_int8` for a bigint array. In nested results, batches and
+aggregates it preserves the same precision as the built-in column builder.
+
+For a domain, name the underlying type. This example keeps decimal digits as
+text even in a nested result:
+
+```ts
+import { customType, type Decimal } from "symmetria";
+
+const amount = customType<Decimal>("amount", { base: "numeric(30,10)" });
+```
+
+<details>
+<summary>How the base type affects encoding and comparisons</summary>
+
+The base controls conversion, not the SQL column declaration. A timestamp with
+time zone as the base produces JavaScript dates. If you supply codecs, `decode`
+receives the base type's value and `encode` returns input for the base type.
+
+PostgreSQL compares a domain column with a value of its underlying type. The
+comparison value is not rounded to the domain precision or checked against its
+constraints first. A `citext` column with a text base still compares without
+regard to case, and an enum still follows its own order.
+
+Array containment and overlap are different: an array of a domain requires
+another array of the same domain, so the input elements take the domain type.
+
+</details>
+
+**Branded IDs.** A `uuid.v4.brand("UserId")` column passes its TypeScript brand
+to foreign keys. Name the type with `Branded<string, "UserId">`. The database
+still stores an ordinary UUID.
+
+**Custom executors.** Pass an `executor` to the schema options. Return
+`{ rows, affectedRows }`, a node-postgres result with `rowCount`, or a row array
+with a `count` property, as returned by Bun.SQL and postgres.js.
+
+A plain array works when its length gives the affected row count. A write
+without `returning()` provides no rows to count, so returning a plain array
+causes an error **after the write ran**. Return the affected count explicitly.
+
+JSON parameters use serialized text with explicit SQL casts. Selected aliases
+identify result keys. Call `await db.$close()` to close a configured driver's
+pool.
 
 ### When errors surface
 
-Mistakes in the shape of a query throw where it is built: an unknown column or
-relation, a CTE named like a table, invalid options or conflict columns,
-arithmetic on an untyped `sql<Value>` template, `match()` literals of different
-types. `update()` and `delete()` without `where()` or `.all()` are refused once
-the statement is complete, when it is compiled, and so are those whose filter
-leaves no condition, such as a list emptied by request values (`[userId && …]`)
-or `where: { authorId: undefined }`, or holds for every row (see
-[INSERT, UPDATE, DELETE](#insert-update-delete); a prepared write is checked
-again at each execution).
+**While building the query**, Symmetria checks its structure. Unknown fields and
+relations, conflicting CTE names, invalid options and invalid conflict columns
+throw here. So do arithmetic on an untyped SQL template and enum mappings that
+mix incompatible literal types.
 
-Problems with the values a query carries reject its promise when it runs
-(`await`, `.execute()`, `.then()`, `.one()` and the other terminals), for reads
-and writes alike, before anything is sent: `null` for a NOT NULL column, a
-missing required value, an `update()` with no values, input a `jsonb(schema)`
-rejects, fractional or out-of-range `int` / `smallint` numbers (also as
-arithmetic operands), unsafe `bigint` numbers, text that is not a number for a
-`numeric` column, invalid `Date`s, NULL array elements, a null lookup key,
-duplicate upsert conflict keys and values a custom codec rejects. PostgreSQL
-itself rejects unknown enum labels when the statement runs.
+**At compilation**, an update or deletion needs a filter or an explicit
+`.all()`. A filter that disappears when optional values are missing can
+otherwise write the entire table. Prepared writes repeat this check on each
+execution. See [whole-table writes](#whole-table-writes).
+
+**Input errors reject the promise at execution.** When you await a query or call
+a method such as `execute()` or `one()`, Symmetria checks the values before it
+sends a statement. This applies to both reads and writes.
+
+| Check         | Examples of invalid input                                                                                               |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Required data | A missing required field, null in a non-nullable column or an update with no values                                     |
+| Numbers       | Fractional or out-of-range integers, including arithmetic operands; unsafe numbers for bigint; non-numeric decimal text |
+| Data formats  | An invalid date, a NULL array element or input rejected by a JSON schema or custom codec                                |
+| Keys          | A null lookup key or duplicate conflict keys in an upsert                                                               |
+
+PostgreSQL itself checks unknown enum labels when the statement runs.
 
 So `insert(body).catch(handle)` and `try { await … } catch` see every value
 error the same way, and building a query never throws because of its values.
+
 `toSQL()` returns SQL rather than a promise, so it throws value errors directly,
 as does `prepare()` for values fixed in the query; parameters of a prepared
 query and `$scope()` values are checked at every execution. Messages and codes
 are the same in every case.
 
-Queries and writes are thenable with `catch()` and `finally()` as well, so they
-read like promises and their types fit where a `Promise` is expected
-(`const load = (): Promise<Row[]> => db.users(shape)`, `Promise.all`). They are
-not `Promise` objects: `instanceof Promise` is false,
-`Object.prototype.toString` names them `SymmetriaQuery` or `SymmetriaWrite`, and
-they run each time one of `then()`, `catch()` and `finally()` is called.
+**What if you await the same read twice?** It depends on what you stored.
 
-The reads that resolve to one value, `get()`, `find()`, `one()`, `maybeOne()`,
-`first()`, `count()`, `exists()`, `aggregate()`, `page()` and `$batch()`, return
-real promises that also start when they are awaited: the first `then()` (through
-`await`, `catch()`, `finally()` or `Promise.all()`) runs the read, and later
-calls share its result. So in `Promise.all([…])` every query, write and read
-starts in the array's order. `execute()`, `inspect()` and prepared queries start
-when they are called; a read that is never awaited never runs. A read runs in
-the async context where it was made, so a `$scope()` callback that reads an
-`AsyncLocalStorage`, a profiler's request and a tracer's span see that context
-wherever the read is awaited. What the awaiting code holds counts where it
-awaits: a read of a transaction awaited inside one of its savepoints is refused
-like any query through the parent, and one through the database awaited where
-transactions hold every connection is refused as well, instead of waiting
-forever. Inside a `$batch()` callback a read joins the batch when it is made,
-also when the callback wraps it (`Promise.all`, an async helper).
+| Value you keep                                                    | When it runs                                                 | What the next await does                  |
+| ----------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------- |
+| A query or write builder                                          | Each time you await it or call `then`, `catch` or `finally`  | Runs the statement again.                 |
+| A single-result read, such as `get()`, `one()` or `count()`       | The first time something awaits or subscribes to the promise | Reuses the result, including a rejection. |
+| The promise from `execute()`, `inspect()` or a prepared execution | When you call the method                                     | Reuses the result.                        |
+
+```ts
+const query = db.posts({ where: { state: "published" } });
+const count = query.count();
+
+await count; // Runs the count.
+await count; // Shares the first result.
+await query; // Reads the posts.
+await query; // Reads them again.
+```
+
+The single-result rule also covers `find`, `maybeOne`, `first`, existence
+checks, aggregates, cursor pages and batches. A lazy read that nobody awaits or
+subscribes to never runs. `Promise.all()` starts lazy operations in array order.
+
+<details>
+<summary>Promise identity and request context</summary>
+
+Query and write builders fit where TypeScript expects a promise, but
+`instanceof Promise` is false. `Object.prototype.toString` identifies them as
+`SymmetriaQuery` or `SymmetriaWrite`. Single-result reads return real promises.
+
+A read keeps the asynchronous context in which you created it. That includes
+scope callbacks reading `AsyncLocalStorage`, the profiler's request and the
+tracer's span, even if you await the read elsewhere.
+
+</details>
+
+What the awaiting code holds counts where it awaits: a read of a transaction
+awaited inside one of its savepoints is refused like any query through the
+parent, and one through the database awaited where transactions hold every
+connection is refused as well, instead of waiting forever.
+
+Inside a `$batch()` callback a read joins the batch when it is made, also when
+the callback wraps it (`Promise.all`, an async helper).
 
 ### Error classes
 
@@ -2647,29 +3172,52 @@ try {
 }
 ```
 
-Symmetria's own failures extend `SymmetriaError` and carry the `code` they
-always had: `NotFoundError` (`SYMMETRIA_RECORD_NOT_FOUND`, from `one()`, `get()`
-and a nested `connect`), `TooManyRowsError`, `OutOfScopeError` and
-`DuplicateConflictKeyError`, each with the `table`.
+**Application errors** extend `SymmetriaError`. Each error identifies the table
+and has a stable code.
 
-A statement PostgreSQL rejects is a `QueryError` when it comes from the built-in
-adapters: `UniqueViolation`, `ForeignKeyViolation`, `NotNullViolation`,
-`CheckViolation`, `ExclusionViolation`, `SerializationFailure`,
-`DeadlockDetected` and `ConnectionError`, or `QueryError` itself for any other
-SQLSTATE. `ConnectionError` (`kind: "connection"`) covers PostgreSQL's class 08
-(connection exception), which includes 08P01 `protocol_violation`: a message the
-server could not use, such as values bound to a statement that takes another
-number of them. It also covers a server that ends or refuses the session
-(57P01–57P05, such as an administrator's `pg_terminate_backend()` or a
-shutdown), the session timeouts 25P03 and 25P04, 53300 `too_many_connections`
-(the server had no free slot; a later attempt may get one), and a lost socket
-(`ECONNRESET`, `EPIPE`, …), which has no SQLSTATE of its own and reports 08006,
-or 08001 when the connection could not be opened. It has `kind`, `sqlState`, and
-`table`, `column`, `constraint` and `detail` where PostgreSQL reports them, the
-same on both drivers. The driver's own error is its `cause`, and that error's
-fields (`code`, `errno`, `hint`, …) are copied onto it, so `sqlState(error)` and
-`databaseError(error)` read it as before. A custom driver or executor throws
-whatever it throws; `databaseError()` describes those too.
+| Error                       | What happened                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `NotFoundError`             | A required lookup, `one()` or a nested `connect` found no row. Its code is `SYMMETRIA_RECORD_NOT_FOUND`. |
+| `TooManyRowsError`          | A read that expected at most one row found more.                                                         |
+| `OutOfScopeError`           | A write would violate the active scope.                                                                  |
+| `DuplicateConflictKeyError` | An upsert supplied the same conflict key more than once.                                                 |
+
+**Database errors** from the built-in adapters extend `QueryError`. PostgreSQL's
+SQLSTATE code determines the subclass. Unmapped codes give you a plain
+`QueryError`.
+
+| PostgreSQL reported                             | Error class                                                |
+| ----------------------------------------------- | ---------------------------------------------------------- |
+| Duplicate or missing referenced key             | `UniqueViolation`, `ForeignKeyViolation`                   |
+| A null, check or exclusion constraint violation | `NotNullViolation`, `CheckViolation`, `ExclusionViolation` |
+| A concurrency conflict                          | `SerializationFailure`, `DeadlockDetected`                 |
+| A failed connection or interrupted session      | `ConnectionError`                                          |
+
+<details>
+<summary>Which server and network errors count as connection failures?</summary>
+
+A `ConnectionError` has kind `"connection"`. Look at its SQLSTATE to distinguish
+these cases:
+
+- **Class 08:** a connection exception. This includes protocol errors (08P01),
+  such as binding the wrong number of values.
+- **57P01–57P05:** PostgreSQL refused or ended the session, for example during
+  shutdown or after an administrator terminated the backend.
+- **25P03 and 25P04:** a session timeout.
+- **53300:** the server had no free connection slot. A later attempt may
+  succeed.
+- **Socket failure without a server code:** a dropped connection such as
+  `ECONNRESET` or `EPIPE` reports 08006. Failure to open it reports 08001.
+
+</details>
+
+Both drivers expose `kind` and `sqlState`. If PostgreSQL supplies them, the
+error also includes the table, column, constraint and detail.
+
+The driver's own error is its `cause`, and that error's fields (`code`, `errno`,
+`hint`, …) are copied onto it, so `sqlState(error)` and `databaseError(error)`
+read it as before. A custom driver or executor throws whatever it throws;
+`databaseError()` describes those too.
 
 ### PostgreSQL adapters
 
@@ -2682,153 +3230,196 @@ const db = createDatabase({ schema: appSchema, driver });
 ```
 
 `symmetria/driver` re-exports `symmetria/pg`. Both adapters compile the same
-PostgreSQL SQL and normalize execution results to `{ rows, affectedRows }`. The
-`pg` adapter accepts `pg.PoolConfig` options plus `url` and `profiler`; its type
-declarations describe those options themselves, so TypeScript projects need no
-`@types/pg`. The Bun adapter accepts Bun SQL PostgreSQL options plus `profiler`.
-Both preserve bigint and numeric values. The `pg` adapter installs parsers per
-pool, leaving global node-postgres configuration untouched, and sets the output
-settings its parsers rely on for every new connection (`DateStyle` ISO,
-`IntervalStyle` postgres, `bytea_output` hex, `extra_float_digits` 1), so a
-database or role that prints dates, intervals, binary values or doubles another
-way still reads correctly. `bytea` inside nested results is also read in the
-`escape` form on either adapter.
+PostgreSQL SQL and normalize execution results to `{ rows, affectedRows }`.
+
+The `pg` adapter accepts `pg.PoolConfig` options plus `url` and `profiler`; its
+type declarations describe those options themselves, so TypeScript projects need
+no `@types/pg`. The Bun adapter accepts Bun SQL PostgreSQL options plus
+`profiler`. Both preserve bigint and numeric values.
+
+The `pg` adapter installs parsers per pool, leaving global node-postgres
+configuration untouched, and sets the output settings its parsers rely on for
+every new connection (`DateStyle` ISO, `IntervalStyle` postgres, `bytea_output`
+hex, `extra_float_digits` 1), so a database or role that prints dates,
+intervals, binary values or doubles another way still reads correctly.
+
+`bytea` inside nested results is also read in the `escape` form on either
+adapter.
 
 #### Prepared statements on pg
 
 `postgres({ url, prepare: true })` on the `pg` adapter sends every read and
 write that has values as a named prepared statement, which PostgreSQL parses
 once per connection instead of on every call: on a local database a point read
-took 15% less time and a list with a JOIN 27% less, a nested read 6%. It is off
-unless set, for three reasons that are PostgreSQL's own. A connection pooler in
-transaction mode must support prepared statements (PgBouncer 1.21+ with
-`max_prepared_statements`).
+took 15% less time and a list with a JOIN 27% less, a nested read 6%.
+
+It is off unless set, for three reasons that are PostgreSQL's own. A connection
+pooler in transaction mode must support prepared statements (PgBouncer 1.21+
+with `max_prepared_statements`).
 
 After several executions PostgreSQL may switch a prepared statement to one
 general plan for all values, which is usually as good and occasionally much
 worse than a plan made for each value (`plan_cache_mode = force_custom_plan`
-keeps the latter). And when a migration changes the type of a column a prepared
-statement reads, PostgreSQL refuses the statement with "cached plan must not
-change result type": outside a transaction the adapter prepares it again under a
-new name and runs it, so the call succeeds; inside one the error has already
-aborted the transaction, so that one transaction fails and the next one prepares
-the statement again.
+keeps the latter).
+
+And when a migration changes the type of a column a prepared statement reads,
+PostgreSQL refuses the statement with "cached plan must not change result type":
+outside a transaction the adapter prepares it again under a new name and runs
+it, so the call succeeds; inside one the error has already aborted the
+transaction, so that one transaction fails and the next one prepares the
+statement again.
 
 A statement that binds a value to the retyped column, in a filter or a write, is
 another matter: on a connection that prepared it, PostgreSQL keeps the
 parameter's old type, so a value only the new type holds is refused there
 (`out of range for type integer`, `operator does not exist`) until the
-connection is replaced. Restart the application, or close its pool, after a
-migration that changes a column's type. At most 500 statement texts get a name;
-texts beyond that (IN lists and literal limits of every length) are sent
-unnamed.
+connection is replaced.
+
+Restart the application, or close its pool, after a migration that changes a
+column's type. At most 500 statement texts get a name; texts beyond that (IN
+lists and literal limits of every length) are sent unnamed.
 
 #### Prepared statements on Bun
 
 Bun's pool prepares statements by default and turns it off with
-`prepare: false`. Bun's pool has no place to run the output settings' `SET`
-statements on a new connection, and it sends most values in binary, which these
-settings do not touch; where a database or role changes `IntervalStyle`,
-`extra_float_digits` or `bytea_output`, give the defaults to the Bun adapter
-yourself:
-`postgres({ url, connection: { IntervalStyle: "postgres", extra_float_digits: 1, bytea_output: "hex" } })`
-(a connection pooler must allow these start-up parameters, which is why the
-adapter does not send them unasked). Bun.SQL cannot read a `bytea` column in the
-`escape` form; the query fails with an error that names this option.
+`prepare: false`.
+
+Bun sends most values in binary, so text settings rarely matter. If your
+database or role changes output formats, pass the expected defaults when you
+create the pool:
+
+```ts
+import { postgres } from "symmetria/bun";
+
+const driver = postgres({
+  url,
+  connection: {
+    IntervalStyle: "postgres",
+    extra_float_digits: 1,
+    bytea_output: "hex",
+  },
+});
+```
+
+Bun has no hook to run SET statements on each new connection. A connection
+pooler must allow these startup parameters, so the adapter only sends them when
+you ask for them.
+
+Bun.SQL cannot read a `bytea` column in the `escape` form; the query fails with
+an error that names this option.
 
 Transactions and nested savepoints reserve a single connection, and its
 operations run one at a time in the order they start on both drivers. Use
 `driver.session(async session => { ... })` for connection-local settings,
-temporary tables and advisory locks across statements. A session provides
-`execute`, `transaction` and `cancel`; cancellation uses a separate connection
-and works with a one-connection application pool. A session's connection is
-closed afterwards, so its settings, locks and temporary tables never reach other
-queries; a transaction it left open is discarded with it. PostgreSQL answers the
-`COMMIT` of a transaction that a failed statement has aborted with `ROLLBACK`
-and no error; both adapters turn that answer into an error ("the transaction was
-rolled back, not committed"), for `$transaction` and for a `COMMIT` a session
-sends by hand, however it is written (`commit`, `END`, `COMMIT WORK`,
-`COMMIT AND CHAIN`, with comments, with semicolons and empty statements beside
-it as in `;COMMIT;;`). Two statements sent as one text are not checked. Settings
-every connection needs belong in the connection options, such as
-`?options=-c search_path=app` in the URL, not in a `SET` on the pool. Await
-every operation before returning from transaction/session callbacks. Their
-handles expire afterwards.
+temporary tables and advisory locks across statements.
+
+A session provides `execute`, `transaction` and `cancel`; cancellation uses a
+separate connection and works with a one-connection application pool. A
+session's connection is closed afterwards, so its settings, locks and temporary
+tables never reach other queries; a transaction it left open is discarded with
+it.
+
+**A rolled-back transaction is an error.** After a failed statement aborts a
+transaction, PostgreSQL may answer COMMIT with ROLLBACK and no error. Both
+adapters report “the transaction was rolled back, not committed”.
+
+This applies to `$transaction` and to a single commit sent through a session.
+The check recognizes `END`, `COMMIT WORK` and `COMMIT AND CHAIN`, regardless of
+case, comments or surrounding empty statements such as `;COMMIT;;`.
+
+Two statements sent as one text are not checked. Settings every connection needs
+belong in the connection options, such as `?options=-c search_path=app` in the
+URL, not in a `SET` on the pool. Await every operation before returning from
+transaction/session callbacks. Their handles expire afterwards.
 
 #### Close the connection pool
 
 `driver.close()` rejects new work, ends the transactions of open `stream()`
 loops (see [Streaming rows](#streaming-rows)), drains already accepted queries,
 transactions and sessions, then closes the pools. Repeated close calls share the
-same promise. A close started by code that runs inside a transaction or session
-of the same driver that is still open is refused ("close() was called inside a
-transaction() of the same driver that is still open, and is refused: …"), and
-the pool stays open; `$close()` inside `$transaction()` has the same rule.
+same promise.
+
+A close started by code that runs inside a transaction or session of the same
+driver that is still open is refused ("close() was called inside a transaction()
+of the same driver that is still open, and is refused: …"), and the pool stays
+open; `$close()` inside `$transaction()` has the same rule.
 
 Awaited there, the close would wait for the callback that awaits it, and nothing
 tells an awaited close from one that is only started: a close the callback does
 not await is refused too, and so is one called from a timer or a signal handler
-that was set inside the transaction or session and fires while it is open. Close
-the driver after the transaction or session has ended, and set shutdown timers
-and handlers outside them. `db.$close()` asks the driver before it closes
-anything: where the driver would refuse, `$close()` rejects with the driver's
-refusal, calls no `close()` and ends no stream, also when the database was given
-a wrapper that spreads the driver (`{ ...driver, close }`), `traced()` or a
-driver with a profiler.
+that was set inside the transaction or session and fires while it is open.
+
+Close the driver after the transaction or session has ended, and set shutdown
+timers and handlers outside them.
+
+`db.$close()` asks the driver before it closes anything: where the driver would
+refuse, `$close()` rejects with the driver's refusal, calls no `close()` and
+ends no stream, also when the database was given a wrapper that spreads the
+driver (`{ ...driver, close }`), `traced()` or a driver with a profiler.
 
 A driver object that does not carry the driver's own members along is closed
 unasked: the refusal then comes from its `close()`, after the database's open
 streams were ended. Ordinary SQL errors preserve healthy connections; a
 connection that was lost or ended by the server, even in the middle of a query,
-is discarded so the next query gets a fresh one. So is a connection on which a
-statement failed without the server's answer, such as one that ran longer than
-node-postgres's `query_timeout`: the statement may still run, `BEGIN` and
-`COMMIT` included, so the connection is closed instead of going back to the
-pool, after a `ROLLBACK` where one can still be sent.
+is discarded so the next query gets a fresh one.
+
+So is a connection on which a statement failed without the server's answer, such
+as one that ran longer than node-postgres's `query_timeout`: the statement may
+still run, `BEGIN` and `COMMIT` included, so the connection is closed instead of
+going back to the pool, after a `ROLLBACK` where one can still be sent.
 
 A pooled connection whose `BEGIN` the server refuses, because a `BEGIN` sent as
 plain SQL had left it inside a transaction block or the server has ended its
 session, is closed too, so the next transaction gets another one; inside
 `driver.session()` a refused `BEGIN` changes nothing, and a transaction the
-session opened by hand stays as it was. All schema and query APIs also support
-custom PostgreSQL executors.
+session opened by hand stays as it was.
+
+All schema and query APIs also support custom PostgreSQL executors.
 
 #### Transaction pooling (PgBouncer)
 
 Behind a pooler in transaction mode (PgBouncer `pool_mode = transaction`, and
 the transaction-mode ports of hosted poolers), each transaction and each
 statement outside one may run on a different server connection, and other
-clients use the same server connections in between. Queries, `prepare()`d
-queries, `$transaction` (with savepoints, isolation levels and `retries`),
-`stream()` (it reads inside a transaction), scoped databases and nested writes
-work there on both adapters, with these settings:
+clients use the same server connections in between.
 
-- Bun.SQL: pass `prepare: false`, as in `postgres({ url, prepare: false })`.
-  Bun.SQL otherwise names its prepared statements per connection, and through
-  such a pooler one client's statement can reach a server that already has
-  another statement under that name: the query then fails ("prepared statement …
-  already exists") or binds its parameters to the other statement. PgBouncer
-  1.21+ with `max_prepared_statements` above 0 (200 by default since 1.22)
-  tracks named statements itself, and then the default works too. The `pg`
-  adapter needs nothing: it sends unnamed statements, unless `prepare: true`
-  names them, which needs that PgBouncer setting as well.
-- Settings for every connection: PgBouncer passes `options=-c search_path=…`
-  from the URL only for parameters it tracks. `search_path` needs
-  `track_extra_parameters = search_path` and PostgreSQL 18, the first version
-  that reports it to the pooler; before that a pooled server connection keeps
-  whatever `search_path` its previous client had. Set it for the role instead
-  (`ALTER ROLE app SET search_path = app`) and leave it out of the URL. Other
-  `-c` options are refused at connect time.
-- A `SET` outside a transaction changes whichever server connection ran it and
-  stays there for other clients; use `SET LOCAL` inside `$transaction`.
+Queries, prepared queries, transactions, savepoints, scoped databases and nested
+writes work on both adapters. A stream also works because it reads inside a
+transaction.
+
+| Adapter       | Setting for transaction pooling                                                               |
+| ------------- | --------------------------------------------------------------------------------------------- |
+| Bun.SQL       | Use `postgres({ url, prepare: false })` unless the pooler tracks named statements.            |
+| node-postgres | The default sends unnamed statements. Only enable `prepare: true` if the pooler tracks names. |
+
+Without tracking, a named statement can reach a server where another client
+already used that name. PostgreSQL can reject the duplicate or bind values to
+the other statement. PgBouncer 1.21 and later can track names when
+`max_prepared_statements` is positive. The default has been 200 since 1.22.
+
+**Connection settings.** A SET outside a transaction can affect the next client
+to use the connection. Use SET LOCAL inside a transaction instead.
+
+For a fixed search path, set it on the role and omit it from the URL:
+
+```sql
+ALTER ROLE app SET search_path = app;
+```
+
+PgBouncer forwards startup options only for parameters it tracks. To set the
+search path via the URL you need `track_extra_parameters = search_path` and
+PostgreSQL 18 or later. Earlier versions do not report it to PgBouncer.
+Unsupported `-c` options fail at connection time.
 
 `driver.session()` cannot pin a server connection there: each of its statements
 may run on a different one, so session settings, temporary tables and session
 advisory locks (`pg_advisory_lock`) do not carry over to the next statement and
-can be left behind for other clients. `session.cancel()` cancels by process ID
-and may stop another client's statement. Use `$transaction` with
-`pg_advisory_xact_lock` and `SET LOCAL` instead, or connect directly for work
-that needs a session. Kit migrations detect such a connection (see
+can be left behind for other clients.
+
+`session.cancel()` cancels by process ID and may stop another client's
+statement. Use `$transaction` with `pg_advisory_xact_lock` and `SET LOCAL`
+instead, or connect directly for work that needs a session. Kit migrations
+detect such a connection (see
 [execution modes](#execution-modes-timeouts-and-plans)).
 
 ## Arrays
@@ -2871,16 +3462,21 @@ elements use the column's codec, so `bigint[]` and `timestamptz[]` round-trip
 exactly.
 
 Array elements are non-null: `int.array` is `number[]`, and `.nullable` makes
-the whole array nullable, not its elements. PostgreSQL arrays can still hold
-NULL elements written outside Symmetria; reading one throws
-(`integer[] value from the database contains a NULL element`) rather than
-returning a value its type does not allow, and writing one fails the write too.
+the whole array nullable, not its elements.
+
+PostgreSQL arrays can still hold NULL elements written outside Symmetria;
+reading one throws (`integer[] value from the database contains a NULL element`)
+rather than returning a value its type does not allow, and writing one fails the
+write too.
+
 Drop them in SQL where such data exists, for example
 ``sql.of(bigint.array)`array_remove(${post.scores}, NULL)` ``. `jsonb` arrays
-are the exception: JSON `null` is one of their values. An array column also has
-one dimension: a value of two or more, which only SQL written outside Symmetria
-stores, throws when it is read (`multidimensional arrays are not supported`)
-rather than come back as wrong elements.
+are the exception: JSON `null` is one of their values.
+
+An array column also has one dimension: a value of two or more, which only SQL
+written outside Symmetria stores, throws when it is read
+(`multidimensional arrays are not supported`) rather than come back as wrong
+elements.
 
 ## Full-text search
 
@@ -2949,35 +3545,55 @@ console.log(query.toSQL());
 
 ### Match words and phrases
 
+Compare “Typed SQL” with “SQL typed”. Both contain the same two words, but only
+the first matches the phrase “typed SQL”.
+
+<!-- explore:search -->
+
 `text.search(query, options)` compiles to
 `to_tsvector(language, column) @@ <parser>(language, query)` and `searchRank()`
 to `ts_rank(...)`; the configuration defaults to `"simple"`. A `tsvector` column
-is matched and ranked as it is, without `to_tsvector()`. `options.mode` picks
-the parser: `websearch` (default; quoted phrases, `or`, `-excluded`), `plain`
-(all words), `phrase` (the words in order) or `raw` (`to_tsquery` syntax such as
-`post:*`, which raises on malformed input, so do not pass user text unchecked).
+is matched and ranked as it is, without `to_tsvector()`.
 
-`searchDocument(parts, { language })` builds one document from a column, an
-array of columns, or a weight map `{ A, B, C, D }`; each part is wrapped in
-`coalesce(…, '')` (`coalesce(…, '{}')` for a JSON part, and a part of a type
-known not to be text, such as an enum, `uuid`, `numeric`, a date or an array,
-reads as its text, `(part)::text`) and weighted with `setweight()`, and queries
-against the document use its configuration unless they name another. A
-`customType()` is read as its `base`; without one it is read as it is, since a
-domain may be text or JSON.
+| Mode                  | What the input means                                | Example                                                                             |
+| --------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `websearch` (default) | Quoted phrases, alternatives with OR and exclusions | `SQL -typed` excludes titles containing “typed”.                                    |
+| `plain`               | All words must match, in any order.                 | `typed SQL` matches both titles.                                                    |
+| `phrase`              | Words must appear in sequence.                      | `typed SQL` matches only the first title.                                           |
+| `raw`                 | PostgreSQL's `to_tsquery` syntax                    | `post:*` matches a prefix. Invalid syntax raises an error, so validate input first. |
 
-The same holds for `search()`, `searchRank()` and `searchHeadline()`. `schema()`
-cannot check a custom type without `base`: one over a domain of a date or over
-an extension's type (`ltree`, `hstore`) fails only when the index is migrated or
-the query runs, and so does one over a jsonb domain in `searchDocument()`
-(`search()`, `searchRank()` and `searchHeadline()` read a jsonb domain by its
-string values). Declare `base` for a domain (`base: "jsonb"` reads it as JSON),
-an enum type with `oneOf(…).typeName(…)`, and keep the text of an extension's
-type in a text column to search it.
+**Search several fields together.** `searchDocument` accepts one column, an
+array of columns or a map of weights from A to D. A query uses the document's
+language unless you override it.
+
+<details>
+<summary>How document fields and custom types become searchable text</summary>
+
+Symmetria uses `coalesce` to replace a missing part with an empty string, or an
+empty object for JSON. It casts known non-text types such as enums, UUIDs,
+numbers, dates and arrays to text. PostgreSQL applies each part's weight with
+`setweight`.
+
+For a custom type, document construction, search, ranking and highlighting use
+the declared `base`. Without one Symmetria passes the value through: a domain
+might already be text or JSON.
+
+If the domain wraps a date or an extension type such as `ltree` or `hstore`, the
+problem may surface only when you migrate an index or run a query. A domain over
+jsonb also needs a base for document construction, though direct matching,
+ranking and highlighting can read its string values.
+
+Declare `base: "jsonb"` for a JSON domain. For an enum, use
+`oneOf(…).typeName(…)`. For extension types, keep the searchable text in a text
+column.
+
+</details>
 
 Declaring the same expression with `index(...).using("gin")` in `.indexes()`
 makes the GIN index usable by the query: the index reads every part as the query
-does. Such an index cannot hold an enum, a `date`, an `interval`, `money`, a
+does.
+
+Such an index cannot hold an enum, a `date`, an `interval`, `money`, a
 timestamp, a range, a multirange or an array (or a `customType()` whose `base`
 is one of them), whose text PostgreSQL does not count as fixed (a renamed enum
 value, the session's `DateStyle`): `schema()` refuses it, and queries still
@@ -2988,25 +3604,42 @@ search those columns.
 `searchRank(query, { weights, normalization, coverDensity })` returns a number,
 or `null` when the text or query column is NULL. PostgreSQL takes the weights in
 D, C, B, A order. In this example the title (A) has weight `1` and the body (B)
-has weight `0.4`. Normalization `32` divides each score by itself plus one,
-keeping the same order. Set `coverDensity: true` to use `ts_rank_cd()`, which
-also accounts for how close the matching words are to each other.
+has weight `0.4`.
 
-`searchHeadline(query, options)` renders `ts_headline()` over the column's text
-(not on a `tsvector` column, which keeps no text); `startSel`, `stopSel`,
-`maxWords`, `minWords`, `shortWord`, `highlightAll`, `maxFragments` and
-`fragmentDelimiter` map to PostgreSQL's options. Query strings bind as
-parameters and work with `prepare()`.
+Normalization `32` divides each score by itself plus one, keeping the same
+order. Set `coverDensity: true` to use `ts_rank_cd()`, which also accounts for
+how close the matching words are to each other.
+
+`searchHeadline` calls PostgreSQL's `ts_headline` on the original text. It
+cannot highlight a stored search vector because the vector no longer contains
+the source text.
+
+- **Markers:** `startSel` and `stopSel` surround matches.
+- **Length:** `minWords`, `maxWords` and `shortWord` control excerpt boundaries.
+- **Fragments:** `highlightAll`, `maxFragments` and `fragmentDelimiter` control
+  how much of the document to show and how to join excerpts.
+
+Query strings bind as parameters and work with `prepare()`.
 
 ### Store the search document
 
-An explicit `tsvector` column can be written by the application using `sql` from
-`symmetria`:
-``insert({ title, document: sql.of(tsvector)`to_tsvector('english', ${title})` })``
-(a plain string is rejected by the types). Keep this column current with a
-trigger or the write path. Alternatively, index `searchDocument()` directly, as
-above, or use [`fullText()`](#word-and-vector-indexes) to have PostgreSQL
-maintain a generated column.
+After connecting the schema above, supply a typed SQL expression for the
+`document` column. TypeScript rejects a plain string.
+
+```ts
+import { sql } from "symmetria";
+
+const title = "Typed SQL";
+await db.posts.insert({
+  title,
+  document: sql.of(tsvector)`to_tsvector('english', ${title})`,
+});
+```
+
+Keep this column current with a trigger or the write path. Alternatively, index
+`searchDocument()` directly, as above, or use
+[`fullText()`](#word-and-vector-indexes) to have PostgreSQL maintain a generated
+column.
 
 ## Vectors (pgvector)
 
@@ -3051,52 +3684,69 @@ const matches = await db.documents(
 ```
 
 `vector(n)` from `symmetria/vector` declares a pgvector column; `vector()`
-accepts any length, but indexes need a fixed one. `halfvec(n)` is the same in
-half precision (pgvector 0.7+): half the space for the column and its index,
-HNSW indexes of up to 4,000 dimensions instead of 2,000, and the
-`halfvec_l2_ops` / `halfvec_cosine_ops` / `halfvec_ip_ops` operator classes.
+accepts any length, but indexes need a fixed one.
+
+`halfvec(n)` is the same in half precision (pgvector 0.7+): half the space for
+the column and its index, HNSW indexes of up to 4,000 dimensions instead of
+2,000, and the `halfvec_l2_ops` / `halfvec_cosine_ops` / `halfvec_ip_ops`
+operator classes.
+
 Values, distances and parameters work the same on both. Embeddings are written
 and read as plain `number[]`; the row type is the branded `Vector`, which has no
 array or JSON methods.
 
-Distances return `number` (`number | null` when either side can be NULL) and
-work in projections, `where` and `orderBy`: `l2Distance` (`<->`),
-`cosineDistance` (`<=>`, 0 for the same direction, 2 for opposite),
-`innerProduct` (`<#>`, PostgreSQL's negative inner product, so smaller is more
-similar) and `l1Distance` (`<+>`, pgvector 0.7+). The argument is a `number[]`,
-another vector column or expression, or a `prepare()` parameter declared with
-`vector(n)`; it binds as `(SELECT $1::text::vector)`, so the statement reads it
-once.
+Select a distance, filter by it or order by it. The result is a number, or
+`null` when an operand is NULL.
+
+| Method           | Operator | How to read the score                                                                         |
+| ---------------- | -------- | --------------------------------------------------------------------------------------------- |
+| `l2Distance`     | `<->`    | Straight-line distance. Identical vectors have distance zero.                                 |
+| `cosineDistance` | `<=>`    | Zero means the same direction; two means opposite directions.                                 |
+| `innerProduct`   | `<#>`    | PostgreSQL returns the negative inner product, so smaller scores mean a larger inner product. |
+| `l1Distance`     | `<+>`    | Sum of absolute differences across dimensions. Requires pgvector 0.7 or later.                |
+
+The argument is a `number[]`, another vector column or expression, or a
+`prepare()` parameter declared with `vector(n)`; it binds as
+`(SELECT $1::text::vector)`, so the statement reads it once.
 
 Written as a bare cast, it would be read again for every row compared whenever
 PostgreSQL plans the statement once for all values, which it may do from the
 sixth run of a statement a connection keeps prepared (Bun's default): for a
-vector of 1024 numbers that made a filtered search 15 to 30 times slower. Such a
-plan for all values still sorts every row a `where` leaves rather than following
-the vector index, about 3 µs a row; where filtered searches over many rows
-matter, `postgres({ url, prepare: false })` plans each statement for its values.
+vector of 1024 numbers that made a filtered search 15 to 30 times slower.
+
+Such a plan for all values still sorts every row a `where` leaves rather than
+following the vector index, about 3 µs a row; where filtered searches over many
+rows matter, `postgres({ url, prepare: false })` plans each statement for its
+values.
+
 Nearest-neighbour queries are `orderBy` a distance plus `limit`, which lets HNSW
 and IVFFlat indexes serve them.
 
 An HNSW index is approximate in a way that can silently lose rows: it picks
 `hnsw.ef_search` candidates (40 unless set) and applies the query's other
 filters afterwards, so `limit: 100`, or a `where` that most neighbours fail,
-would return fewer rows than exist. Every query ordered by an ascending distance
-with a `limit` therefore widens the index scan for its own statement: the index
-returns as many rows as `limit` and `offset` ask for (1000 is pgvector's
-ceiling) and, from pgvector 0.8, keeps scanning in exact order until enough rows
-pass the filters (`hnsw.iterative_scan = strict_order`). The settings are made
-with `set_config(…, true)`, which lasts for the transaction; outside
-`$transaction()` that is the one statement. A filter that keeps very few rows
-makes the index look far, so index the filter column as well: PostgreSQL then
-sorts those few rows exactly instead. An IVFFlat index the schema declares on
-the column reads on past its nearest lists in the same way
-(`ivfflat.iterative_scan = relaxed_order`); it then returns rows only roughly in
-order, so the statement sorts the rows it got once more, exactly. How many lists
-it starts with is still `ivfflat.probes`, yours to set. `page()` ordered by a
-distance compares rows exactly, without the vector index, since pages must cover
-every row once; `stream()` plans its cursor to read every row
-(`cursor_tuple_fraction = 1`), so it returns what `await` returns. Inside
+would return fewer rows than exist.
+
+Every query ordered by an ascending distance with a `limit` therefore widens the
+index scan for its own statement: the index returns as many rows as `limit` and
+`offset` ask for (1000 is pgvector's ceiling) and, from pgvector 0.8, keeps
+scanning in exact order until enough rows pass the filters
+(`hnsw.iterative_scan = strict_order`).
+
+The settings are made with `set_config(…, true)`, which lasts for the
+transaction; outside `$transaction()` that is the one statement. A filter that
+keeps very few rows makes the index look far, so index the filter column as
+well: PostgreSQL then sorts those few rows exactly instead.
+
+An IVFFlat index the schema declares on the column reads on past its nearest
+lists in the same way (`ivfflat.iterative_scan = relaxed_order`); it then
+returns rows only roughly in order, so the statement sorts the rows it got once
+more, exactly. How many lists it starts with is still `ivfflat.probes`, yours to
+set.
+
+`page()` ordered by a distance compares rows exactly, without the vector index,
+since pages must cover every row once; `stream()` plans its cursor to read every
+row (`cursor_tuple_fraction = 1`), so it returns what `await` returns. Inside
 `$transaction()` the setting is back to its earlier value once the cursor is
 declared.
 
@@ -3157,64 +3807,76 @@ const found = await db.chunks.search(
 
 ### Word and vector indexes
 
-`about` is a name of your choosing; a table may declare several searches, in one
-`.search()` call or in several, of which only one may rank words with `bm25()`:
-pg_search allows one `bm25` index per table, so `schema()` refuses a second such
-search (name all the columns in one, or declare the others with `fullText()`,
-which has no such limit). Each has `words`, `meaning` or both:
+Choose any name for a search. You can declare several together or call
+`.search()` more than once.
 
-- `words: fullText(parts, { language })` uses PostgreSQL's own full-text search,
-  which every server has. The document is kept in a hidden generated column
-  (`aboutWords`, `tsvector GENERATED ALWAYS AS (…) STORED`) with a GIN index:
-  PostgreSQL computes it on every write, also for rows written outside
-  Symmetria, and ranking reads it instead of parsing the text of every matching
-  row again. Adding the search to a table with rows computes the column for all
-  of them, which rewrites the table once.
-- `words: bm25(parts)` ranks with BM25, which weighs rare words more than common
-  ones and long texts more fairly; it needs the `pg_search` extension (ParadeDB,
-  for example the `paradedb/paradedb` image) and creates its `bm25` index. The
-  server must load the library (`shared_preload_libraries = 'pg_search'`); the
-  image sets that when it creates a data directory, so a database first created
-  by another image needs the setting and a restart. `parts` is a column, an
-  array of columns, or a weight map `{ A, B, C, D }` in which `A` counts most.
+The `pg_search` extension allows one BM25 index per table. To search more
+columns, include them in that index or use PostgreSQL's built-in full-text
+search for the other declarations. The schema rejects a second BM25 index.
 
-  `language` is a text search configuration; the default `"simple"` does no
-  stemming and works for any language. The columns are the table's text columns
-  (`text`, `varchar`, `char`, `citext`; `bm25()` takes all of them but
-  `char(n)`). `fullText()` also reads `uuid`, `numeric`, `inet` and `time`
-  columns as their text, and refuses an enum, a `date`, an `interval`, `money`,
-  a timestamp, a range, a multirange or an array of any type: their text can
-  change (a renamed enum value, the session's `DateStyle`) or PostgreSQL does
-  not count it as fixed, which the generated column cannot follow.
+| When you want to match…                                               | Declare                                | What PostgreSQL stores                                 |
+| --------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------ |
+| Words on a standard PostgreSQL server                                 | `words: fullText(parts, { language })` | A generated search document and a GIN index            |
+| Words with more weight for rare terms and adjustments for text length | `words: bm25(parts)`                   | A BM25 index from `pg_search`                          |
+| Similar ideas even when the words differ                              | `meaning: model(...columns)`           | A vector column and an HNSW cosine index from pgvector |
 
-  `bm25()` takes the types pg_search matches words in: `text`, `varchar`,
-  `citext`, `json` and `jsonb`, and arrays of `text` or `varchar` (`text.array`,
-  `varchar(40).array`). It refuses every other type of PostgreSQL's own
-  (`char(n)`, `name`, a `tsvector`, numbers, booleans, `bytea`, `uuid`, a date,
-  a range, any other array), and a `customType()` declared with a `base` whose
-  own type is not one of those (a domain, `ltree`): pg_search fails on them when
-  it creates the index or in every search. A `customType()` without `base` is
-  taken as it is. An embedding can use any column (see
-  [how values become text](#write-and-refresh-embeddings)).
+Supply one column, an array of columns or a weight map for word search. The
+weights run from A (most important) to D (least important).
 
-- `meaning: model(...columns)` keeps an embedding of those columns' text and
-  creates an HNSW cosine index. It needs pgvector. The embedding lives in a
-  column named after the search (`about`, `vector(1024)` for `voyage4`,
-  nullable) that is hidden: it is not a field of the row, whole-row reads and
-  `returning()` leave it out, and it can still be named in a query
-  (`chunk.about`, untyped). `model(...columns).half` keeps it in half precision
-  instead (`halfvec`, pgvector 0.7+): each number takes 2 bytes rather than 4,
-  so the column and its index take about half the space, and the order of search
-  results hardly changes. It also lets a model of up to 4,000 numbers be
-  indexed, where `vector` stops at 2,000.
+**Built-in full-text search.** The default language configuration, `"simple"`,
+keeps words as written rather than reducing them to a stem. PostgreSQL updates
+the hidden search document on every write, even outside Symmetria. Ranking reads
+that document instead of parsing each match again.
+
+Adding this search to an existing table computes the stored vector for every
+row, so PostgreSQL rewrites the table once.
+
+**BM25.** Load `pg_search` through `shared_preload_libraries`. The
+`paradedb/paradedb` image does this when it creates a data directory. If a
+different image initialized your database, set the option and restart the
+server.
+
+<details>
+<summary>Which columns can each word index read?</summary>
+
+Both accept text, variable-length character columns and case-insensitive text.
+For built-in search, fixed-length characters also work, and UUIDs, decimals,
+network addresses and times are read as text.
+
+A generated column needs an expression PostgreSQL considers immutable. Built-in
+search therefore rejects enums, dates, intervals, money, timestamps, ranges,
+multiranges and arrays. For example, renaming an enum label or changing the date
+format could change the text without a row update.
+
+BM25 accepts text, `varchar`, `citext`, JSON, jsonb and arrays of text or
+`varchar`. Other built-in types, including fixed-length strings and search
+vectors, fail because the extension cannot index or search them as words.
+
+A custom type with an explicit base must have a supported base. Without one,
+Symmetria passes the type through. Embeddings can use any column; see
+[how values become text](#write-and-refresh-embeddings).
+
+</details>
+
+**Embeddings.** The hidden, nullable column takes the name of the search. For
+example, `about` with Voyage 4 stores a vector of 1,024 numbers. Whole-row reads
+and `returning()` omit it. You can refer to it explicitly as `chunk.about`,
+without a typed field.
+
+With pgvector 0.7 or later, append `.half` to the model call to store two bytes
+per number instead of four. That roughly halves the column and index size and
+raises the index limit from 2,000 to 4,000 dimensions. Rounding can change the
+order of close matches.
 
 The extensions are recorded by the declaration itself: migrations start with
 `CREATE EXTENSION IF NOT EXISTS` for `vector` and `pg_search` as needed, without
-`extensions: [...]` in the schema options. Everything else is an ordinary column
-and ordinary indexes in the snapshot, so `generate`, `drift` and `rollback`
-treat a search like any other change; `pull` reads a full-text search back as
-its declaration (`words: fullText(…)`, without the column and index it creates)
-and a meaning search as its vector column and index.
+`extensions: [...]` in the schema options.
+
+Everything else is an ordinary column and ordinary indexes in the snapshot, so
+`generate`, `drift` and `rollback` treat a search like any other change; `pull`
+reads a full-text search back as its declaration (`words: fullText(…)`, without
+the column and index it creates) and a meaning search as its vector column and
+index.
 
 ### Choose an embedding model
 
@@ -3236,28 +3898,47 @@ represents each piece of text with 1,024 numbers.
 embedding's length, which becomes the column's type; models that can shorten
 their output are asked for that length, and those whose own output is longer
 than the 2,000 numbers pgvector indexes (`text-embedding-3-large`,
-`gemini-embedding-001`) default to 1,536. In half precision they can keep more:
-`meaning: openai("text-embedding-3-large", { size: 3072 })(chunk.content).half`.
-`openai(model, { baseUrl })` also reaches any server that speaks OpenAI's
-embeddings API.
+`gemini-embedding-001`) default to 1,536.
 
-`ollama()` reads `OLLAMA_HOST` as the `ollama` command does: an address without
-a scheme gets port 11434 (`127.0.0.1`, `localhost:11434`), a URL is used as it
-is (its port, credentials and path, as in `baseUrl`), and `0.0.0.0` (a server
-listening everywhere) is reached at `127.0.0.1`. Each request may take
-`timeoutMs` milliseconds, its answer included (60,000 unless given); a service
-that does not answer by then fails the write or search with an error that names
-it, instead of holding it, and the transaction it runs in, forever.
+To keep all 3,072 dimensions of the larger model, use half precision. This
+standalone declaration uses the OpenAI model instead of Voyage:
+
+```ts
+import { openai } from "symmetria/openai";
+
+const model = openai("text-embedding-3-large", { size: 3072 });
+const passages = table({
+  id: uuid.v4,
+  content: text,
+}).search((passage) => ({
+  about: { meaning: model(passage.content).half },
+}));
+```
+
+**Custom endpoints.** Set `baseUrl` to reach a server that implements OpenAI's
+embeddings API. For Ollama, `OLLAMA_HOST` follows the same rules as the
+command-line tool:
+
+- A bare address such as `127.0.0.1` defaults to port 11434.
+- A URL keeps its port, credentials and path.
+- The client connects to `127.0.0.1` when the server listens on `0.0.0.0`.
+
+Each request may take `timeoutMs` milliseconds, its answer included (60,000
+unless given); a service that does not answer by then fails the write or search
+with an error that names it, instead of holding it, and the transaction it runs
+in, forever.
 
 Aborting `signal` (an `AbortSignal`, such as one an application aborts at
-shutdown) fails the requests under way. A source without a module is one
-function, `embedder(size, async (texts, kind) => vectors)` from
-`symmetria/search`, where `kind` is `"document"` for rows and `"query"` for
-questions. A model is asked only when a row is written or a question is
-searched, so building the schema, generating migrations and tests with another
-model need no network. The request each module sends is tested against a
-stand-in; only Voyage's and Ollama's shapes were also exercised through a
-running application.
+shutdown) fails the requests under way.
+
+A source without a module is one function,
+`embedder(size, async (texts, kind) => vectors)` from `symmetria/search`, where
+`kind` is `"document"` for rows and `"query"` for questions.
+
+A model is asked only when a row is written or a question is searched, so
+building the schema, generating migrations and tests with another model need no
+network. The request each module sends is tested against a stand-in; only
+Voyage's and Ollama's shapes were also exercised through a running application.
 
 ### Write and refresh embeddings
 
@@ -3265,66 +3946,78 @@ running application.
 embedding, before the statement is sent. Rows created by a nested insert get
 theirs as well, with one request per `INSERT` the nested write sends (rows
 written alongside children are inserted one at a time); for many rows a bulk
-`insert()` per table asks fewer times. A row whose embedded column is a foreign
-key that a nested operation fills (`category: { connect: "billing" }` under a
-search that embeds `categoryId`) is embedded the same way, when the nested write
-inserts it with the key in place, so its text holds the key.
+`insert()` per table asks fewer times.
+
+A row whose embedded column is a foreign key that a nested operation fills
+(`category: { connect: "billing" }` under a search that embeds `categoryId`) is
+embedded the same way, when the nested write inserts it with the key in place,
+so its text holds the key.
 
 Where the nested write sends that key, or another embedded column of the row, as
 PostgreSQL stores it rather than as a value (a column that is not an integer,
 text, uuid, boolean or enum, such as a `numeric`, a `timestamptz` or an array,
 or one with a `customType()`), the text is not known and the row is written
-without an embedding for `reindex()` to compute. A row that brings its own
-(`{ ...row, about: vector }`) is written as it is. The text embedded is the
-values of the embedded columns as the application writes them, one paragraph
-each, in the order the search names them: a string as it is, a number, a bigint
-or a boolean as JavaScript writes it (`1.5`, `false`), a number in a `real`
-column as the column keeps it (`1 / 3` as `0.33333334`), a `Date` as its ISO
-text (`2026-11-23T10:00:00.000Z`), bytes as PostgreSQL writes them (`\x0102`),
-an array or an object as JSON, with its keys sorted (`{"a":1,"b":2}`) and the
-elements of a `bytea` or `real` array written so (`["\\x0102"]`), also in a
-`json` or `jsonb` column, where a JSON string is the string itself (`hello`).
+without an embedding for `reindex()` to compute.
+
+A row that brings its own (`{ ...row, about: vector }`) is written as it is.
+
+**What the model receives.** Each column becomes one paragraph, in the order you
+listed the columns in the search.
+
+| Input                           | Text sent for embedding                                                                                                             |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| String, including a JSON string | The contents without quotes                                                                                                         |
+| Number, bigint or boolean       | JavaScript's representation, such as `1.5` or `false`                                                                               |
+| PostgreSQL `real`               | The stored precision. One third becomes `0.33333334`.                                                                               |
+| `Date`                          | ISO text, for example `2026-11-23T10:00:00.000Z`                                                                                    |
+| Bytes                           | PostgreSQL hexadecimal notation, such as `\x0102`                                                                                   |
+| Array or object                 | JSON with sorted object keys, including in JSON columns. Arrays of bytes or `real` use the same conversions as individual elements. |
 
 A row whose text is empty or only spaces (as JavaScript's `\s` counts them,
 no-break spaces and byte order marks included), or not known before PostgreSQL
 writes it, is written without an embedding (`NULL`) for `reindex()` to compute:
 a column given as a SQL expression, a column left out that has a default, and a
-column an upsert leaves out, which the existing row keeps. An upsert's update
-list (`update: [...]`, `doUpdate(...)`) that names every embedded column updates
-the embedding with them; one that names only some of them clears it, since the
-stored text is partly unknown.
+column an upsert leaves out, which the existing row keeps.
+
+An upsert's update list (`update: [...]`, `doUpdate(...)`) that names every
+embedded column updates the embedding with them; one that names only some of
+them clears it, since the stored text is partly unknown.
 
 If the model fails, the write is rejected and nothing is sent. A write the rows
 already fail (a missing required column, a value its column cannot hold, an
 unknown column, a chained call that cannot be made) is rejected before the model
 is asked: the write is built once to check it, so the callbacks of its chained
-calls (`where`, `doUpdate`, `returning`) run twice. A nested insert checks each
-level's rows when that level is written, so a mistake in a child row is found
-after the model answered for the rows above it.
+calls (`where`, `doUpdate`, `returning`) run twice.
+
+A nested insert checks each level's rows when that level is written, so a
+mistake in a child row is found after the model answered for the rows above it.
 
 The write is still chained as usual (`returning()`, `onConflict()`); only
 `toSQL()` and `prepare()` on such a write throw, because the statement does not
-exist until the embedding does. That is any `insert()` or `upsert()` of a row
-whose embedded columns have text, whatever their type (a number or a date as
-well as a string); a row that brings its embedding, or whose text is empty or
-not known, has a `toSQL()`. Like any write it runs each time it is awaited,
-asking the model again.
+exist until the embedding does.
+
+That is any `insert()` or `upsert()` of a row whose embedded columns have text,
+whatever their type (a number or a date as well as a string); a row that brings
+its embedding, or whose text is empty or not known, has a `toSQL()`. Like any
+write it runs each time it is awaited, asking the model again.
 
 Inside `$transaction` it keeps the place in the transaction's order it took when
 it started: the model is asked at once, and the write runs in a savepoint that
 holds the connection until the model has answered, so operations started after
-it wait for it (embed beforehand and pass the vectors when that matters). As
-with chunked and nested inserts, a failure caught from such a write leaves the
-transaction usable.
+it wait for it (embed beforehand and pass the vectors when that matters).
+
+As with chunked and nested inserts, a failure caught from such a write leaves
+the transaction usable.
 
 #### Reindex missing embeddings
 
 An `UPDATE` that changes one of the embedded columns sets the embedding to
 `NULL` in the same statement, because it would describe the old text; an
-`UPDATE` that sets the embedding itself keeps what it sets. The row is found by
-its words meanwhile. `await db.chunks.search.reindex()` computes every missing
-embedding and resolves to the number of rows it embedded. Use it after adding a
-search to a table that already contains data:
+`UPDATE` that sets the embedding itself keeps what it sets.
+
+The row is found by its words meanwhile. `await db.chunks.search.reindex()`
+computes every missing embedding and resolves to the number of rows it embedded.
+Use it after adding a search to a table that already contains data:
 
 ```ts
 const missing = await db.chunks.search.missing();
@@ -3344,25 +4037,33 @@ The available options are:
   with increasing keys (`int.auto`, `uuid.v7`) the newest rows come first.
 
 `reindex()` reads each row's values through their codecs, as a query reads them,
-and builds the text as an insert does. So a row gets the text an insert of the
-values read gets; where PostgreSQL stores a value in its own form (a uuid's
-letter case, a `numeric`'s scale, an inet's `/32`, a `Date` in a `date` column),
-an insert embeds the value as written and `reindex()` the value as stored. A row
-whose embedded columns are all empty, spaces, NULL or JSON `null` has nothing to
-embed, so `reindex()` does not read it, and `missing()` does not count it.
+and builds the text as an insert does.
+
+So a row gets the text an insert of the values read gets; where PostgreSQL
+stores a value in its own form (a uuid's letter case, a `numeric`'s scale, an
+inet's `/32`, a `Date` in a `date` column), an insert embeds the value as
+written and `reindex()` the value as stored.
+
+A row whose embedded columns are all empty, spaces, NULL or JSON `null` has
+nothing to embed, so `reindex()` does not read it, and `missing()` does not
+count it.
 
 That is decided in SQL from the stored value; for a column whose codec changes
 the text (an encrypted or encoded column) the stored text decides, so a row
 whose stored text decodes to only spaces gets no embedding, yet stays counted
-and is read again by each call. A row whose embedded columns change while the
-model is answering keeps no embedding of the old values: it is skipped and
-embedded by the next call. A row that got an embedding in the meantime keeps it.
+and is read again by each call.
+
+A row whose embedded columns change while the model is answering keeps no
+embedding of the old values: it is skipped and embedded by the next call. A row
+that got an embedding in the meantime keeps it.
 
 Rows are found and paged by their primary key as stored, so a key that reads in
 another form (a `timestamptz` with microseconds, which a `Date` does not hold, a
 `numeric` read as a number, a `customType()` that decodes) is embedded once like
-any other. `await db.chunks.search.missing({ where })` counts the embeddings
-`reindex()` would compute now, which makes progress visible without SQL.
+any other.
+
+`await db.chunks.search.missing({ where })` counts the embeddings `reindex()`
+would compute now, which makes progress visible without SQL.
 
 ### Rank search results
 
@@ -3380,37 +4081,46 @@ A string is matched by words where the search declares them and embedded by the
 model where it declares a meaning. An array is an embedding you computed
 yourself, and `{ text, vector }` gives both without a call to the model. Any
 word of the question may match: a question shares few words with its answer.
+
 PostgreSQL's parser makes the words of a full-text question as it made the
 document's. Each word is asked bare and, where characters surround it that the
 parser keeps with it (a path's slash, a number's sign, a URL's query), also with
 them, so `İstanbul`, `/etc/hosts` and `-5` find the rows that contain them.
+
 Punctuation the parser drops (`keys?`, `(account,`) asks nothing more, and
 punctuation around a word never loses a row the bare word finds. The first 64
-distinct words of a question count. However long or repetitive a question is,
-the query it sends stays bounded: a word of more than 16 runs of letters and
-digits is asked by its first run, and the other spellings fit in 128 operands
-and 256 runs of letters and digits.
+distinct words of a question count.
+
+However long or repetitive a question is, the query it sends stays bounded: a
+word of more than 16 runs of letters and digits is asked by its first run, and
+the other spellings fit in 128 operands and 256 runs of letters and digits.
 
 A search runs each time it is awaited (or `execute()` is called), as a query
 does: a search object kept and awaited again finds rows written since and uses
-the current `$scope()` tenant. Its question is embedded once per search object
-and asked of the model again only after a failure. Inside `$transaction` a
-search that waits for the model keeps its place in the transaction's order, as a
-write that waits for an embedding does.
+the current `$scope()` tenant.
+
+Its question is embedded once per search object and asked of the model again
+only after a failure. Inside `$transaction` a search that waits for the model
+keeps its place in the transaction's order, as a write that waits for an
+embedding does.
 
 With `where`, or under `$scope()`, a search by meaning first counts the rows
-that pass the filter, up to 10,001. Up to 10,000 of them are ranked exactly, one
-by one, which a filter on an indexed column (a tenant, an owner, a note) makes a
-matter of milliseconds; more than that are ranked through the vector index,
-which then keeps scanning until `candidates` rows have passed the filter. An
-empty question finds nothing and asks no model.
+that pass the filter, up to 10,001.
+
+Up to 10,000 of them are ranked exactly, one by one, which a filter on an
+indexed column (a tenant, an owner, a note) makes a matter of milliseconds; more
+than that are ranked through the vector index, which then keeps scanning until
+`candidates` rows have passed the filter. An empty question finds nothing and
+asks no model.
 
 Each way of searching is a ranked list of primary keys in a CTE, limited to
 `candidates`; several lists are merged by reciprocal rank fusion, where a row
 scores `1 / (60 + its place)` in every list that has it, and the table is joined
-to the result. It is one statement, it runs under `$scope()` and inside
-`$transaction` like any query, and `await search.toSQL()` shows it. The table
-needs a single-column primary key.
+to the result.
+
+It is one statement, it runs under `$scope()` and inside `$transaction` like any
+query, and `await search.toSQL()` shows it. The table needs a single-column
+primary key.
 
 If the model fails at search time and the search also declares words, the rows
 are found by words alone and the result says so: `rows.partial` is
@@ -3436,28 +4146,35 @@ model reads it, so migrations follow both:
 Emptying a column is reported as destructive: `generate` refuses it without
 `--allow-destructive`, and `reindex()` computes the embeddings again after the
 migration. Snapshots written by releases before 3.3.0 did not record the model
-and the columns. The first `generate` after the upgrade records them: when the
-schema needs no other change it writes a migration without SQL (both files hold
-a `-- symmetria:` comment that says so; applying it changes nothing in the
-database), and `diff` announces it. Every change after that is noticed. A change
-made before that record was saved, such as a new model in the same step as the
-upgrade, is not noticed; clear the column by hand once.
+and the columns.
+
+The first `generate` after the upgrade records them: when the schema needs no
+other change it writes a migration without SQL (both files hold a
+`-- symmetria:` comment that says so; applying it changes nothing in the
+database), and `diff` announces it.
+
+Every change after that is noticed. A change made before that record was saved,
+such as a new model in the same step as the upgrade, is not noticed; clear the
+column by hand once.
 
 Changing the parts of `words: fullText(...)` changes the expression of its
 stored column, which PostgreSQL can only compute again: the migration drops and
 adds the column, which rewrites the table and builds every index on it again,
-the vector index included. The same happens when a column it reads changes its
-type, also to a wider one, which PostgreSQL refuses under a stored column.
-`generate` and `lint` say so in both cases; on a large table run such a
-migration in a quiet hour. A renamed column changes nothing in the table, and
-`lint` reports nothing for it.
+the vector index included.
+
+The same happens when a column it reads changes its type, also to a wider one,
+which PostgreSQL refuses under a stored column. `generate` and `lint` say so in
+both cases; on a large table run such a migration in a quiet hour. A renamed
+column changes nothing in the table, and `lint` reports nothing for it.
 
 A search by `words: bm25(...)` keeps the names of its columns inside the
-pg_search index. A migration that renames one of them, or the table's key
-column, drops the index before the rename and creates it again after it (`lint`:
-an index build that blocks writes); with the old names every search would fail,
-and after a renamed key every read and write of the table. Renaming any other
-column of the table is the single `RENAME COLUMN`.
+pg_search index.
+
+A migration that renames one of them, or the table's key column, drops the index
+before the rename and creates it again after it (`lint`: an index build that
+blocks writes); with the old names every search would fail, and after a renamed
+key every read and write of the table. Renaming any other column of the table is
+the single `RENAME COLUMN`.
 
 Not included: a search inside a nested relation (`note.chunks.search(...)`) and
 inside `$batch()`.
@@ -3475,11 +4192,12 @@ export const auth = betterAuth({
 ```
 
 `symmetria/better-auth` is a [better-auth](https://better-auth.com) database
-adapter; `better-auth` is an optional peer dependency. The auth tables are
-tables of your schema, keyed and named as better-auth names its models and
-fields (`user`, `session.userId`, `account`, `verification`, and whatever its
-plugins add), so they are migrated by `symmetria generate`, related to your own
-tables (`author: one(user)`) and queried like any other.
+adapter; `better-auth` is an optional peer dependency.
+
+The auth tables are tables of your schema, keyed and named as better-auth names
+its models and fields (`user`, `session.userId`, `account`, `verification`, and
+whatever its plugins add), so they are migrated by `symmetria generate`, related
+to your own tables (`author: one(user)`) and queried like any other.
 
 `npx auth generate` writes them through the adapter: a module of `table()`
 declarations and `authTables`, to spread into the schema.
@@ -3487,37 +4205,48 @@ declarations and `authTables`, to spread into the schema.
 ```ts
 import { authTables, user } from "./auth-schema";
 
-const posts = table({ id: int.auto, title: text, author: one(user).cascade });
+const posts = table({
+  id: int.auto,
+  title: text,
+  author: one(user).cascade,
+});
 export const appSchema = schema({ ...authTables, posts });
 ```
 
-Dates are `timestamptz`, ids are `text` (better-auth generates them, also as
-`generateId: "uuid"`; `generateId: "serial"` is refused when better-auth
-starts), a reference is `one(target)` or `maybe(target)` with better-auth's
-delete action (cascade unless it names another; `"no action"` is
-`.onDelete.noAction`, and `"set default"`, which sets NULL because the key has
-no default, is `.setNull` on an optional key and NO ACTION on a required one),
-and plugin tables come with the rest, with the indexes they declare (a
-single-field one becomes the column's `.unique` or `.index`).
+| Source in better-auth            | Generated declaration                                                                   |
+| -------------------------------- | --------------------------------------------------------------------------------------- |
+| Dates                            | `timestamptz`                                                                           |
+| IDs                              | Text generated by better-auth, including UUIDs. Serial ID generation fails at startup.  |
+| Required and optional references | `one(target)` and `maybe(target)`, respectively                                         |
+| Plugin tables                    | Their declared indexes come along. A single-column index becomes `.unique` or `.index`. |
+
+References cascade on deletion unless better-auth specifies another action. “No
+action” maps directly to `.onDelete.noAction`. With “set default” there is no
+explicit default, so an optional reference becomes null. A required reference
+uses NO ACTION.
 
 A reference whose key does not end in `Id` keeps its SQL name and gets a `…Id`
 key (`requestedBy: maybe(user).cascade.column("requested_by")` holds
-`requestedById`), one to another field names it (`.by("email")`). Field names
-you give better-auth (`user: { fields: { name: "full_name" } }`) become the SQL
-names under either casing (`name: text.named("full_name")`,
+`requestedById`), one to another field names it (`.by("email")`).
+
+Field names you give better-auth (`user: { fields: { name: "full_name" } }`)
+become the SQL names under either casing (`name: text.named("full_name")`,
 `user: one(user).column("owner")`) while the keys stay better-auth's field
 names; the adapter translates between the two, also when a name you give is
 another field's key (`fields: { image: "name", name: "full_name" }`).
 
 A model name that is not a JavaScript name keeps its key and gets an export name
 (`"auth-user": authUser`); such a field name is a quoted key
-(`"first-name": text.nullable`). A field declared as a list of literals
-(`type: ["pro", "free"]`) is a `oneOf("pro", "free")` enum column. Run it again
-after adding a plugin and generate a migration from the difference.
+(`"first-name": text.nullable`).
+
+A field declared as a list of literals (`type: ["pro", "free"]`) is a
+`oneOf("pro", "free")` enum column. Run it again after adding a plugin and
+generate a migration from the difference.
 
 `symmetriaAdapter(db, { usePlural, debugLogs })`: `usePlural` when the tables
-are keyed `users`, `sessions`; `npx auth generate` then writes them so. `db` may
-be a `$scope()` of the database. better-auth's transactions run inside
+are keyed `users`, `sessions`; `npx auth generate` then writes them so.
+
+`db` may be a `$scope()` of the database. better-auth's transactions run inside
 `db.$transaction`, a single-use row (a verification token) is taken by one
 `DELETE … RETURNING` while its filter still holds, which only one of two
 concurrent callers wins, a counter (`incrementOne`) changes one row while its
@@ -3527,17 +4256,20 @@ named in the error.
 Where values are compared as better-auth's SQL adapters compare them: a number
 for a string field as text, a missing (`undefined`) value and an ordering
 against `null` match no row, `null` in an `in` list matches nothing and makes a
-`not_in` list match no row. An enum column (a field declared as a list of
-literals) is compared and sorted as text, as those adapters store it: `gt` and
-`sortBy` go by spelling, not by the order of the list, and a value outside the
-list matches no row with `eq` and `in` and every row that holds a value with
-`ne` and `not_in`; written, such a value is PostgreSQL's to refuse.
+`not_in` list match no row.
+
+An enum column (a field declared as a list of literals) is compared and sorted
+as text, as those adapters store it: `gt` and `sortBy` go by spelling, not by
+the order of the list, and a value outside the list matches no row with `eq` and
+`in` and every row that holds a value with `ne` and `not_in`; written, such a
+value is PostgreSQL's to refuse.
 
 An operator the adapter does not know is refused rather than read as equality.
 An update or delete whose filter holds for every row (`not_in` an empty list) is
-refused; better-auth sends no where to mean every row. Numbers of a `bigint`
-field come back as numbers while they are safe integers. Joins are left to
-better-auth, which reads related rows with separate queries.
+refused; better-auth sends no where to mean every row.
+
+Numbers of a `bigint` field come back as numbers while they are safe integers.
+Joins are left to better-auth, which reads related rows with separate queries.
 
 ## Scoped databases
 
@@ -3551,8 +4283,8 @@ const tenant = db.$scope({
 
 await tenant.posts((post) => ({ id: post.id })); // WHERE "posts"."tenant_id" = $1
 await tenant.users((user) => ({ posts: user.posts.count() }));
-await tenant.posts.delete().where((post) => post.id.is(7));
-// Rejects with SYMMETRIA_OUT_OF_SCOPE: the row would leave the scope.
+// If post 7 belongs to this tenant, moving it outside the scope rejects
+// with SYMMETRIA_OUT_OF_SCOPE.
 await tenant.posts.byId(7).update({ tenantId: otherTenantId });
 ```
 
@@ -3563,65 +4295,87 @@ only; a relation path there is reported as such. Filter through relations in
 `$scope()` returns a database with the same type whose reads, updates and
 deletes of the scoped tables carry the predicate: root queries, `byId()`, unique
 lookups, shape projections, relation paths, explicit joins (in `ON`), nested
-collections and quantifiers. A scoped table keeps its scope when it is joined
-into a query of another database:
-`db.posts((post, { innerJoin }) => … innerJoin(tenant.users, …))` reads only the
-tenant's users, and a narrower `tenant.$scope({ users: … }).users` joined into a
-`tenant` query adds its own condition. A join source is a table, its alias or a
-derived table (`query.as("name")`); a query with its own fields or options
-(`where`, `limit`) is refused there, since a JOIN of its table would drop them.
+collections and quantifiers.
+
+A scoped table keeps its scope when it is joined into a query of another
+database: `db.posts((post, { innerJoin }) => … innerJoin(tenant.users, …))`
+reads only the tenant's users, and a narrower
+`tenant.$scope({ users: … }).users` joined into a `tenant` query adds its own
+condition.
+
+A join source is a table, its alias or a derived table (`query.as("name")`); a
+query with its own fields or options (`where`, `limit`) is refused there, since
+a JOIN of its table would drop them.
 
 `$scope()` takes an object whose properties are the callbacks: a plain object,
 or a class instance whose methods are named after the tables (called with the
-instance as `this`); inherited and non-enumerable properties count. A `Map`, a
-`Set`, an array, a function, a promise or no argument at all is refused, as is a
-key that names no table (a class instance's own fields other than functions may
-hold data for its methods).
+instance as `this`); inherited and non-enumerable properties count.
+
+A `Map`, a `Set`, an array, a function, a promise or no argument at all is
+refused, as is a key that names no table (a class instance's own fields other
+than functions may hold data for its methods).
 
 A scope must restrict rows: a callback whose result holds for every row is
-refused, whether `$scope()` runs it or a later execution does. The
-optional-filter idiom of `where` lists,
+refused, whether `$scope()` runs it or a later execution does.
+
+The optional-filter idiom of `where` lists,
 `(post) => and(tenant && post.tenantId.is(tenant))`, renders `TRUE` without a
 tenant, so the reads and writes of such a database reject with
 `the $scope() filter of "posts" holds for every row` instead of reaching every
-tenant's rows. The analysis is the one that refuses a `where()` holding for
-every row in an `UPDATE` or `DELETE` (see
-[INSERT, UPDATE, DELETE](#insert-update-delete)): `and()`, `isNot(null)` of a
-`NOT NULL` column, a condition together with its opposite, `like("%")` of a
-`NOT NULL` column (a uuid, date, timestamp or enum column too), the same
-interpolated alone into ``sql<boolean>`${…}` `` and the like.
+tenant's rows.
+
+Scopes use the same [whole-table filter check](#whole-table-writes) as updates
+and deletes. It recognizes, for example:
+
+- An empty AND group or a condition joined to its opposite with OR.
+- A not-null check on a column that cannot be null.
+- A pattern of just `%` on a required column, including UUIDs, dates, timestamps
+  and enums.
+
+Wrapping one of these conditions alone in a boolean SQL template still triggers
+the check.
 
 It looks for these forms and is no proof: a column inside arithmetic
 (`post.views.plus(1)`) or inside other SQL of a template
-(``sql`lower(${post.slug})` ``) is not caught. It catches a scope whose
-conditions were all skipped, or one written in such a form that holds for every
-row by itself; it does not catch a missing tenant beside another real condition:
+(``sql`lower(${post.slug})` ``) is not caught.
+
+It catches a scope whose conditions were all skipped, or one written in such a
+form that holds for every row by itself; it does not catch a missing tenant
+beside another real condition:
 `(post) => and(tenant && post.tenantId.is(tenant), post.deleted.is(false))`
 without a tenant reads every tenant's rows that are not deleted.
 
 Refuse a missing tenant before the query runs (throw where the request carries
-none), rather than skipping its condition. An emptied list is a condition in a
-scope, as it is not in a write: a denylist `(user) => user.id.notIn(blocked)`
-with nobody blocked admits every row, and `contains(required)` with nothing
-required, or `not(overlaps(excluded))` with nothing excluded, admits every row
-that holds a value. A narrower scope that adds nothing to the scope it narrows
-is allowed. To read every tenant on purpose, use the unscoped database.
+none), rather than skipping its condition.
+
+An emptied list is a condition in a scope, as it is not in a write: a denylist
+`(user) => user.id.notIn(blocked)` with nobody blocked admits every row, and
+`contains(required)` with nothing required, or `not(overlaps(excluded))` with
+nothing excluded, admits every row that holds a value.
+
+A narrower scope that adds nothing to the scope it narrows is allowed. To read
+every tenant on purpose, use the unscoped database.
 
 ### Scoped writes
 
 Writes are checked too, like a row-level security `WITH CHECK` policy: every row
 a scoped database inserts or updates must satisfy its table's scope as stored,
-after defaults and triggers. That covers flat, bulk and chunked inserts, the
-rows `onConflict().doNothing()` inserts, both paths of an upsert, `update()`
-with `where()` or `.all()`, lookup updates and every table a nested `create` or
-`connectOrCreate` writes. A row that would end up outside the scope, such as an
-insert for another tenant or `tenant.posts.update({ tenantId: otherTenant })`,
-fails the whole operation with code `SYMMETRIA_OUT_OF_SCOPE` and the table's
-name in `table`, and nothing is written, also when a chunked or nested insert
-has already run some of its statements. A scope that is NULL for a row counts as
-outside. The check runs in the same statement (its `RETURNING` clause evaluates
-the scope for every written row), so it costs no extra round trip, and unscoped
-databases add nothing to their SQL. Deletes remove only rows the scope admits.
+after defaults and triggers.
+
+That covers flat, bulk and chunked inserts, the rows `onConflict().doNothing()`
+inserts, both paths of an upsert, `update()` with `where()` or `.all()`, lookup
+updates and every table a nested `create` or `connectOrCreate` writes.
+
+A row that would end up outside the scope, such as an insert for another tenant
+or `tenant.posts.update({ tenantId: otherTenant })`, fails the whole operation
+with code `SYMMETRIA_OUT_OF_SCOPE` and the table's name in `table`, and nothing
+is written, also when a chunked or nested insert has already run some of its
+statements. A scope that is NULL for a row counts as outside.
+
+The check runs in the same statement (its `RETURNING` clause evaluates the scope
+for every written row), so it costs no extra round trip, and unscoped databases
+add nothing to their SQL. Deletes remove only rows the scope admits.
+
 An UPDATE or DELETE of every row of the scope takes `.all()`, as in an unscoped
 database: `tenant.posts.delete()` is refused. To write a row that deliberately
 belongs elsewhere, use the unscoped database.
@@ -3629,39 +4383,48 @@ belongs elsewhere, use the unscoped database.
 An upsert never rewrites a row outside the scope either:
 `ON CONFLICT … DO UPDATE` checks the conflicting row first, and a row the scope
 filters out throws `SYMMETRIA_OUT_OF_SCOPE`
-(`upsert on "posts" conflicted with a row outside the database scope`). With
-`doUpdate(values, { where })`, a conflicting row inside the scope whose
+(`upsert on "posts" conflicted with a row outside the database scope`).
+
+With `doUpdate(values, { where })`, a conflicting row inside the scope whose
 condition is false is skipped as without a scope (`affectedRows: 0`, a single
 `returning()` resolves to `null`), while a row outside the scope throws.
+
 `doNothing()` writes nothing for a conflicting row, wherever it lies. Nested
 `connect` only finds rows inside the scope, and `connectOrCreate` throws
 `SYMMETRIA_OUT_OF_SCOPE` for an existing row outside it.
 
 Inside `$transaction`, a violation aborts the transaction like any failed SQL
 statement: the operations after it and the transaction itself reject with the
-same `SYMMETRIA_OUT_OF_SCOPE` error. Chunked and nested inserts, and writes that
-wait for an embedding, run in a savepoint there, as does
-`transaction.$transaction()`, so a violation caught from one of them leaves the
-transaction usable.
+same `SYMMETRIA_OUT_OF_SCOPE` error.
+
+Chunked and nested inserts, and writes that wait for an embedding, run in a
+savepoint there, as does `transaction.$transaction()`, so a violation caught
+from one of them leaves the transaction usable.
 
 ### How scopes affect joins
 
 A scope can hide the row a required key points at: a comment of this tenant
 written by a user of another, or by a user a "not deleted" scope leaves out. The
-comment stays in the result. A path through the relation (`comment.author.name`,
-also in `where`, `orderBy` and the smart `join()`) is a LEFT JOIN whenever its
-target table has a scope, so the field reads as `null` there, although its type
-still says `string`: the types do not know which tables a database scopes.
+comment stays in the result.
+
+A path through the relation (`comment.author.name`, also in `where`, `orderBy`
+and the smart `join()`) is a LEFT JOIN whenever its target table has a scope, so
+the field reads as `null` there, although its type still says `string`: the
+types do not know which tables a database scopes.
+
 `every()` counts such a comment as failing its condition. The nested form
 `comment.author(shape)` is typed as nullable and returns `null` in the same
 case; `innerJoin(comment.author)` keeps only the comments whose author the scope
 admits.
 
 A junction table is a table like any other and takes a scope under its own name
-(`db.$scope({ postsTags: (link) => link.tenantId.is(tenantId) })`). Every read
-through the relation then sees only the links the scope admits: nested
-collections, `count()`, `some()` / `none()` / `every()` and `join(post.tags)`. A
-nested `connect` writes a link of two keys, so a column the scope reads must
+(`db.$scope({ postsTags: (link) => link.tenantId.is(tenantId) })`).
+
+Every read through the relation then sees only the links the scope admits:
+nested collections, `count()`, `some()` / `none()` / `every()` and
+`join(post.tags)`.
+
+A nested `connect` writes a link of two keys, so a column the scope reads must
 have a default that lands inside the scope; otherwise the insert fails with
 `SYMMETRIA_OUT_OF_SCOPE` and nothing is written. Insert such links through the
 junction itself (`tenant.postsTags.insert({ postsId, tagsId, tenantId })`).
@@ -3673,22 +4436,29 @@ further inside the callback.
 Scope callbacks see the table's own columns, so they may read a value that
 changes, such as the current tenant from `AsyncLocalStorage`. They run when a
 query or write is built, which fixes the SQL, and again every time it executes,
-which binds the values current at that moment. A query object kept and awaited
-again, a `prepare()`d query or write, a lookup's `update()` and nested relations
-therefore always use the current tenant, never the one from when they were
-built. When a callback's SQL itself changes, such as an `in([...])` list of a
-different length, the statement is compiled again for that execution. A value
-the column's codec rejects, such as a fractional tenant id for an `int` column,
-fails each execution that uses it rather than the build.
+which binds the values current at that moment.
+
+A query object kept and awaited again, a `prepare()`d query or write, a lookup's
+`update()` and nested relations therefore always use the current tenant, never
+the one from when they were built.
+
+When a callback's SQL itself changes, such as an `in([...])` list of a different
+length, the statement is compiled again for that execution. A value the column's
+codec rejects, such as a fractional tenant id for an `int` column, fails each
+execution that uses it rather than the build.
 
 ## Computed fields, enums and JSON
 
 ```ts
-const users = table({ id: int.auto, firstName: text, lastName: text }).computed(
-  (user) => ({
-    fullName: sql<string>`concat_ws(' ', ${user.firstName}, ${user.lastName})`,
-  }),
-);
+import { int, sql, table, text } from "symmetria";
+
+const users = table({
+  id: int.auto,
+  firstName: text,
+  lastName: text,
+}).computed((user) => ({
+  fullName: sql<string>`concat_ws(' ', ${user.firstName}, ${user.lastName})`,
+}));
 ```
 
 Computed fields are named SQL expressions. They are available to SELECT, WHERE,
@@ -3713,8 +4483,15 @@ instead, and columns that name the same type share it:
 const role = oneOf("USER", "ADMIN").typeName("Role");
 
 schema({
-  users: { id: int.auto, role: role.default("USER") },
-  invites: { id: int.auto, role, previousRole: role.nullable },
+  users: {
+    id: int.auto,
+    role: role.default("USER"),
+  },
+  invites: {
+    id: int.auto,
+    role,
+    previousRole: role.nullable,
+  },
 });
 // CREATE TYPE "Role" AS ENUM ('USER', 'ADMIN'), once, used by all three columns
 ```
@@ -3726,8 +4503,9 @@ parameters, so the type's name never appears in query SQL.
 
 Migrations treat a named type like a derived one: a new label that nothing in
 the same migration uses is added with `ALTER TYPE … ADD VALUE`; removing or
-reordering labels rebuilds the type and converts every column that uses it. A
-type that keeps its labels and its columns under a new name, from a changed
+reordering labels rebuilds the type and converts every column that uses it.
+
+A type that keeps its labels and its columns under a new name, from a changed
 `.typeName()` or a renamed table or column behind a derived name, is renamed in
 place with `ALTER TYPE … RENAME TO`. `drift` compares the type of each column,
 the labels and their order.
@@ -3765,40 +4543,77 @@ For `{"settings":{"theme":"dark"},"tags":["postgres","sql"]}`, `firstTag` is
 
 #### Missing keys and JSON null
 
+Take a simpler document with an optional top-level `theme` key. Compare a
+missing key, an explicit JSON null and two named themes.
+
+<!-- explore:json -->
+
 JSON paths check keys and numeric array positions, compile to `#>` with bound
 path components, and retain JSON value types. On a `jsonb(schema)` column, and
 inside such a field of a nested result, they follow the stored (input) shape,
-since that is what the database holds. Missing paths and JSON null decode to
-null, and `is(null)`, `isNot(null)`, `coalesce()` and `whereNotNull()` agree
-with that: a missing path and a present JSON null both count as null. So do the
-other comparisons: `isNot(3)`, `notIn([3])`, `notIn()` of a subquery, `above()`
-and `below()` leave both out, as do `between()`, `not(is(3))`, `not(in([3]))`,
-`not(between(…))` and `not(contains(…))`, and `isDistinctFrom(null)` holds for
-neither.
+since that is what the database holds.
 
-`has()` and `overlaps()` are NULL for both, as `= ANY()` of a NULL native array
-is, and for a JSON object or scalar, which has no elements (so is `length()`),
-so `not(has(1))` leaves them out too. Ordering is PostgreSQL's `jsonb` order,
-where JSON null is a value that sorts before every other value but an empty
-top-level array (`between([], [5])` still leaves JSON null out) and SQL NULL
-follows `nullsFirst`/`nullsLast`. To tell the two apart, compare in SQL
-(``sql<boolean>`${doc.meta} ? 'size'` ``).
+**A missing key and JSON null both read as `null`.** Testing for null matches
+both. Testing for a different value is not the same as testing whether a key is
+missing.
 
-`contains()` uses `@>` and accepts partial objects/subarrays. A NOT NULL jsonb
-column stays bare in its comparisons, and so does a jsonb column or path in
-`is()`, `in([…])`, `between()` and `contains()`, beside a constant NULL that
-makes JSON null answer NULL wherever the comparison stands, also inside a `sql`
-template, below a NOT written in it, or in a selected `sql<boolean>`
-(`("meta" > $1 OR ("meta" = 'null'::jsonb AND NULL))`,
-`("meta" < $1 AND ("meta" <> 'null'::jsonb OR NULL))`,
-`("meta" = $1 OR ("meta" = 'null'::jsonb AND NULL))`).
+| Operation                                             | Missing key or JSON null                                                  |
+| ----------------------------------------------------- | ------------------------------------------------------------------------- |
+| `is(null)`                                            | Matches both.                                                             |
+| `isNot(null)` or `whereNotNull()`                     | Excludes both.                                                            |
+| `coalesce()`                                          | Supplies the fallback for both.                                           |
+| Inequality, range checks and `notIn`                  | Neither matches, including when the excluded values come from a subquery. |
+| Negating equality, membership, a range or containment | Neither matches. SQL NOT leaves an unknown result unknown.                |
+| `isDistinctFrom(null)`                                | Neither is distinct from null.                                            |
 
-`is()` with a prepared parameter bound to JSON null still finds JSON null. In a
-filter PostgreSQL drops the constant NULL, so a btree or GIN index on the
-column, and a partial index declared with the same condition, serve the query.
-`in()` of a subquery compares as written. `isDistinctFrom()` of two JSON values
-reads JSON null as null on both sides: two JSON nulls are not distinct, and a
-prepared parameter bound to JSON null is `isDistinctFrom(null)`.
+Array membership and overlap checks return NULL for either case, just like
+`= ANY()` on a NULL array. They also return NULL for a JSON object or scalar
+that has no array elements, as does the length. Negating a membership check
+still excludes these rows.
+
+**Test for the key itself.** The PostgreSQL `?` operator distinguishes a missing
+key from a key with a null value. This query includes a document with an
+explicit null theme:
+
+```ts
+import { sql } from "symmetria";
+
+db.posts({
+  where: (post) => sql<boolean>`${post.metadata} ? 'theme'`,
+});
+```
+
+**Sorting works differently.** JSON null sorts before all other jsonb values
+except an empty top-level array. SQL NULL follows `nullsFirst` or `nullsLast`. A
+range such as `between([], [5])` still excludes JSON null.
+
+<details>
+<summary>How comparisons preserve SQL NULL and index access</summary>
+
+`contains` uses PostgreSQL's `@>` operator for partial objects and subarrays.
+Comparisons leave a required jsonb column unwrapped. Equality, list, range and
+containment checks also keep the column or path visible to the planner.
+
+Where necessary a constant NULL preserves an unknown result for JSON null. For
+example, these comparisons keep that behavior even in a selected boolean
+expression or under NOT inside a SQL template:
+
+```sql
+("meta" > $1 OR ("meta" = 'null'::jsonb AND NULL))
+("meta" < $1 AND ("meta" <> 'null'::jsonb OR NULL))
+("meta" = $1 OR ("meta" = 'null'::jsonb AND NULL))
+```
+
+PostgreSQL can drop the constant NULL in a filter. A B-tree or GIN index on the
+column, or a partial index with the same condition, can still serve the query.
+
+</details>
+
+A prepared equality check bound to JSON null still finds JSON null. An IN
+subquery compares values as written. When comparing two JSON values,
+`isDistinctFrom` treats JSON null as null on both sides, so two JSON nulls are
+not distinct. Binding JSON null to a prepared parameter gives the same result as
+calling `isDistinctFrom(null)` directly.
 
 ### Update a JSON key
 
@@ -3823,8 +4638,10 @@ await db.users
 The first argument is a key or, as an array, a path of keys and array positions;
 both are checked against the column's JSON type, as for `path()`, and the value
 must be what that type holds there (`null` only where the type allows it, stored
-as JSON `null`). The value is bound as JSON text, the keys as text parameters. A
-column or expression is accepted as the value too and stored in its JSON form
+as JSON `null`).
+
+The value is bound as JSON text, the keys as text parameters. A column or
+expression is accepted as the value too and stored in its JSON form
 (`to_jsonb`), SQL NULL as JSON `null`. Calls chain, and the result is a jsonb
 expression like the column: it can be assigned in `update()` or selected.
 
@@ -3848,20 +4665,21 @@ document that is JSON `null`:
 ### Expressions on JSON values
 
 A path into a jsonb column is a jsonb value, and PostgreSQL has no LIKE,
-arithmetic, SUM or MAX for jsonb. Symmetria converts where the meaning is clear:
-`is()`, `in()`, `above()`, `between()` and the other comparisons compare JSON
-values; `like()` / `ilike()` match the text of a JSON string (`#>> '{}'`);
-`plus()`, `minus()`, `multiply()`, `divide()` and `quotient()` compute any JSON
-value as `double precision`, the type of a JavaScript number (`numeric` next to
-decimal text or a decimal column); `sum()` and `average()` add JSON numbers
-exactly as `numeric`; `search()`, `searchRank()` and `searchHeadline()` read the
-string values of a JSON value as PostgreSQL's full-text functions do (its keys,
-numbers and booleans are no words), in `searchDocument()` too; and `minimum()`
-and `maximum()` order JSON values as jsonb does, numbers numerically (see
-[aggregates](#aggregates-and-subqueries)). A number reached with a path into a
-typed nested result (a CTE's `payload: { views: post.views }`) or an array
-computes as `double precision` too; its `bigint` and decimal fields keep their
-SQL type, so `payload.path("views").plus(1n)` is a `bigint`.
+arithmetic, SUM or MAX for jsonb.
+
+| Operation                                               | How PostgreSQL evaluates it                                                                                        |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Comparisons, including membership and ranges            | Compares JSON values directly.                                                                                     |
+| `like` and `ilike`                                      | Extracts a JSON string as text with `#>> '{}'` before matching.                                                    |
+| Arithmetic, including division and quotient             | Uses double precision, like a JavaScript number. A decimal string or column switches the calculation to `numeric`. |
+| `sum` and `average`                                     | Adds JSON numbers exactly as `numeric`.                                                                            |
+| Text search, ranking, highlighting and search documents | Searches string values. Object keys, numbers and booleans do not contribute words.                                 |
+| `minimum` and `maximum`                                 | Uses [jsonb ordering](#aggregates-and-subqueries), so numbers sort numerically.                                    |
+
+A number reached with a path into a typed nested result (a CTE's
+`payload: { views: post.views }`) or an array computes as `double precision`
+too; its `bigint` and decimal fields keep their SQL type, so
+`payload.path("views").plus(1n)` is a `bigint`.
 
 ## Indexes
 
@@ -3869,28 +4687,39 @@ Use `.index` for a single-column B-tree index, including foreign keys:
 
 ```ts
 schema({
-  users: { id: int.auto, name: text.index },
-  posts: ({ users }) => ({ id: int.auto, author: users.index, title: text }),
+  users: {
+    id: int.auto,
+    name: text.index,
+  },
+  posts: ({ users }) => ({
+    id: int.auto,
+    author: users.index,
+    title: text,
+  }),
 });
 // users_name_idx, posts_author_id_idx
 ```
 
 Modifiers are immutable and compose with `.nullable`, `.default(...)` and
 reference actions. A single-column PK or `.unique` already has an index, so
-`.index` does not create a redundant one. The index is named after the SQL
-column, like the foreign key: `name: text.named("Name").index` creates
-`users_Name_idx`.
+`.index` does not create a redundant one.
+
+The index is named after the SQL column, like the foreign key:
+`name: text.named("Name").index` creates `users_Name_idx`.
 
 A unique rule over several columns is declared as a unique index,
 `index(posts.tenant, posts.slug).unique` in `.indexes()`, and is created with
-`CREATE UNIQUE INDEX`, not as a table `UNIQUE` constraint. It enforces the same
-rule, and `by` lookups, `onConflict()` and nested `connect` accept it as a key.
+`CREATE UNIQUE INDEX`, not as a table `UNIQUE` constraint.
+
+It enforces the same rule, and `by` lookups, `onConflict()` and nested `connect`
+accept it as a key.
 
 Declare indexes next to their table with `table(columns).indexes(callback)`. The
 callback receives that table's columns, including generated FK columns.
 
 ```ts
 import {
+  createDatabase,
   schema,
   table,
   index,
@@ -3905,7 +4734,10 @@ import { postgres } from "symmetria/driver";
 
 const db = createDatabase({
   schema: schema({
-    users: table({ id: int.auto, name: text }).indexes((user) => ({
+    users: table({
+      id: int.auto,
+      name: text,
+    }).indexes((user) => ({
       lowerName: index(sql<string>`lower(${user.name})`).unique,
     })),
     posts: ({ users }) =>
@@ -3931,20 +4763,25 @@ await db.$createIndexes({ ifNotExists: true }).execute();
 ```
 
 Supported: compound, unique, partial, expression and covering indexes; `btree`
-(default), `hash`, `gin`, `gist`, `spgist`, `brin` via `.using(method)`. Ordered
-keys support `.ascending`/`.descending` and `.nullsFirst`/`.nullsLast`.
-Method-specific combinations are validated during schema assembly. PostgreSQL
-checks operator support and expression immutability. `.where()` takes a
-predicate or a boolean expression: ``sql<boolean>`…` `` is written into the
+(default), `hash`, `gin`, `gist`, `spgist`, `brin` via `.using(method)`.
+
+Ordered keys support `.ascending`/`.descending` and `.nullsFirst`/`.nullsLast`.
+Method-specific combinations are validated during schema assembly.
+
+PostgreSQL checks operator support and expression immutability. `.where()` takes
+a predicate or a boolean expression: ``sql<boolean>`…` `` is written into the
 `WHERE` clause as it is, while ``sql<boolean>`…`.is(true)`` would add `= true`.
+
 An expression key ending in `COLLATE "C"` sets that key's collation.
 
 Local names become `<table>_<key>_idx` in snake_case: `byAuthorDate` above
 produces `posts_by_author_date_idx`. Keys may repeat across tables; SQL-name
-collisions are rejected. `.indexes()` returns a new table declaration and
-repeated calls append definitions. Callbacks run during schema assembly, after
-all foreign keys and codecs are resolved. Declarations can be reused across
-schemas and mixed with plain column objects.
+collisions are rejected.
+
+`.indexes()` returns a new table declaration and repeated calls append
+definitions. Callbacks run during schema assembly, after all foreign keys and
+codecs are resolved. Declarations can be reused across schemas and mixed with
+plain column objects.
 
 Scalar and FK types are inferred inside local callbacks when the target key is
 available from a non-callback declaration. For keys declared inside other schema
@@ -3953,10 +4790,16 @@ callbacks, including cycles, anchor their types before defining the tables:
 ```ts
 schema.keys({ users: int, teams: int })({
   users: ({ teams }) =>
-    table({ id: int.auto, team: teams.nullable.inverse("members") }).indexes(
-      (user) => ({ byTeam: index(user.teamId) }),
-    ), // number | null
-  teams: ({ users }) => ({ id: int.auto, owner: users.inverse("ownedTeams") }),
+    table({
+      id: int.auto,
+      team: teams.nullable.inverse("members"),
+    }).indexes((user) => ({
+      byTeam: index(user.teamId), // number | null
+    })),
+  teams: ({ users }) => ({
+    id: int.auto,
+    owner: users.inverse("ownedTeams"),
+  }),
 });
 ```
 
@@ -3966,14 +4809,18 @@ locally; query, row and insert types are still fully resolved.
 
 Schema-level `schema(definitions, { indexes: ({ posts }) => ({ ... }) })` is
 also supported, with fully resolved FK value types. Its keys are schema-wide SQL
-names (snake_case, without the table prefix or `_idx` suffix). A unique index
-declared there is a key of its table like one declared with `.indexes()`:
-`find({ tenant, cover })` and `by.<index name>` accept it, in the types too.
+names (snake_case, without the table prefix or `_idx` suffix).
+
+A unique index declared there is a key of its table like one declared with
+`.indexes()`: `find({ tenant, cover })` and `by.<index name>` accept it, in the
+types too.
 
 Index metadata lives in `$snapshot().tables[].indexes`.
 `createIndexesSQL(snapshot, options)` also compiles it independently. DDL
 literals are escaped directly because PostgreSQL index definitions cannot bind
-parameters. Schema declaration records indexes; generated migrations or
+parameters.
+
+Schema declaration records indexes; generated migrations or
 `$createIndexes().execute()` apply them. `concurrently: true` is supported
 outside transactions. `ifNotExists` skips an existing name; it does not compare
 or replace its definition.
@@ -3983,11 +4830,14 @@ or replace its definition.
 `operatorClass(key, name)` wraps an index key with a PostgreSQL operator class,
 for example `operatorClass(posts.title, "text_pattern_ops")` or
 `operatorClass(docs.embedding, "vector_cosine_ops")`; the key may carry an
-ordering. `.with({ m: 16, ef_construction: 64 })` adds storage parameters, and
+ordering.
+
+`.with({ m: 16, ef_construction: 64 })` adds storage parameters, and
 `.using("hnsw")` / `.using("ivfflat")` select pgvector's access methods, which
-take exactly one key without ordering or `INCLUDE`. Both appear in the snapshot
-(`opclasses`, `with`), in generated DDL, in `drift` comparisons and in `pull`
-output.
+take exactly one key without ordering or `INCLUDE`.
+
+Both appear in the snapshot (`opclasses`, `with`), in generated DDL, in `drift`
+comparisons and in `pull` output.
 
 ## Primary keys and CHECK constraints
 
@@ -3995,9 +4845,10 @@ output.
 import { schema, table, text, int, numeric } from "symmetria";
 
 const inventory = schema({
-  tenants: table({ code: text, name: text }).primaryKey((tenant) => [
-    tenant.code,
-  ]),
+  tenants: table({
+    code: text,
+    name: text,
+  }).primaryKey((tenant) => [tenant.code]),
   products: ({ tenants }) =>
     table({
       tenant: tenants.index,
@@ -4016,6 +4867,7 @@ const inventory = schema({
 `.primaryKey(callback)` preserves the selected column order, including generated
 FK columns. Keys require non-null plain columns. A single column can also use
 `code: text.primaryKey`; otherwise a scalar `id` is the conventional PK.
+
 Shorthand references accept one scalar PK with any name: `tenantId` above is a
 string referencing `tenants.code`; `tenants.by("slug")` references a unique
 column instead. Composite foreign-key targets are not supported.
@@ -4023,18 +4875,21 @@ column instead. Composite foreign-key targets are not supported.
 `.checks(callback)` receives typed columns and returns named predicates or
 boolean expressions (``positive: sql`${products.stock} >= 0` ``, written as it
 is, without a `= true` comparison). Calls append immutably; names become
-`<table>_<key>_check` in snake_case. CHECK expressions use the same codecs and
-literal escaping as indexes. Aggregates, subqueries and foreign callback scopes
-are rejected. PostgreSQL CHECK semantics apply: both TRUE and NULL pass; use
-non-null columns to reject NULL values.
+`<table>_<key>_check` in snake_case.
+
+CHECK expressions use the same codecs and literal escaping as indexes.
+Aggregates, subqueries and foreign callback scopes are rejected. PostgreSQL
+CHECK semantics apply: both TRUE and NULL pass; use non-null columns to reject
+NULL values.
 
 Keys and checks appear in snapshots, generated DDL and reversible migration
 diffs. Checks and indexes that use a retyped or dropped column are rebuilt;
 table and column renames keep them, renaming the constraints and indexes whose
 names derive from the table or column (`RENAME CONSTRAINT`,
-`ALTER INDEX … RENAME`) instead of rebuilding them. The one index a column
-rename rebuilds is a `bm25` index that reads the column (see "Changing a
-search").
+`ALTER INDEX … RENAME`) instead of rebuilding them.
+
+The one index a column rename rebuilds is a `bm25` index that reads the column
+(see "Changing a search").
 
 ## Transactions
 
@@ -4073,94 +4928,121 @@ await db.$transaction((transaction) => findAuthor(transaction, 1));
 ```
 
 It infers the exact tables and relations from either the connected database or
-`typeof appSchema`. Nested savepoints have the same type. Pool shutdown and
-transaction-incompatible index options remain unavailable on this context. The
-type distinguishes a transaction from the pool-bound database, so passing `db`
-to a transaction-only helper is a compile-time error.
+`typeof appSchema`. Nested savepoints have the same type.
+
+Pool shutdown and transaction-incompatible index options remain unavailable on
+this context. The type distinguishes a transaction from the pool-bound database,
+so passing `db` to a transaction-only helper is a compile-time error.
 
 ### Isolation, savepoints and locks
 
-- Isolation: `IsolationLevel.ReadCommitted`, `IsolationLevel.RepeatableRead`,
-  `IsolationLevel.Serializable`. The corresponding strings (`"read committed"`,
-  `"repeatable read"`, `"serializable"`) are also accepted. `IsolationLevel` is
-  a frozen constant object and an exported union type.
-- `readOnly: true`; `deferrable: true` with serializable read-only transactions.
-- The callback can be async or return a query directly, since a query is
-  awaitable: `db.$transaction((transaction) => transaction.posts(…))`.
-- `transaction.$transaction(async (savepoint) => …)` creates a nested savepoint.
-  Catch its failure in the outer callback to recover and continue; successful
-  nested writes still roll back if the outer transaction fails. When the
-  savepoint itself could not be rolled back or released (the statement failed or
-  got no answer: a lost connection, node-postgres's `query_timeout`), nobody
-  knows what the transaction holds of the nested work: the nested call rejects
-  with that failure, its `cause` the error that led to it, and so do later
-  operations of the outer transaction and the outer `$transaction` itself, which
-  rolls back whatever its callback caught.
-- `forUpdate` / `forShare` acquire row locks. Options: `of: [alias]`,
-  `noWait: true`, or `skipLocked: true`. Locks last until the transaction ends.
-  Every read of such a source locks the rows it selects: the query, `first()`
-  and `one()` the rows they return, `count()`, `exists()` and `aggregate()`
-  every row of the source (with `skipLocked`, `count()` is the number of rows it
-  could lock), in the source's order. `$batch()` refuses all of these reads of a
-  locking source, as it refuses the locking query itself.
+Choose an isolation level with `IsolationLevel` or its corresponding string. The
+export is both a frozen constant object and a TypeScript union type.
+
+| Level            | What a second read can see                                                                                                         |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `ReadCommitted`  | A new statement can see changes committed since your last statement.                                                               |
+| `RepeatableRead` | Reads keep the same snapshot while still seeing the transaction's own writes.                                                      |
+| `Serializable`   | Concurrent work must be consistent with some sequential order. PostgreSQL can abort a transaction that would break that guarantee. |
+
+The corresponding strings are `"read committed"`, `"repeatable read"` and
+`"serializable"`. Set `readOnly: true` to disallow writes. The `deferrable`
+option applies to serializable, read-only transactions.
+
+**Savepoints.** An async callback can await several operations or return a query
+directly. Calling `$transaction` on the transaction handle creates a savepoint.
+Catch an inner failure in the outer callback to continue after a successful
+rollback to the savepoint.
+
+If the outer transaction fails, its rollback includes successful nested writes.
+If the server cannot roll back or release a savepoint, for instance after a lost
+connection or query timeout, the state of those writes is unknown.
+
+The nested call then rejects with the cleanup failure and keeps the original
+error as its `cause`. Further outer operations also reject. The outer
+transaction rolls back even if its callback caught that error.
+
+**Row locks.** `forUpdate` and `forShare` hold locks until the transaction ends.
+Limit a lock to an alias with `of: [alias]`, fail immediately with
+`noWait: true` or move past busy rows with `skipLocked: true`.
+
+Single-row reads lock the rows they return. Counts, existence checks and
+aggregates lock every selected source row in source order. With skip-locked
+behavior, a count reports only rows it could lock. Batches reject all reads that
+request row locks.
 
 ### Execution order
 
-- Operations on one transaction run one at a time, in the order they start:
-  `Promise.all([...])` of queries, writes, reads such as `count()` or `get()`,
-  chunked bulk inserts, nested inserts, searches and writes that wait for an
-  embedding works, and each waits for the previous one. All of these start when
-  they are awaited, so
-  `Promise.all([transaction.logs.insert(row), transaction.logs.count()])` counts
-  the new row; `execute()` starts when it is called, so put it where it should
-  run. A savepoint holds the connection until it ends, so parent operations
-  issued meanwhile wait for it. Inside a savepoint's callback use its own
-  context: calling the parent there would wait for the savepoint that is waiting
-  for it, so it is rejected ("await the nested transaction before using its
-  parent context"). That includes a read made through the parent before the
-  savepoint and first awaited inside its callback: await it before the
-  savepoint, or make it through the savepoint's context.
-- Await all operations. An operation still running or queued when the callback
-  returns makes the transaction roll back, and that operation then rejects ("the
-  transaction ended before this operation was awaited; it was rolled back")
-  instead of resolving as if its write had happened. Nothing awaits such an
-  operation, so like any rejected promise without a handler it is reported as an
-  unhandled rejection (Node.js ends the process by default); the transaction's
-  own rejection already names the mistake. A `stream()` that is still open when
-  the callback returns counts as unfinished too: finish the loop or `break` out
-  of it first; reading on after that fails, also for rows it had fetched. Query
-  handles from a finished transaction/savepoint reject execution. A read that is
-  never awaited never starts, so it holds up nothing.
+A transaction has one connection. Even with `Promise.all`, operations run one at
+a time, in the order they start. For example, the count below includes the new
+row:
+
+```ts
+await db.$transaction(async (transaction) => {
+  const [, total] = await Promise.all([
+    transaction.users.insert({ name: "Lin" }),
+    transaction.users.count(),
+  ]);
+  return total;
+});
+```
+
+This order also applies to chunked inserts, nested writes, searches and writes
+that wait for an embedding. Queries normally start when awaited; `execute()`
+starts at the call site.
+
+**Inside a savepoint, use its own handle.** The savepoint holds the connection
+until it finishes. Parent operations wait for it. Calling the parent from inside
+the savepoint would make each wait for the other, so Symmetria rejects that
+call.
+
+A read created through the parent but first awaited inside the savepoint has the
+same problem. Await it before opening the savepoint or create it again through
+the savepoint handle.
+
+> **Finish every operation before returning.** If anything is still running or
+> queued, the transaction rolls back. Finish a stream's loop or leave it with
+> `break` before the callback ends.
+
+An unfinished operation rejects rather than reporting a successful write. If
+nobody handles that rejection, Node.js exits by default. The transaction also
+rejects and names the unfinished operation.
+
+After the callback ends, its handles cannot execute queries or read more stream
+rows, even buffered ones. A lazy read that was never started does not hold the
+transaction open.
 
 ### Errors and retries
 
-- A caught SQL error still aborts its transaction scope. Use a savepoint for
-  recoverable SQL failures. `retries` (a whole number from 0 to 20; other values
-  are rejected) re-runs the whole callback after a serialization failure or
-  deadlock (SQLSTATE 40001 / 40P01). Between attempts it waits a random time up
-  to `retryDelayMs` (default 10 ms), a limit that doubles after each attempt but
-  stops at one second (or at `retryDelayMs`, when that is longer), so even 20
-  retries wait seconds, not hours.
+Catching a SQL error does not restore an aborted transaction. Put work you
+expect to recover from inside a savepoint.
 
-  Each attempt gets a fresh connection, so the callback must be safe to repeat.
-  `sqlState(error)` reads the SQLSTATE of a driver error, and
-  `databaseError(error)` describes it the same way on both drivers:
-  `{ kind, sqlState, message, table?, column?, constraint?, detail? }`, where
-  `kind` is `unique`, `foreign-key`, `not-null`, `check`, `exclusion`,
-  `serialization`, `deadlock`, `connection` or `other`:
-  `if (databaseError(error)?.kind === "unique") …`.
+**Retrying the whole transaction.** Set `retries` to an integer from 0 to 20. A
+serialization failure (40001) or deadlock (40P01) reruns the entire callback on
+a fresh connection. Keep external effects such as sending an email outside the
+retryable callback.
 
-  `connection` means the connection was lost or could not be opened (the server
-  ended the session, SQLSTATE class 08, 57P01–57P05, or 25P03/25P04 for a
-  transaction that went over its idle or total time limit, 53300 when the
-  server, role or database has no connection slot left, or a socket error); such
-  errors without a server SQLSTATE report `08006` for a lost connection and
-  `08001` for one that could not be opened, so a retry is worth trying.
-  `undefined` means the failure did not come from the database at all, such as a
-  Symmetria validation error.
+The delay is random. Its upper bound starts at `retryDelayMs` (10 ms by
+default), doubles after each attempt and stops at one second, or at the initial
+delay if that was longer.
 
-- Ordinary `$createIndexes()` is transactional; `concurrently: true` is rejected
-  by both types and runtime in a transaction context.
+**Identifying the cause.** `sqlState(error)` returns the PostgreSQL code. Use
+`databaseError(error)` for the same structured information on both drivers:
+kind, code, message and any reported table, column, constraint or detail.
+
+| Kind                                                      | Meaning                                                                                              |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `unique`, `foreign-key`, `not-null`, `check`, `exclusion` | A database constraint rejected the statement.                                                        |
+| `serialization`, `deadlock`                               | The entire transaction can be retried.                                                               |
+| `connection`                                              | The connection failed or the server ended the session. See [connection error codes](#error-classes). |
+| `other`                                                   | A different database error occurred.                                                                 |
+
+If the helper returns `undefined`, the error did not come from the database. For
+example, Symmetria may have rejected input before sending the query.
+
+**Creating indexes.** Ordinary `$createIndexes()` is transactional. Both
+TypeScript and the runtime reject concurrent index creation inside a
+transaction.
 
 Custom drivers can implement the optional `Driver.transaction` capability and
 the recursive `TransactionDriver` contract. An executor-only schema reports that
@@ -4181,22 +5063,31 @@ transactions require a capable driver. Transaction contexts expose no
 
 ### Initialize a project
 
-Start a project with `bunx --package symmetria-kit symmetria init`. It creates
-modular tables, an offline schema,
+For a new database, install `symmetria` and `pg` in your application and
+`symmetria-kit` as a development dependency. With existing tables,
+[run `pull` first](#adopting-an-existing-database).
+
+Start a project with `npx --package symmetria-kit symmetria init` or
+`bunx --bun --package symmetria-kit symmetria init`. It creates modular tables,
+an offline schema,
 `createDatabase({ schema: appSchema, driver: postgres({ url }) })`, migration
-config and `.env.example`. Existing files are preserved. When
-`src/database/schema.ts` already exists, the connection module and config import
-from it: its `appSchema` export, else the one `schema(…)` value the module
-exports, by name (as `{ name as appSchema }`) or as its default (also
-`const db = schema(…); export default db`). The module is read, not run, and
-only these plain top-level forms count; when it offers no such value, more than
-one, or something init cannot read with certainty (`export *`, a re-export, a
-schema inside an object or a wrapper call, several declarators in one
-statement), `init` creates nothing, says what to add and exits with 1.
+config and `.env.example`. Existing files are preserved.
+
+When `src/database/schema.ts` already exists, the connection module and config
+import from it: its `appSchema` export, else the one `schema(…)` value the
+module exports, by name (as `{ name as appSchema }`) or as its default (also
+`const db = schema(…); export default db`).
+
+The module is read, not run, and only these plain top-level forms count; when it
+offers no such value, more than one, or something init cannot read with
+certainty (`export *`, a re-export, a schema inside an object or a wrapper call,
+several declarators in one statement), `init` creates nothing, says what to add
+and exits with 1.
 
 Repeating `init` on a project with a migration config or migration history is a
-no-op, so it cannot add a second template schema. Install `symmetria` and
-`symmetria-kit` in the application and set `DATABASE_URL` before connecting.
+no-op, so it cannot add a second template schema. Set `DATABASE_URL` before
+connecting. The generated connection uses `pg` on either runtime. To use Bun's
+native SQL pool, import `postgres` from `symmetria/bun` instead.
 
 If you configure the project by hand, use an offline schema declaration in
 `symmetria.config.ts`:
@@ -4237,21 +5128,25 @@ bun packages/kit/src/cli/index.ts migrate --plan --config examples/symmetria.con
 `diff` and `generate` compare literal defaults using the column type. For
 example, `90 minutes` and `01:30:00` are the same interval, but `1 day` and
 `24 hours` generate a migration: adding a calendar day across a daylight-saving
-change can give a different time than adding 24 elapsed hours. A number without
-a unit is read as PostgreSQL reads it: `1 0:00:00` is one day and `90` is 90
-seconds. A spelling the comparison does not read (ISO 8601 `P1D`, `1h30m`), or
-one whose meaning depends on the `IntervalStyle` setting (`-1 day 2:00`, a minus
-before fields without a sign), is compared as written, so replacing it by an
-equal one gives a migration that sets the same value.
+change can give a different time than adding 24 elapsed hours.
+
+A number without a unit is read as PostgreSQL reads it: `1 0:00:00` is one day
+and `90` is 90 seconds.
+
+A spelling the comparison does not read (ISO 8601 `P1D`, `1h30m`), or one whose
+meaning depends on the `IntervalStyle` setting (`-1 day 2:00`, a minus before
+fields without a sign), is compared as written, so replacing it by an equal one
+gives a migration that sets the same value.
 
 ### CLI flags
 
 `symmetria --help` prints the same list. A flag of particular commands, such as
 `--sql`, `--plan`, `--to` or `--ignore-table`, is refused by the others; the
 connection, directory, verification-server, timeout and display flags are
-accepted everywhere and used where they apply. A flag that takes a value refuses
-an empty one (`--to ""` is not "no `--to`"). The names in parentheses are the
-matching config and API options.
+accepted everywhere and used where they apply.
+
+A flag that takes a value refuses an empty one (`--to ""` is not "no `--to`").
+The names in parentheses are the matching config and API options.
 
 | Flag                           | Commands                                     | Purpose                                                                                                                                          |
 | ------------------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -4296,104 +5191,135 @@ The dashboard stays in one terminal screen, with a softly animated logo, schema
 counts, connection state and pending SQL changes. Set `DATABASE_URL` or pass
 `--database-url postgres://user:password@localhost:5432/app` to connect. Use
 arrow keys and Enter (or 1–7); Escape leaves the menu, Ctrl-C exits with 130.
+
 Action results stay open in a scrollable view: arrows/Page Up/Page Down scroll,
 Enter/Escape return to the dashboard. Exiting restores the original terminal
-screen. `generate` can ask for a name and clarify possible table/column renames
+screen.
+
+`generate` can ask for a name and clarify possible table/column renames
 interactively. These choices produce explicit rename SQL in the saved migration.
 `--no-interactive` disables prompts; automated runs can provide the existing
 `--diff` rename-hint file.
 
 ### Destructive changes and type conversions
 
-Generation rejects dropped tables or columns, removed enum labels, cleared
-search embeddings and type changes that narrow existing values unless
-`--allow-destructive` is explicitly supplied; the refusal lists each destructive
-operation. A generated migration is printed with the same review `lint` gives
-it, so cautions such as a rewritten table are seen before it runs, and what
-`lint` of the saved file fails on (destructive or blocking) `generate` reports
-too.
+`generate` stops and lists the changes that could lose data. Review that list
+before passing `--allow-destructive`. The flag is required to:
 
-A narrowing type change, cleared embeddings and removed enum labels are written
-with a comment above them (`-- symmetria: destructive: …`), since the SQL alone
-does not show what they lose; `lint` of the saved file reads it and rates them
-as destructive, as `generate` did. The other way round, a drop of an index,
-constraint or enum type that is no longer declared, a primary key rebuilt over
-columns that contain the previous key and a foreign key rebuilt to change only
-its actions are written with `-- symmetria: caution: …`: they lose no data and
-cannot fail, and `lint` rates them as cautions, where the same SQL written by
-hand stays destructive or blocking.
+- Drop a table or column.
+- Remove an enum label or clear stored search embeddings.
+- Convert a column to a type that cannot preserve every existing value.
 
-Narrowing means a value can change or stop fitting: a shorter `varchar`/`char`
-or `bit` length, fewer `numeric` decimal places (values are rounded), `numeric`
-or floating point to an integer type, a smaller integer type (`bigint` to
-`integer`, either to `smallint`: the migration fails while a value is out of
-range), fewer digits before the decimal point (`numeric(20)` to `integer`,
-`numeric(10,2)` to `numeric(8,2)`: likewise), an integer type to `boolean`
-(every value other than 0 becomes true), fewer fractional-second digits on
-`timestamp`/`time`/`interval`, a timestamp to `date` or `time`, an `interval` to
-`time` (months and days are dropped, and so are whole days of hours: `26:00:00`
-becomes `02:00:00`), an `interval` given fields that keep less (`interval` to
-`interval hour to minute` drops the seconds, to `interval year` everything below
-a year), or a number into a floating-point type that keeps fewer digits.
+Generation also reports operations that could block writes or rewrite a table.
+[Linting the saved SQL](#lint-saved-sql) gives the same review.
+
+<details>
+<summary>Why generated SQL includes review comments</summary>
+
+SQL alone may not show what a change loses. For a narrower type, cleared
+embeddings or removed enum labels, the generator adds a
+`-- symmetria: destructive: …` comment. Lint reads that comment when reviewing
+the saved migration.
+
+The generator also knows when a change can preserve existing data. It marks
+these cases with `-- symmetria: caution: …`:
+
+- Removing an index, constraint or enum type the schema no longer declares.
+- Rebuilding a primary key that still contains all the old key columns.
+- Changing only the actions on a foreign key.
+
+Without that context, lint treats the same hand-written SQL as destructive or
+blocking.
+
+</details>
+
+**Which changes narrow a type?** A value can change even if it still fits. For
+example, reducing a price from two decimal places to one can round it.
+
+| Change                                                         | What can happen to existing data                                                                     |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Shorter character or bit limit                                 | A long value may no longer fit.                                                                      |
+| Fewer decimal places or conversion to an integer               | PostgreSQL can round values, including floating-point inputs.                                        |
+| Smaller integer range or fewer digits before the decimal point | An out-of-range value stops the migration. This includes changing `numeric(10,2)` to `numeric(8,2)`. |
+| Integer to boolean                                             | Zero becomes false. Every other integer becomes true.                                                |
+| Lower floating-point precision                                 | Distinct numbers can round to the same value.                                                        |
+| Fewer fractional-second digits                                 | A time, timestamp or interval loses precision.                                                       |
+| Timestamp to date or time                                      | Only the date or the time survives.                                                                  |
+| Interval to time                                               | Months, days and complete 24-hour periods disappear. `26:00:00` becomes `02:00:00`.                  |
+| Fewer interval fields                                          | An hour-to-minute interval drops seconds. A year-only interval drops everything below a year.        |
 
 A change to a length-limited string type is generated without a `USING` cast: an
 explicit `::varchar(5)` would silently cut `Alexandria` to `Alexa`, while
 PostgreSQL's own assignment cast refuses the long value, so the migration fails
-and rolls back with the data intact. The same holds for the `down.sql` of a
-widening change: a rollback to the shorter type fails on values that no longer
-fit instead of cutting them.
+and rolls back with the data intact.
 
-A type change PostgreSQL has no cast for, in either direction (a number to
-`uuid`, a value to an array of it, `integer` to `date`, `boolean` to `numeric`,
-`jsonb` to `integer`, whose `down.sql` would need `integer` to `jsonb`), is
-refused when the migration is generated, since its SQL could not run even on an
-empty table; give the conversion for both directions under `using` in the
-`--diff` file. `integer` to `bytea` counts as castless, as it is before
-PostgreSQL 18.
+The same holds for the `down.sql` of a widening change: a rollback to the
+shorter type fails on values that no longer fit instead of cutting them.
 
-A change whose plain cast would read the time zone of the session that runs the
-migration (`timestamp`, `date` or text to `timestamptz`, `timestamptz` to
-`timestamp`, `date` or text, a value to `timetz`; arrays of them too, also from
-or to a string that holds the whole array as text) converts at UTC instead, in
-`up.sql` and `down.sql`: with `AT TIME ZONE 'UTC'`, or with the session's zone
-set to UTC around the statement, so the stored values do not depend on who
-migrates. A rename needs a `--diff` hint; it is never guessed from similar
-names. The API uses `allowDestructive: true` for intentional removals. Column
-declarations keep their order in `CREATE TABLE`; snapshot hashes ignore column
-order so reordering source declarations does not create a migration.
+**Check both directions.** Generation fails if PostgreSQL lacks a cast in either
+direction. Even an empty table cannot make that SQL valid. Supply both
+conversions under `using` in the [diff file](#renames-and-using-conversions).
+
+Examples include a number to UUID, a scalar to its array type, an integer to a
+date and a boolean to numeric. Even if the forward cast works, such as jsonb to
+integer, the reverse may be missing. Integer to bytes is treated as castless for
+compatibility with PostgreSQL before version 18.
+
+**Time zones.** Both migration directions use UTC when a plain cast would depend
+on the session's time zone. Who runs the migration therefore cannot change the
+stored result.
+
+This applies to conversions between a timestamp with a time zone and a plain
+timestamp, date or text. It also applies to conversions to `timetz`, arrays of
+those types and whole arrays represented as text. Generated SQL uses
+`AT TIME ZONE 'UTC'` or temporarily sets the session to UTC.
+
+A rename needs a `--diff` hint; it is never guessed from similar names. The API
+uses `allowDestructive: true` for intentional removals. Column declarations keep
+their order in `CREATE TABLE`; snapshot hashes ignore column order so reordering
+source declarations does not create a migration.
 
 A CHECK or an index that is built again only because its condition reads JSON
 null as NULL now is written with `-- symmetria: json null: …` and a line of
-advice. `is(null)` and `isNot(null)` of a JSON value read it so since 3.2.0, and
+advice.
+
+`is(null)` and `isNot(null)` of a JSON value read it so since 3.2.0, and
 `isNot()`, `notIn()`, `isDistinctFrom()` and the range comparisons since 3.4.0
 (the SQL holds `NULLIF(…, 'null'::jsonb)`), so a project created with an earlier
-release gets such a migration for a schema it did not change. A row that holds
-JSON null where the earlier condition accepted it makes the new CHECK fail and
-the migration roll back: fix such rows first, or keep the earlier condition by
-writing it with `sql`. `generate` and `lint`, of the schema and of the saved
-file, print the note's sentence in place of their usual one, at the level the
-statement has.
+release gets such a migration for a schema it did not change.
+
+A row that holds JSON null where the earlier condition accepted it makes the new
+CHECK fail and the migration roll back: fix such rows first, or keep the earlier
+condition by writing it with `sql`. `generate` and `lint`, of the schema and of
+the saved file, print the note's sentence in place of their usual one, at the
+level the statement has.
 
 ### Diff and inspect
 
 `diff` compares the current declaration to the latest local snapshot, not to the
-live database. CHECK expressions, partial-index predicates and index key
-expressions are compared in a normalized form, so writing the same condition
-another way is no change: `users.small.above(-100)` and
+live database.
+
+CHECK expressions, partial-index predicates and index key expressions are
+compared in a normalized form, so writing the same condition another way is no
+change: `users.small.above(-100)` and
 ``sql<boolean>`(${users.small} > '-100'::integer)` ``, `between()` and its two
 comparisons, `in([…])` and `= ANY (ARRAY[…])`, `x = true` and `x`, outer
-parentheses, quoting and literal casts. A different operator, column, value or
-function is still a change.
+parentheses, quoting and literal casts.
+
+A different operator, column, value or function is still a change.
 
 In a terminal, `inspect` opens a two-pane schema browser: tables on the left and
 Columns / Relations / Indexes / Checks / SQL tabs on the right. Columns have
 aligned types (a named enum as `enum "Role"`, a collation as `text collate "C"`)
-and compact PK, FK, UNIQUE, NULL, AUTO and DEFAULT badges. Selecting a row shows
-its physical name, defaults (including `GENERATED BY DEFAULT AS IDENTITY`) and
-constraint details. The SQL tab previews syntax-highlighted schema DDL,
-including enums and indexes; its line numbers count SQL lines, so a wrapped line
-keeps one number. `diff` lists the collation, identity generation or enum type
-that changed on a modified column, and an enum type rename as one change.
+and compact PK, FK, UNIQUE, NULL, AUTO and DEFAULT badges.
+
+Selecting a row shows its physical name, defaults (including
+`GENERATED BY DEFAULT AS IDENTITY`) and constraint details. The SQL tab previews
+syntax-highlighted schema DDL, including enums and indexes; its line numbers
+count SQL lines, so a wrapped line keeps one number.
+
+`diff` lists the collation, identity generation or enum type that changed on a
+modified column, and an enum type rename as one change.
 
 - ↑/↓ select; Tab switches panes; ←/→ or 1–5 switch detail tabs.
 - Enter opens a table or follows a selected FK/relation; Backspace retraces the
@@ -4410,39 +5336,56 @@ that changed on a modified column, and an enum type rename as one change.
 
 ### JSON output and exit codes
 
-Inspection reads the schema declaration and works without a connection. Every
-command accepts `--json` and then prints one JSON object on stdout: the result
-on success (lists sit under a key: `findings` for `drift` and `lint`,
-`migrations` for `status`, `steps` for `--plan`, `tables` for `inspect`,
-`requests` for `profile`), and `{"error": {"message": …}}` on failure; a failed
-migration adds `migration`, `direction`, `statement`, `sql`, `sqlState` and
-`detail`. The exit code is 0 on success, 1 on failure (and for `lint` / `drift`
-findings as described below), 130 after Ctrl-C and 143 after SIGTERM.
+Inspection reads the schema declaration and works without a connection.
+
+With `--json`, every command prints a single object to stdout. On success, read
+the list from the key for that command:
+
+| Command or option | Result key   |
+| ----------------- | ------------ |
+| `drift`, `lint`   | `findings`   |
+| `status`          | `migrations` |
+| `--plan`          | `steps`      |
+| `inspect`         | `tables`     |
+| `profile`         | `requests`   |
+
+On failure, read `error.message`. A migration failure also identifies the
+migration, direction and statement, with the SQL, SQLSTATE and PostgreSQL detail
+when available.
+
+The exit code is 0 on success, 1 on failure (and for `lint` / `drift` findings
+as described below), 130 after Ctrl-C and 143 after SIGTERM.
 
 Ctrl-C or SIGTERM during `migrate`, `rollback` or another database command first
 cancels the running statement and waits up to five seconds for its rollback, so
 no lock outlives the process; a second Ctrl-C exits at once, and so does the
 first while no connection to the database (for `verify`, to the verification
-server) has been made. When the server does not answer in that time, the CLI
-exits anyway and says whether a statement may still be running (on stdout as the
-JSON error with `--json`).
+server) has been made.
+
+When the server does not answer in that time, the CLI exits anyway and says
+whether a statement may still be running (on stdout as the JSON error with
+`--json`).
 
 A database that does not accept a connection within `--connect-timeout` (30
 seconds unless set; 0 waits as long as the operating system does) ends the
 command with an error that names the host and port; the limit covers every
 connection the command opens to the database and to the verification server
-(`--verify-url`), and none of their statements. Ctrl-C at a question (the
-rollback confirmation, a rename, a typed name, the dashboard menu), in the
-schema browser or in the profiler exits with 130 too; Escape closes the question
-without it. `diff --sql` emits SQL. Terminal output includes colored diffs,
-migration state and loading spinners with elapsed time; piped output stays
-plain. `--no-color` and `NO_COLOR` disable colors, and `--no-animation` disables
-the logo shimmer and spinner animation. Failed migrations report the failing
-statement and the underlying PostgreSQL error with its `DETAIL` (for example
-which key value is duplicated) and `HINT`. Text from the database (errors,
-names, stored values) reaches a terminal without escape sequences, control
-characters or bidirectional overrides; only the CLI's own colours are written,
-and piped output keeps every byte.
+(`--verify-url`), and none of their statements.
+
+Ctrl-C at a question (the rollback confirmation, a rename, a typed name, the
+dashboard menu), in the schema browser or in the profiler exits with 130 too;
+Escape closes the question without it. `diff --sql` emits SQL.
+
+Terminal output includes colored diffs, migration state and loading spinners
+with elapsed time; piped output stays plain. `--no-color` and `NO_COLOR` disable
+colors, and `--no-animation` disables the logo shimmer and spinner animation.
+
+Failed migrations report the failing statement and the underlying PostgreSQL
+error with its `DETAIL` (for example which key value is duplicated) and `HINT`.
+
+Text from the database (errors, names, stored values) reaches a terminal without
+escape sequences, control characters or bidirectional overrides; only the CLI's
+own colours are written, and piped output keeps every byte.
 
 ### Generate migration files
 
@@ -4471,6 +5414,7 @@ Generation updates the shared pair and adds an SQL directory. Commit them
 together. Applying or rolling back migrations updates database history, not the
 local snapshot or journal; rollback executes the corresponding `down.sql` files.
 Missing SQL directories, inconsistent chains and snapshot hashes are rejected.
+
 Failed generation or squash restores the previous files. `generate --json`
 reports both `directory` and `metadataDirectory`. An unchanged schema produces
 no migration. `generate backfill --empty` creates an empty SQL migration and
@@ -4511,121 +5455,147 @@ appends a journal entry without changing the snapshot.
 
 ### Migrate and rollback
 
-- `migrate --to <id>` applies through a target; `rollback --steps 2` reverts the
-  latest two applied migrations in reverse order. A target that is already
-  applied changes nothing, and the output says where the database stands.
-- `rollback` runs `down.sql`, which usually removes columns or tables, so it
-  asks first: it lists the statements that remove data or database objects and
-  waits for a yes, and a rollback that drops or empties whole tables
-  (`DROP TABLE` in the first migration or a squashed baseline, `TRUNCATE`,
-  `DROP SCHEMA`) needs the database name typed out. Without a terminal it
-  refuses unless `--yes` is passed; `rollback --plan` prints the SQL without
-  running it. In menus a digit only moves the selection; Enter runs the action.
+| Command              | Effect                                                                                   |
+| -------------------- | ---------------------------------------------------------------------------------------- |
+| `migrate --to <id>`  | Applies through the target. An already applied target only reports the current position. |
+| `rollback --plan`    | Prints the SQL without running it.                                                       |
+| `rollback --steps 2` | Runs the latest two applied migrations' `down.sql` files, newest first.                  |
+
+Before rollback the CLI lists statements that remove data or database objects.
+Confirm the list to proceed. Dropping or emptying whole tables requires typing
+the database name, including when undoing an initial migration or a squashed
+baseline.
+
+Without a terminal, rollback requires `--yes`. In a menu, a digit only moves the
+selection. Press Enter to run the action.
 
 ### Lint saved SQL
 
 `lint` inspects saved `up.sql` files and any ungenerated schema diff. It exits
 with code 1 for destructive or blocking findings by default; `--strict` also
-fails on cautionary findings. `--pending` uses database history to select only
-pending SQL files; while another process still runs a migration, it stops and
-says to lint when that migration finishes. Offline lint checks the entire saved
-chain, including previously applied migrations. Comments and quoted strings
-never affect a finding, and each action of a multi-action `ALTER TABLE` is
-reviewed on its own; function bodies, `DO`, `CALL` and other executable SQL
-require review.
+fails on cautionary findings.
+
+`--pending` uses database history to select only pending SQL files; while
+another process still runs a migration, it stops and says to lint when that
+migration finishes.
+
+Offline lint checks the entire saved chain, including previously applied
+migrations. Comments and quoted strings never affect a finding, and each action
+of a multi-action `ALTER TABLE` is reviewed on its own; function bodies, `DO`,
+`CALL` and other executable SQL require review.
 
 Static lint is conservative and does not prove a migration safe for every row.
+
 Adding a nullable column, or a `NOT NULL` column with a constant default, and
 renames (pending in the schema diff or already generated) pass without findings;
 a `NOT NULL` column without a default is generated as `ADD COLUMN` plus a
 `-- Backfill …` marker and `SET NOT NULL`, so the backfill can be written into
 the SQL before it is applied.
 
-The following checks can block writes because they scan existing rows:
-`SET NOT NULL` (unless a valid `CHECK (column IS NOT NULL)` added earlier in the
-migration proves it, as `--online` writes it), new `UNIQUE`/`PRIMARY KEY`
-constraints and unique indexes, and `CHECK` or `FOREIGN KEY` constraints added
-without `NOT VALID` (add them `NOT VALID`, then `VALIDATE CONSTRAINT`
-separately), and the same written into `ADD COLUMN` (`REFERENCES`, `CHECK`,
-`UNIQUE` or `PRIMARY KEY` on a column whose existing rows get a value; a
-`PRIMARY KEY` column without one fails on NULL).
+**Checks that can block writes.** PostgreSQL may scan existing rows while it
+adds a constraint. A constraint written inside ADD COLUMN receives the same
+review as one added separately.
 
-A column added earlier in the same migration without a default holds only NULLs,
-which a foreign key and a `UNIQUE` key accept, and one added with an identity, a
-sequence or a uuid generator (`gen_random_uuid()`, `uuidv7()`) as its default
-gives every row its own value, so a key on it is not blocking (a
-`clock_timestamp()` or `random()` default can repeat, so a key on it is), unless
-a statement in between may have written the column (an `UPDATE` backfill, a
-`USING`, a `DO` block); a key or check dropped and added again after its columns
-change type (an `integer` to `bigint` primary key) is a rebuild caution.
+| Change                                               | What to check                                                                                                                      |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Set a column to NOT NULL                             | A validated `CHECK (column IS NOT NULL)` from earlier in the migration can prove the condition. The online mode uses this pattern. |
+| Add a primary key, unique constraint or unique index | PostgreSQL may need to check every key. A new primary key without values fails on NULL.                                            |
+| Add a check or foreign key                           | Add it with `NOT VALID`, then run `VALIDATE CONSTRAINT` separately.                                                                |
 
-Adding an identity column is a caution: it rewrites the table. Volatile column
-defaults (`gen_random_uuid()`, `uuidv4()`, `uuidv7()`, `uuid_generate_v1()`,
-`uuid_generate_v1mc()`, `uuid_generate_v4()`, `random()`, `clock_timestamp()`,
-`nextval()`) are cautions because they rewrite the table.
+**New columns.** A column added without a default holds only NULLs, which a
+foreign key or ordinary unique key accepts. An identity, sequence or UUID
+generator supplies separate values. In those cases lint can avoid a blocking
+finding for a key on the new column.
 
-A `USING` clause that casts to `varchar(n)` or `char(n)` is destructive, however
-the type is spelled (`pg_catalog.varchar(2)`, `"varchar"(2)`): the explicit cast
-cuts long values; so is a `USING` whose whole expression is `NULL` or another
-constant (`USING 0`, `USING '{}'::jsonb`), which gives every row the same value.
+This exception stops applying if a backfill, USING expression or DO block may
+have changed the column in between. A clock or random default can repeat, so
+lint still flags a key that relies on it.
+
+**Rebuilds and rewrites.** Recreating a check or key after a type change, such
+as widening a primary key to bigint, is a caution. Adding an identity or a
+volatile default is also a caution because PostgreSQL rewrites the table.
+Examples include UUID generators, `random()`, `clock_timestamp()` and
+`nextval()`.
+
+**Destructive conversions.** An explicit cast to a limited `varchar` or `char`
+can truncate data even if the type is quoted or schema-qualified. Lint also
+flags a USING expression that replaces every row with the same constant, such as
+NULL, zero or an empty JSON object.
 
 ### Detect schema drift
 
-`drift` compares the live database with the latest snapshot: missing or extra
-tables, columns and indexes; types, collations, nullability, defaults and
-identity (`ALWAYS` or `BY DEFAULT`); primary, unique, foreign-key and check
-constraints; FK actions; enum labels and their order; invalid indexes and
-unvalidated constraints; index operator classes, key collations and storage
-parameters; declared extensions that are not installed. Use `--strict` for CI.
+Run `drift` to compare the live database with the latest snapshot. Use
+`--strict` in CI when differences should fail the check.
+
+| Object               | What the comparison covers                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------------- |
+| Tables and columns   | Missing or extra objects, column types, collations, nullability, defaults and identity generation |
+| Constraints          | Primary, unique and foreign keys, referential actions, checks and validation status               |
+| Indexes              | Missing, extra or invalid indexes, operator classes, key collations and storage parameters        |
+| Enums and extensions | Enum labels and their order, and declared extensions that are not installed                       |
 
 When the database is some migrations behind the local chain (after a `rollback`,
 or before a deploy), the pending changes are not drift and are not listed:
 `drift` says how many migrations the database is behind and which one was
-applied last. `drift` compares with the latest snapshot only, so the older state
-is checked only with `--verify-url` (or `verificationDatabaseUrl`): the applied
-migrations are replayed in a disposable database and the two catalogs are
-compared.
+applied last.
 
-`--json` then carries `behind` (`migrations`, `lastApplied`, `pending`,
-`verified`: `true`, `false` or `null` when nothing was checked, and
-`differences`) next to an empty `findings`; `--strict` exits with 1 only when
-that check finds a difference. When the last migration is incomplete, the schema
-is between two migrations: `drift` names the migration, the error it stopped
-with and the `repair` it needs (or says that another process is still running
-it) instead of comparing; `--json` carries `incomplete` (`id`, `direction`,
-`statement`, `running`, `error`), and `--strict` exits with 1 unless the
-migration is running.
+`drift` compares with the latest snapshot only, so the older state is checked
+only with `--verify-url` (or `verificationDatabaseUrl`): the applied migrations
+are replayed in a disposable database and the two catalogs are compared.
+
+**Pending migrations.** JSON output keeps `findings` empty and reports the
+migration counts, last applied migration, pending work and differences under
+`behind`. The value of `behind.verified` tells you whether the replay matched.
+It is null if no check ran. Strict mode exits with code 1 only when the
+comparison finds a difference.
+
+**Incomplete migration.** There is no single snapshot to compare with. The
+command names the migration, the error and the required repair, or tells you
+that another process is still running it.
+
+In JSON, `incomplete` identifies the migration ID, direction, statement, running
+status and error. Strict mode exits with code 1 unless the migration is still
+running.
 
 `drift` inspects the connection's `current_schema()`, independently of
 `metadataSchema`, and excludes the journal in its configured schema and the
 undeclared tables listed in `ignoreTables` (config) or `--ignore-table <name>`
 (repeatable): tables of another tool or service, or PostGIS `spatial_ref_sys`.
+
 `adopt`, `repair` and `verify` leave the same tables out of every comparison,
 including replayed historical boundaries, and the CLI always adds Prisma's
-`_prisma_migrations`. A table the schema declares is compared even when the list
-names it. `pull` takes the same list (without the automatic
-`_prisma_migrations`, which it reports). `detectDrift`, `migrator`,
-`verifyMigrations` and `pullSchema` take the same `ignoreTables` option, with
-nothing ignored by default.
+`_prisma_migrations`.
+
+A table the schema declares is compared even when the list names it. `pull`
+takes the same list (without the automatic `_prisma_migrations`, which it
+reports).
+
+`detectDrift`, `migrator`, `verifyMigrations` and `pullSchema` take the same
+`ignoreTables` option, with nothing ignored by default.
 
 ### Squash migration history
 
 `squash <name>` replaces the chain with one baseline migration that creates the
 latest snapshot; databases that applied the old chain run `adopt`, which
 verifies the live schema before rewriting recorded history (`adopt --to <id>`
-chooses a baseline explicitly). Because the baseline is generated from the
-snapshot, squash refuses while the chain holds SQL that generate did not write,
-and lists those migrations: SQL written into an `--empty` migration (seeds,
-views, functions) and `up.sql` files edited after generation (generate records a
-checksum of the SQL it wrote; for migrations generated before that checksum
-existed, only `--empty` migrations are detected).
+chooses a baseline explicitly).
+
+The new baseline comes from the snapshot. Custom SQL such as seeds, views and
+functions may not be in it, so `squash` stops and lists the affected migrations.
+
+It recognizes SQL in an `--empty` migration and compares generated `up.sql`
+files with their original checksums. For older migrations without those
+checksums it can only recognize the first case.
 
 Copy that SQL into a migration after the baseline, or pass `--allow-custom-sql`
 (`allowCustomSQL: true`) to drop it. An unchanged applied migration retains its
-exact boundary. If several replacement migrations have the same schema hash, use
-`--to` to identify the intended baseline; data-only migrations cannot be
-distinguished by their schema hash alone, so `adopt` refuses and names them,
-also on a database without history, rather than record a seed that never ran.
+exact boundary.
+
+If several replacement migrations have the same schema hash, use `--to` to
+identify the intended baseline; data-only migrations cannot be distinguished by
+their schema hash alone, so `adopt` refuses and names them, also on a database
+without history, rather than record a seed that never ran.
+
 Historical targets are reconstructed by replaying SQL into a disposable database
 using `verificationDatabaseUrl` / `--verify-url`. The API can instead accept
 `adopt({ to, snapshot })` when the supplied snapshot hash matches that target.
@@ -4633,96 +5603,130 @@ The latest target uses the shared snapshot directly.
 
 ### Transaction boundaries and checksums
 
-- Default migrate/rollback batches run in one transaction, with one exception: a
-  migration that adds enum labels (`ALTER TYPE … ADD VALUE`) ends its group, so
-  it commits before the next migration of the run starts. PostgreSQL refuses to
-  use a new label in the transaction that added it (SQLSTATE 55P04), and the
-  next migration may set it as a default or use it in a check. If a later group
-  fails, the earlier groups stay committed; `migrate --plan` shows the groups.
-  The groups are the same with every driver. On a driver with sessions (both
-  official drivers), a session-wide advisory lock covers all of them. A custom
-  driver that only runs whole transactions (`transaction` without `session`)
-  runs each group in its own transaction, which takes a transaction-level
-  advisory lock and reads the journal again before it starts: a second runner
-  that gets the lock between two groups continues from where the first one
-  stopped, and a rollback that finds a different latest migration stops instead
-  of reverting one it did not choose. History defaults to
-  `public._symmetria_migrations`. Config can override `metadataSchema` and
-  `metadataTable`. `migrate` and `adopt` create a missing journal schema inside
-  that transaction; `status` and `rollback` do not create it. A running
-  migration never alters an up-to-date journal, so it does not lock `status`
-  out.
-- Applied checksums cover SQL in both directions and journal entries, including
-  their schema hashes. Adding a migration does not change earlier checksums.
-  Missing, reordered or edited applied migrations are rejected before execution.
-  CRLF line endings count as LF, so an editor or Git `autocrlf` setting does not
-  invalidate applied migrations; checksums recorded from CRLF files by earlier
-  releases still match.
-- Tables/types use the connection's `search_path`; metadata always uses its
-  explicitly qualified schema. Config paths are relative to the config module;
-  `--dir` paths are relative to the working directory.
-- A migrations directory that does not exist is not an empty chain. `migrate`,
-  `status`, `rollback`, `verify`, `adopt`, `repair`, `drift`, `lint`, `squash`,
-  `discard` and `recover` fail when the directory named with `--dir` is missing,
-  and when neither a config file nor `./migrations` is found where the command
-  runs; the message names the config path it looked for. In a project whose
-  config file is found and whose directory does not exist yet, `migrate`,
-  `status`, `rollback`, `verify`, `squash` and `recover` exit with 0 and say
-  that `symmetria generate <name>` creates the first migration, and their
-  `--json` output names the directory under `missingDirectory`. `loadMigrations`
-  and `migrator` read a missing directory as an empty chain, as before. The
-  dashboard's header says the same in place of its migration counts.
-- Dot-files in the migrations directory and in `meta/` (a `.DS_Store`) are
-  ignored; any other entry in `meta/` besides the two JSON files is refused, and
-  the error names it.
+**Where a batch commits.** By default a migration or rollback batch runs in one
+transaction. A migration that adds an enum label ends its group. Run
+`migrate --plan` to see the boundaries before applying the batch.
+
+For example, suppose the first migration adds a `scheduled` label and the next
+uses it as a default:
+
+1. PostgreSQL adds the label and commits the first group.
+2. The next group can now use `scheduled`. Using it in the transaction that
+   added it would raise SQLSTATE 55P04.
+3. If the second group fails, the new label stays committed.
+
+<details>
+<summary>How concurrent migration runners coordinate</summary>
+
+All drivers use the same groups. Both official drivers hold a session-wide
+advisory lock across the entire run.
+
+A custom driver with transactions but no sessions locks each group separately
+and rereads the journal before starting it. A second runner can acquire the lock
+between groups and continue from the last commit. A rollback stops if the latest
+migration changed, rather than reverting a different migration.
+
+</details>
+
+**Journal.** The default is `public._symmetria_migrations`. Override its schema
+and table with `metadataSchema` and `metadataTable`. The journal always uses a
+qualified name. Application tables and types follow the connection's search
+path.
+
+Migration and adoption create a missing journal schema inside the transaction.
+Status and rollback do not. A run leaves an up-to-date journal definition alone,
+so it does not lock out status checks.
+
+**Checksums.** Applied checksums cover SQL in both directions and journal
+entries, including schema hashes. Adding a migration leaves earlier checksums
+intact. Missing, reordered or edited applied migrations fail before execution.
+
+Line endings do not change the result. CRLF counts as LF, and checksums recorded
+from CRLF files by earlier releases still match.
+
+**Paths.** Config paths are relative to the config module. An explicit `--dir`
+is relative to the working directory.
+
+| Situation                                                                                         | What to expect                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| An explicit directory is missing, or neither a config nor the default migrations directory exists | Commands that need migration history fail and name the path they checked.                                                                                                                                                        |
+| The project has a config but no first migration                                                   | Migration, status, rollback, verification, squash and recovery commands exit successfully and tell you to run `symmetria generate <name>`. JSON includes `missingDirectory`. The dashboard explains this in place of its counts. |
+| A program calls `loadMigrations` or `migrator` with a missing directory                           | The API reads an empty chain.                                                                                                                                                                                                    |
+
+Dot-files such as `.DS_Store` are ignored in both the migrations directory and
+`meta/`. Any other unexpected entry beside the two metadata JSON files is
+rejected by name.
 
 ### Database URLs
 
-A database URL (`--database-url`, `databaseUrl`, `DATABASE_URL`, `--verify-url`,
-`verificationDatabaseUrl`) starts with `postgres://` or `postgresql://`; a
-socket directory is given in the URL
-(`postgres:///app?host=/var/run/postgresql`) or, for the project's database, as
-its path (`/var/run/postgresql`). Text without the scheme, such as
-`host:5432/app`, is refused, since node-postgres would find no host in it and
-connect to localhost; the error names the flag or setting, never the value.
+Use a URL starting with `postgres://` or `postgresql://`. A bare `host:5432/app`
+could make node-postgres connect to localhost instead, so the CLI rejects it.
+Errors name the setting, never the URL. Surrounding whitespace, including a
+trailing newline, is trimmed.
 
-White space around the URL (a line break at the end of an environment variable)
-is dropped. A URL with an `@` after its host is refused as well: a password that
-holds `/`, `?` or `#` unencoded ends the host early, and the driver would look
-for a host named like the user; write them percent-encoded (`%2F`, `%3F`, `%23`,
-and `%40` for `@`). The verification server needs a URL, since a database of it
-has to be named: a socket directory alone is refused there. `verifyMigrations`,
+| Connection            | Where to set it                                   |
+| --------------------- | ------------------------------------------------- |
+| Project database      | `--database-url`, `databaseUrl` or `DATABASE_URL` |
+| Verification database | `--verify-url` or `verificationDatabaseUrl`       |
+
+For a Unix socket, use `postgres:///app?host=/var/run/postgresql`. The project
+database also accepts a directory such as `/var/run/postgresql`.
+
+**Passwords.** A raw slash, question mark or hash can end the host section
+early. If an `@` then appears after the host, the CLI rejects the URL. Encode
+these characters in the password:
+
+| Character | URL encoding |
+| --------- | ------------ |
+| `/`       | `%2F`        |
+| `?`       | `%3F`        |
+| `#`       | `%23`        |
+| `@`       | `%40`        |
+
+The verification server needs a URL, since a database of it has to be named: a
+socket directory alone is refused there. `verifyMigrations`,
 `migrator({ verificationDatabaseUrl })` and `testDatabase` hold their URL to the
 same rule.
 
 ### Discard an unapplied migration
 
 Use `discard` to remove the most recent local migration before any database has
-applied it. `discard` asks the configured database before it takes a migration
-back, and also refuses while another process holds the migration lock there (a
-`migrate` whose transaction is still open has written its journal row where no
-other session sees it); `--force` does not override that. A run that has read
-the directory and holds no lock yet is covered from both sides: `discard` asks
-again while it holds the directory's own lock, and `migrate`, `rollback`,
-`adopt` and `repair` read the directory again once they hold the migration lock.
+applied it.
+
+`discard` asks the configured database before it takes a migration back, and
+also refuses while another process holds the migration lock there (a `migrate`
+whose transaction is still open has written its journal row where no other
+session sees it); `--force` does not override that.
+
+A run that has read the directory and holds no lock yet is covered from both
+sides: `discard` asks again while it holds the directory's own lock, and
+`migrate`, `rollback`, `adopt` and `repair` read the directory again once they
+hold the migration lock.
+
 A run that finds a migration gone or changed since it first read it stops with
 `the migrations directory changed after this run read it` and applies nothing
-more; a migration added meanwhile is left for the next run. When both start at
-the same moment, both may stop; run them again. `discardMigration({ confirm })`
-is where the CLI asks: `confirm` is called with the directory locked and the
-migration about to leave, and its rejection keeps the migration.
+more; a migration added meanwhile is left for the next run.
+
+When both start at the same moment, both may stop; run them again.
+`discardMigration({ confirm })` is where the CLI asks: `confirm` is called with
+the directory locked and the migration about to leave, and its rejection keeps
+the migration.
 
 ### Edit up.sql and down.sql
 
 Generated down SQL restores schema structure; it cannot recreate deleted data.
 Data backfills and nontrivial conversions can be added to the SQL before
-applying. Constraint violations or enum values that cannot be narrowed cause an
-atomic rollback of the current transactional group. The runner manages
-transaction boundaries; explicit `BEGIN`, `COMMIT` and savepoints in migration
-files are rejected. Statements split the way psql splits them: SQL-standard
-function bodies (`CREATE FUNCTION … BEGIN ATOMIC … END`, including `CASE … END`
-inside) and parenthesized `CREATE RULE … DO ALSO (…; …)` action lists stay one
-statement, for execution, `--plan` and lint alike.
+applying.
+
+Constraint violations or enum values that cannot be narrowed cause an atomic
+rollback of the current transactional group. The runner manages transaction
+boundaries; explicit `BEGIN`, `COMMIT` and savepoints in migration files are
+rejected.
+
+Statements split the way psql splits them: SQL-standard function bodies
+(`CREATE FUNCTION … BEGIN ATOMIC … END`, including `CASE … END` inside) and
+parenthesized `CREATE RULE … DO ALSO (…; …)` action lists stay one statement,
+for execution, `--plan` and lint alike.
 
 ### Schema diagrams
 
@@ -4734,19 +5738,24 @@ collapses the initial column lists. Use `--force` to replace an existing file.
 `symmetria graph [file]` renders the declared schema, or the latest migration
 snapshot when the config declares none, as a Mermaid `erDiagram`. Without a file
 it prints the diagram; a `.md` target gets a `mermaid` fence, any other file
-receives the bare diagram, and existing files need `--force`. Entities list each
-column with its SQL type (enum columns show the enum type), `PK`, `FK` and `UK`
-markers and `nullable` / `identity` notes. A column name Mermaid cannot take as
-an attribute (a space, a quote, a leading digit) is written with `_` in their
-place (`First Name` as `First_Name`, `2fa` as `_2fa`) and its real name in the
-note; a relation label with such characters is quoted. `--compact` prints
-entities and relations only. Edges read parent to child: `||` exactly one
-parent, `|o` optional parent (nullable foreign key), `o{` many children, `o|` at
-most one child (unique foreign key); `--` marks identifying relations whose
-foreign key is part of the child's primary key (junctions, one-to-one detail
-tables) and `..` the others. `--json` returns `{ tables, edges }`;
-`schemaGraph(snapshot)` and `renderMermaid(graph, { fenced, compact })` do the
-same in code.
+receives the bare diagram, and existing files need `--force`.
+
+Entities list each column with its SQL type (enum columns show the enum type),
+`PK`, `FK` and `UK` markers and `nullable` / `identity` notes.
+
+A column name Mermaid cannot take as an attribute (a space, a quote, a leading
+digit) is written with `_` in their place (`First Name` as `First_Name`, `2fa`
+as `_2fa`) and its real name in the note; a relation label with such characters
+is quoted.
+
+`--compact` prints entities and relations only. Edges read parent to child: `||`
+exactly one parent, `|o` optional parent (nullable foreign key), `o{` many
+children, `o|` at most one child (unique foreign key); `--` marks identifying
+relations whose foreign key is part of the child's primary key (junctions,
+one-to-one detail tables) and `..` the others.
+
+`--json` returns `{ tables, edges }`; `schemaGraph(snapshot)` and
+`renderMermaid(graph, { fenced, compact })` do the same in code.
 
 ### Adopting an existing database
 
@@ -4757,15 +5766,19 @@ history. Run `adopt` only after the baseline matches the existing database.
 #### Import tables with pull
 
 `symmetria pull [file]` introspects the connection's `current_schema()` and
-writes a schema module (default `schema.ts`; `--force` overwrites). The
-connection comes from `--database-url`, the config when it loads, or
+writes a schema module (default `schema.ts`; `--force` overwrites).
+
+The connection comes from `--database-url`, the config when it loads, or
 `DATABASE_URL`, so the command also works before any config exists. Tables are
 declared in the keyed-callback form so declaration order and cycles do not
 matter:
 
 ```ts
 export const appSchema = schema({
-  users: table({ id: int.auto, email: text.unique }),
+  users: table({
+    id: int.auto,
+    email: text.unique,
+  }),
   posts: ({ users }) =>
     table({
       id: int.auto,
@@ -4773,9 +5786,15 @@ export const appSchema = schema({
       editor: users.nullable.onDelete.setNull.inverse("postsByEditor"),
       title: text,
     }),
-  tags: table({ id: int.auto, name: text.unique }),
+  tags: table({
+    id: int.auto,
+    name: text.unique,
+  }),
   postTags: ({ posts, tags }) =>
-    junction({ post: posts.onDelete.cascade, tag: tags.onDelete.cascade }),
+    junction({
+      post: posts.onDelete.cascade,
+      tag: tags.onDelete.cascade,
+    }),
 });
 ```
 
@@ -4787,11 +5806,10 @@ export const appSchema = schema({
   keep their generation mode (`int.auto`, or `int.auto.byDefault` for
   `GENERATED BY DEFAULT`). Literal defaults, `now()`, `gen_random_uuid()` and
   `uuidv7()` are preserved.
-- **Types.** `text`, `boolean`, `uuid`, `jsonb`, `timestamptz` and `timestamp`
-  with their precision, `varchar(n)`, `numeric`, `smallint`, `real`,
-  `double precision`, `date`, `time`, `interval`, `bytea`, `inet` and their
-  arrays map to matching builders. Column collations become `.collate("C")`, for
-  example.
+- **Types.** Standard text, boolean, UUID, jsonb, numeric, date, time, interval,
+  binary and network columns and their arrays map to the
+  [corresponding builders](#numeric-precision-dates-and-json). The import keeps
+  timestamp precision, string limits and collations.
 - **Enums.** Each enum in the imported schema becomes `oneOf()`. A type shared
   by several columns or named differently from `<table>_<column>_enum` keeps its
   name through `.typeName("Role")` on each column.
@@ -4809,36 +5827,47 @@ export const appSchema = schema({
 
 #### Conditions and computed index keys
 
-CHECK and `WHERE` conditions, and index keys computed from columns, are declared
-as predicates whenever the DSL writes them the way PostgreSQL stored them:
-comparisons with literals and other columns, `IS [NOT] NULL`, `IN`, `BETWEEN`,
-`AND` / `OR` / `NOT`, `LIKE` / `ILIKE`, enum labels, `IS DISTINCT FROM`, boolean
-columns, timestamps and arithmetic
-(`users.score.plus(1).above(users.lower.multiply(2))`,
-`and(t.status.is("active"), t.deletedAt.is(null))`). A division is declared as
-PostgreSQL computes it: `items / 2` between integers is
-`boxes.items.quotient(2)`, which drops the remainder as the database does, and
-`divide()` stands only for a division of `numeric` or `double precision` values,
-which is exact in the database too.
+`pull` translates checks, index filters and computed index keys when the builder
+can reproduce the expression PostgreSQL stored. This covers:
+
+- Comparisons with literals, other columns and nulls, including distinctness.
+- Lists, ranges, pattern matching and logical combinations.
+- Enum labels, boolean columns, timestamps and arithmetic.
+
+For example, these expressions compare two computed numbers and combine two
+filters:
+
+```ts
+users.score.plus(1).above(users.lower.multiply(2));
+and(t.status.is("active"), t.deletedAt.is(null));
+```
+
+A division is declared as PostgreSQL computes it: `items / 2` between integers
+is `boxes.items.quotient(2)`, which drops the remainder as the database does,
+and `divide()` stands only for a division of `numeric` or `double precision`
+values, which is exact in the database too.
 
 The rest stays a boolean expression, ``sql<boolean>`(length(${t.name}) > 0)` ``:
 function calls, casts the DSL would not write, and literals of another type than
 the column (a `bigint` compared with an integer literal uses another operator
-than `big.below(10n)`). So does every condition that names a `json` or `jsonb`
-column, or a column of a domain over one (`payload IS NOT NULL`, a comparison of
-two such columns): the DSL's `is(null)`, `isNot()` and comparisons count a
-stored JSON null as NULL, which is another condition, so the text stays as the
-database holds it.
+than `big.below(10n)`).
+
+So does every condition that names a `json` or `jsonb` column, or a column of a
+domain over one (`payload IS NOT NULL`, a comparison of two such columns): the
+DSL's `is(null)`, `isNot()` and comparisons count a stored JSON null as NULL,
+which is another condition, so the text stays as the database holds it.
 
 One stored as `((…) = true)`, as older pulls declared it, loses the comparison.
 A schema written with the DSL, migrated and pulled back needs no migration, and
-pulling a database built from a pulled schema gives back the same schema. Tables
-named like anything the module imports or declares (a builder such as `date` or
-`text`, `sql`, `one`, `maybe`, `many`, `link`) or like a reserved word
-(`delete`) are bound under another name in callbacks,
-`({ date: dateTable }) =>`, so they never hide the import. A table whose name
-`schema()` reserves as a key (`then`, `constructor`, `prototype`) gets another
-key and keeps its name: `thenValue: table({ … }).named("then")`.
+pulling a database built from a pulled schema gives back the same schema.
+
+A name that collides with an import, a local declaration or a reserved word gets
+an alias in callbacks. For example, `({ date: dateTable }) => …` leaves the
+`date` column builder available.
+
+A table whose name `schema()` reserves as a key (`then`, `constructor`,
+`prototype`) gets another key and keeps its name:
+`thenValue: table({ … }).named("then")`.
 
 #### Review pull warnings
 
@@ -4847,49 +5876,49 @@ review list. With `--json`, each entry in `warnings` has a `code` and may
 include a suggested `fix`. Review the SQL before applying a fix. Run `pull`
 again and compare the new module with the first one.
 
-- Constraints whose names differ from the derived `<table>_pkey`,
-  `<table>_<column>_key`, `<table>_<column>_fkey` and `<table>_<key>_check` are
-  declared with their meaning; the fix is the `RENAME CONSTRAINT`. This includes
-  junction keys such as Prisma's `_CategoryToPost_AB_pkey`.
-- Serial columns keep their `nextval()` default; a migration from the pulled
-  schema will not create the sequence. The fix turns an integer serial column
-  into `GENERATED BY DEFAULT AS IDENTITY` (`int.auto.byDefault`): it drops the
-  default, detaches and drops the old sequence, and starts the identity after
-  both the highest id in the table and the old sequence's last value, so no id
-  is handed out twice on a table that already has rows. `BY DEFAULT` rather than
-  `ALWAYS` keeps inserts that give their own id working, as they did with
-  `serial`; switch to `int.auto` later with a migration (`SET GENERATED ALWAYS`)
-  once nothing writes ids.
+**Constraint names.** The imported schema keeps the meaning of a constraint
+whose name differs from the default for a primary, unique, foreign or check key.
+The suggested fix renames it. This includes junction keys such as Prisma's
+`_CategoryToPost_AB_pkey`.
 
-  The fix is offered only when the column owns the sequence and no other column
-  takes its default from it. A column whose default comes from a sequence it
-  shares with other columns, or from one created on its own with
-  `CREATE SEQUENCE`, keeps the `nextval()` default and is listed under
-  `sequence` without a fix, because dropping that sequence would break the other
-  users.
+**Serial columns.** An imported serial column keeps its `nextval()` default, but
+migrations from the module do not create the sequence. For a sequence owned by
+one integer column and used by no other column, the suggested fix:
 
-- Types without a builder (`money`, ranges, …), enums of other schemas and
-  arrays of enums go through `customType()` with a passthrough codec, which
-  hands over driver-native values. A `numeric(p,s)` whose scale is above its
-  precision or below zero (`numeric(3,5)`, `numeric(5,-2)`, which PostgreSQL 15
-  and later allow and `numeric()` does not take) is declared as
-  `customType<Decimal>("numeric(3,5)", { base: "numeric" })`: its values are
-  exact decimal text, as a `numeric()` column's, and conditions over it are
-  declared like a numeric column's. A number PostgreSQL accepts but the DSL
-  would refuse (a `smallint` compared with 40000) keeps its condition as `sql`.
-  So does a comparison stored with its literal first (`7 > score`) and a
-  `::numeric` cast written on a value that is numeric already: the DSL would
-  write `score < 7` and no cast, the same rows in another text, and `drift`
-  compares the text.
-- A column of a domain type is declared with the domain's base type,
-  `customType<Decimal>("amount", { base: "numeric(30,10)" })`, so its values
-  read as that type's builder reads them (a domain over `bigint` gives `bigint`,
-  over `numeric` a decimal string, over `timestamptz` a `Date`), nested and in
-  `$batch` too. A domain over a domain takes the innermost base type; a domain
-  over a type without a builder (`json`, `oid`, `money`) is declared like a
-  column of that type, with driver-native values. The domain's own `CHECK` and
-  `NOT NULL` stay in the database, and migrations do not create the domain; each
-  one is listed under `custom-type`.
+1. Drops the default, then detaches and removes the old sequence.
+2. Creates a `BY DEFAULT` identity. It starts above both the highest stored ID
+   and the last sequence value, so neither gets issued again.
+3. Keeps explicit IDs working. Once all clients stop supplying IDs, migrate to
+   `int.auto` with `SET GENERATED ALWAYS`.
+
+A shared or independently created sequence keeps its default. You get a
+`sequence` warning without a fix because removing it could break other users.
+
+**Unsupported types.** Types without a builder, enums from another schema and
+arrays of enums use `customType()` with a pass-through codec. The result
+contains the driver's native values.
+
+PostgreSQL 15 and later also allow a negative decimal scale or a scale greater
+than the precision. The numeric builder does not, so the import uses a custom
+type with a numeric base. For example:
+
+```ts
+const fraction = customType<Decimal>("numeric(3,5)", { base: "numeric" });
+```
+
+This preserves decimal text and numeric comparisons. Conditions stay as raw SQL
+when the builder would reject the literal or produce different SQL. Examples
+include comparing a small integer with 40000, putting a literal first in
+`7 > score` or explicitly casting a value that is already numeric. Drift checks
+compare the stored expression, not just the rows it matches.
+
+**Domains.** The module declares the innermost base type. A bigint domain
+returns a bigint, a numeric domain returns a decimal string and a timestamp with
+time zone returns a Date, including in nested results and batches. If no builder
+exists for the base, the driver supplies its native value.
+
+The database owns the domain's checks and nullability. Migrations do not create
+the domain. Each one appears under `custom-type`.
 
 #### Foreign keys and unique constraints
 
@@ -4905,13 +5934,12 @@ again and compare the new module with the first one.
   declared with one of them, the one named `<table>_<column>_fkey` or else the
   first by name; each other one is listed with its definition, and a database
   built from the schema lacks it.
-- Multi-column unique constraints are declared as unique indexes of the same
-  name. One that is `DEFERRABLE` is listed without a fix: the index refuses a
-  duplicate at once, where the constraint waits for the end of the statement or
-  the transaction, so a database built from the schema fails writes that hold a
-  duplicate only for a moment. An index key's operator class parameters
-  (`gist_trgm_ops (siglen = 64)`) are listed too: the index is declared without
-  them and built with the operator class's defaults.
+- Multi-column unique constraints become unique indexes of the same name. A
+  deferrable constraint gets a warning without a fix. It can wait until the end
+  of a statement or transaction, while an index rejects even a temporary
+  duplicate immediately.
+- Operator class parameters such as `gist_trgm_ops (siglen = 64)` appear in the
+  warnings. The generated index uses the operator class's defaults.
 
 #### Generated columns and full-text indexes
 
@@ -4919,26 +5947,27 @@ again and compare the new module with the first one.
 constraints, generated-column expressions and partitions without declaring them.
 There is one exception for full-text search.
 
-A full-text search's stored column (`aboutWords`, nullable, computed as
-`fullText()` computes it, with its GIN index and no other index or constraint on
-it) is declared as the search,
-`.search((t) => ({ about: { words: fullText(…) } }))`, over columns of the types
-`fullText()` reads: text, `uuid`, `numeric`, `inet`, `time`, numbers, JSON, a
-`customType()`, a domain over one of these, and a `tsvector` column beside one
-of those.
+`pull` can reconstruct a full-text search when all of these conditions hold:
 
-It is declared only when the stored expression is the very one `fullText()`
-writes for those columns, so `drift` finds nothing after the pull. Any other
-generated column stays a column with its warning. For a generated `tsvector`
-column the warning adds what follows from that: the module declares a plain
-column, so a migration from it would drop the stored documents and add an empty
-column that nothing fills. That is the case for a document written by hand as
-another expression, also one that gives the same words (`title::varchar`,
-`code::text` on a `varchar` column, parts joined in another grouping); for one
-made of `tsvector` columns only, where the database does not hold the search's
-language; and for one over a column of a domain whose base type has no builder
-and is not text (`json`, `cidr`, `macaddr`), which is declared without `base`
-and so read another way.
+1. The generated column is nullable and has the expected name, such as
+   `aboutWords`.
+2. Its expression exactly matches what `fullText()` would generate.
+3. It has the expected GIN index and no other indexes or constraints.
+4. The source columns have supported types. These include text, UUIDs, numbers,
+   network addresses, times, JSON, supported custom types and domains. A search
+   vector can accompany one of those columns.
+
+When these conditions hold, the generated module declares the search and `drift`
+finds no difference. Other generated columns stay plain columns with warnings.
+
+> **Check warnings for stored search vectors.** Migrating a plain column in
+> place of the generated one would drop the stored documents and leave an empty
+> column that nothing populates.
+
+Even a hand-written expression that produces identical words can differ in its
+casts or grouping. A document made only of search vectors does not record the
+language. A domain over a non-text type without a matching builder, such as
+`cidr` or `macaddr`, can also change how a value is read.
 
 #### Objects outside the generated schema
 
@@ -4979,18 +6008,24 @@ and so read another way.
 
 #### Moving from Prisma
 
-Point `pull` at the database Prisma manages. The result declares
-`casing: "preserve"`, every table with `.named("User")`, `timestamp(3)` dates,
-`numeric(12, 2)` decimals, `bigint`, `jsonb` and `text.array` columns,
-`.onUpdate.cascade` relations, `.unique` columns, Prisma's enums under their own
-names (`oneOf("USER", "ADMIN").typeName("Role")`), implicit many-to-many tables
-as junctions (`_CategoryToPost` with its `A` and `B` columns) and the `@@index`
-indexes with their exact names, so queries run against the existing tables right
-away. `drift` then lists only what the warnings announced: each
-`User_email_key`-style unique index (fixed by the suggested
-`ADD CONSTRAINT … USING INDEX`), the junction keys Prisma names
-`_CategoryToPost_AB_pkey` (fixed by `RENAME CONSTRAINT`) and `SERIAL` ids (the
-fix makes them `BY DEFAULT` identities that continue after the existing rows).
+Point `pull` at the database Prisma manages. The generated module preserves the
+database's spelling so queries can run against the existing tables.
+
+| Prisma schema                   | What the generated module keeps                                                     |
+| ------------------------------- | ----------------------------------------------------------------------------------- |
+| Table and column names          | Original casing and explicit SQL table names such as `.named("User")`               |
+| Dates and decimals              | Timestamp precision and decimal limits, such as `timestamp(3)` and `numeric(12, 2)` |
+| Other column types              | Big integers, jsonb and text arrays                                                 |
+| Relations and indexes           | Cascading key updates, unique columns and the exact names of `@@index` indexes      |
+| Enums                           | The enum name and labels, for example `oneOf("USER", "ADMIN").typeName("Role")`     |
+| Implicit many-to-many relations | Junction tables such as `_CategoryToPost` with columns `A` and `B`                  |
+
+`drift` then lists only what the warnings announced: each `User_email_key`-style
+unique index (fixed by the suggested `ADD CONSTRAINT … USING INDEX`), the
+junction keys Prisma names `_CategoryToPost_AB_pkey` (fixed by
+`RENAME CONSTRAINT`) and `SERIAL` ids (the fix makes them `BY DEFAULT`
+identities that continue after the existing rows).
+
 The CLI leaves Prisma's `_prisma_migrations` out of `drift`, `adopt`, `repair`
 and `verify` (the `detectDrift` API reports it unless `ignoreTables` names it),
 so the table can stay while Prisma still deploys. The move order:
@@ -5006,21 +6041,28 @@ so the table can stay while Prisma still deploys. The move order:
 **Moving gradually: Prisma and Symmetria side by side.** Nothing has to switch
 at once. Right after `pull`, Symmetria reads and writes the tables Prisma
 created, while the Prisma client keeps running against the same database; none
-of the suggested fixes is needed for that. The fixes are what `drift` and
-`adopt` need, and each one leaves the Prisma client working: enum types keep the
-names the client uses (`"Role"`), renamed constraints are not used by the
-client, unique indexes become constraints in place, and the serial fix keeps
-`BY DEFAULT` identities, so ids the client or a seed script supplies are still
-accepted while new rows continue after the existing ones. `@updatedAt` is set by
-the Prisma client, not by the database: rows Symmetria writes need an explicit
-`updatedAt`. Once Symmetria owns the migrations, stop running `prisma migrate`,
-which would see Symmetria's changes as drift; parts of the application that
-still use the Prisma client can regenerate it from `prisma db pull`.
+of the suggested fixes is needed for that.
 
-After pulling, point the config at the module, run `drift` until only intended
-findings remain, then `generate initial` and `adopt`. Programmatically,
-`pullSchema({ execute, schemaName?, metadataSchema?, metadataTable?, ignoreTables? })`
-returns `{ source, schemaName, tables, enumerations, extensions, warnings }`.
+The fixes are what `drift` and `adopt` need, and each one leaves the Prisma
+client working: enum types keep the names the client uses (`"Role"`), renamed
+constraints are not used by the client, unique indexes become constraints in
+place, and the serial fix keeps `BY DEFAULT` identities, so ids the client or a
+seed script supplies are still accepted while new rows continue after the
+existing ones.
+
+`@updatedAt` is set by the Prisma client, not by the database: rows Symmetria
+writes need an explicit `updatedAt`. Once Symmetria owns the migrations, stop
+running `prisma migrate`, which would see Symmetria's changes as drift; parts of
+the application that still use the Prisma client can regenerate it from
+`prisma db pull`.
+
+Point the config at the generated module. Run `drift` until only intended
+differences remain, then run `generate initial` and `adopt`.
+
+For programmatic use, call `pullSchema` with an executor. You can also specify
+the application schema, journal location and tables to ignore. The result
+includes the generated source, schema name, tables, enumerations, extensions and
+warnings.
 
 ### Execution modes, timeouts and plans
 
@@ -5047,15 +6089,18 @@ Run migrations over a direct connection or a session-pooled one, not through a
 pooler in transaction mode (see
 [transaction pooling](#transaction-pooling-pgbouncer)): there a session's
 statements can reach different server connections, so a session advisory lock
-would not keep two deploys apart. The runner checks before taking its lock: when
-a second connection from the driver's pool answers from the same PostgreSQL
-process as the migration session, or the session's own statements come from two
-processes, the connection pools transactions.
+would not keep two deploys apart.
+
+The runner checks before taking its lock: when a second connection from the
+driver's pool answers from the same PostgreSQL process as the migration session,
+or the session's own statements come from two processes, the connection pools
+transactions.
 
 `migrate`, `rollback`, `adopt`, `repair` and `--plan` then run as with a
 transaction-only driver: every group in its own transaction under
-`pg_advisory_xact_lock`, with `SET LOCAL` timeouts, re-reading the journal. A
-`none` migration is refused before anything runs ("…this connection pools
+`pg_advisory_xact_lock`, with `SET LOCAL` timeouts, re-reading the journal.
+
+A `none` migration is refused before anything runs ("…this connection pools
 transactions (such as PgBouncer with pool_mode=transaction)…"). The second
 connection gets up to ten seconds to open, which covers a slow connection to a
 distant server (TLS and a password exchange over a long round trip).
@@ -5063,18 +6108,21 @@ distant server (TLS and a password exchange over a long round trip).
 A pool of one connection (`max: 1`), or one whose other connections are all in
 use, cannot answer, nor can a connection that takes longer to open, and a
 session alone cannot tell, because a pooler hands a lone client the same server
-every time. Such a driver is treated like a pooled one, which is safe on a
-direct connection too, and a `none` migration is refused with the reason ("…the
-pool gave it no connection: its pool has a single connection, or other work
-holds the others…" or "…it did not answer within 10000ms…"), so give the driver
-a connection to spare for `none` migrations.
+every time.
+
+Such a driver is treated like a pooled one, which is safe on a direct connection
+too, and a `none` migration is refused with the reason ("…the pool gave it no
+connection: its pool has a single connection, or other work holds the others…"
+or "…it did not answer within 10000ms…"), so give the driver a connection to
+spare for `none` migrations.
 
 If the check was misled (a busy pooler handed the server to another client) and
 a migration transaction later lands on another server process, the run stops
 with "the migration session moved from PostgreSQL process …" before that
-transaction changes anything. With hosted poolers, point `databaseUrl` (or
-`DATABASE_URL` for the CLI) at the direct or session-mode address for
-migrations.
+transaction changes anything.
+
+With hosted poolers, point `databaseUrl` (or `DATABASE_URL` for the CLI) at the
+direct or session-mode address for migrations.
 
 #### Preview a migration plan
 
@@ -5086,99 +6134,127 @@ symmetria rollback --steps 2 --plan
 Plans include SQL, migration IDs, execution modes and transaction group numbers;
 they do not execute migrations. Config/API settings `advisoryLockTimeoutMs`,
 `lockTimeoutMs` and `statementTimeoutMs` use milliseconds and default to 10,000,
-5,000 and 600,000 respectively. A zero advisory timeout tries the lock once;
-zero disables the PostgreSQL DDL or statement timeout. The default statement
-timeout does not apply to the statements of a `transaction: "none"` migration:
-it would cancel a long `CREATE INDEX CONCURRENTLY` after ten minutes and leave
-an invalid index and an incomplete migration behind.
+5,000 and 600,000 respectively.
+
+A zero advisory timeout tries the lock once; zero disables the PostgreSQL DDL or
+statement timeout. The default statement timeout does not apply to the
+statements of a `transaction: "none"` migration: it would cancel a long
+`CREATE INDEX CONCURRENTLY` after ten minutes and leave an invalid index and an
+incomplete migration behind.
 
 Nor does the default lock timeout apply to the statements of such a migration
 whose waits block no reads or writes: `CREATE INDEX CONCURRENTLY`,
 `DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY` and an
-`ALTER TABLE … VALIDATE CONSTRAINT` with no other action. A concurrent build
-waits for every older transaction in the database, so a five-second timeout
-would cancel it whenever any report or job runs longer; these statements wait
-under a SHARE UPDATE EXCLUSIVE lock, behind which no query queues.
+`ALTER TABLE … VALIDATE CONSTRAINT` with no other action.
+
+A concurrent build waits for every older transaction in the database, so a
+five-second timeout would cancel it whenever any report or job runs longer;
+these statements wait under a SHARE UPDATE EXCLUSIVE lock, behind which no query
+queues.
 
 The other statements of the migration (`ADD CONSTRAINT … NOT VALID`,
 `SET NOT NULL`, `DROP CONSTRAINT`) take locks that reads and writes would queue
 behind, and keep the default. So does `DETACH PARTITION … CONCURRENTLY`: its
 last step takes an ACCESS EXCLUSIVE lock on the partition, and every query of
-the partition would wait behind it. A `statementTimeoutMs`, `lockTimeoutMs`,
-`--statement-timeout` or `--lock-timeout` you set yourself applies to every
-statement. Session settings are restored when the operation finishes. The CLI
-cancels work on SIGINT/SIGTERM; the API accepts an `AbortSignal`.
+the partition would wait behind it.
+
+A `statementTimeoutMs`, `lockTimeoutMs`, `--statement-timeout` or
+`--lock-timeout` you set yourself applies to every statement. Session settings
+are restored when the operation finishes. The CLI cancels work on
+SIGINT/SIGTERM; the API accepts an `AbortSignal`.
 
 #### Check status and track progress
 
 `status` reads the journal without taking the migration lock, so it reports
-while another process is migrating. A `none` migration is recorded as
-`incomplete` before its first statement runs; while another session holds the
-migration lock, `status` reports it as running in another process
-(`running: true` in `--json` and the API) and exits with code 0. Without a lock
-holder it was interrupted or failed: `status` says "repair required" and exits
-with code 1, as for a failure. When a `migrate` gives up waiting for the lock,
-its timeout error names the PostgreSQL process that holds it: a migration still
-running there, or the server process of one whose client went away while
-PostgreSQL still runs its statement. A running migration only adds rows to the
-journal, which never blocks the read. The journal is locked only while a
-migration creates it or adds the columns an older journal lacks; `status` (and
-`lint --pending`, which reads it the same way) waits at most two seconds for
-that lock and then fails with a message saying the journal is locked, instead of
-hanging.
+while another process is migrating.
+
+A `none` migration is recorded as `incomplete` before its first statement runs;
+while another session holds the migration lock, `status` reports it as running
+in another process (`running: true` in `--json` and the API) and exits with
+code 0.
+
+Without a lock holder it was interrupted or failed: `status` says "repair
+required" and exits with code 1, as for a failure.
+
+When a `migrate` gives up waiting for the lock, its timeout error names the
+PostgreSQL process that holds it: a migration still running there, or the server
+process of one whose client went away while PostgreSQL still runs its statement.
+A running migration only adds rows to the journal, which never blocks the read.
+
+The journal is locked only while a migration creates it or adds the columns an
+older journal lacks; `status` (and `lint --pending`, which reads it the same
+way) waits at most two seconds for that lock and then fails with a message
+saying the journal is locked, instead of hanging.
 
 `onEvent(event)` is a synchronous observer for `statement-start`,
 `statement-end` and `statement-error`. Events include migration ID, direction,
-one-based statement number, SQL and, after execution, duration. Errors expose
-`MigrationExecutionError` with `migration`, `direction`, `statement`, `sql`,
-`sqlState`, PostgreSQL's `detail` and the underlying `cause`. That stays the
-error when the connection is lost during the statement (its server process
-terminated, a failover): cleanup that fails on the lost session afterwards adds
-a line to the message ("Afterwards, restoring the session settings and releasing
-the migration lock failed too: …") instead of replacing it, and a `none`
-migration's error is written to the journal over a fresh connection.
+one-based statement number, SQL and, after execution, duration.
+
+A `MigrationExecutionError` identifies the migration, direction and statement.
+It includes the SQL, SQLSTATE, PostgreSQL's detail and the underlying exception
+as `cause`.
+
+That stays the error when the connection is lost during the statement (its
+server process terminated, a failover): cleanup that fails on the lost session
+afterwards adds a line to the message ("Afterwards, restoring the session
+settings and releasing the migration lock failed too: …") instead of replacing
+it, and a `none` migration's error is written to the journal over a fresh
+connection.
 
 That write is tried again for up to ten seconds while the pool hands out
 connections lost with the session; a new connection the server refuses, or an
 abort (Ctrl-C), ends it at once, and the message says the journal does not
-record the error. An attempt still waiting for its connection then writes
-nothing when it gets one, and the CLI prints the error and exits without waiting
-for it. An abort cancels the session's statement only while one runs.
-`driver.close()` waits for such an attempt until its connection opens or fails:
-Bun.SQL gives up after its `connectionTimeout` (30 seconds by default), while
-node-postgres waits for good on a server that accepts connections but never
-answers, unless `connectionTimeoutMillis` is set. The CLI sets it for its own
-driver, from `--connect-timeout` (30 seconds by default).
+record the error.
+
+An attempt still waiting for its connection then writes nothing when it gets
+one, and the CLI prints the error and exits without waiting for it.
+
+An abort cancels the session's statement only while one runs. `driver.close()`
+waits for such an attempt until its connection opens or fails: Bun.SQL gives up
+after its `connectionTimeout` (30 seconds by default), while node-postgres waits
+for good on a server that accepts connections but never answers, unless
+`connectionTimeoutMillis` is set.
+
+The CLI sets it for its own driver, from `--connect-timeout` (30 seconds by
+default).
 
 A listener that throws at `statement-start` or `statement-end` stops the run
 with its own error, as any failure at that point would. One that throws at
 `statement-error` does not replace the statement's failure: that stays the error
 the caller gets and the journal records, with a line for the listener ("The
-onEvent listener threw when told of this failure: …"). The listener is
-synchronous: a promise it returns is not awaited at any of the three events, and
-the run goes on while it is pending. Nothing it returns is started either: a
-Symmetria read or write returned from the listener
-(`(event) => db.log.insert(…)` without `await`) is not sent. A promise's
-rejection is caught, so it never ends the process as an unhandled rejection; at
-`statement-error` it is added to the message like a throw when the promise has
-failed by the time the listener returns (an `async` listener that throws before
-its first `await`), and dropped when it fails later.
+onEvent listener threw when told of this failure: …").
+
+The listener is synchronous: a promise it returns is not awaited at any of the
+three events, and the run goes on while it is pending.
+
+Nothing it returns is started either: a Symmetria read or write returned from
+the listener (`(event) => db.log.insert(…)` without `await`) is not sent.
+
+A promise's rejection is caught, so it never ends the process as an unhandled
+rejection; at `statement-error` it is added to the message like a throw when the
+promise has failed by the time the listener returns (an `async` listener that
+throws before its first `await`), and dropped when it fails later.
 
 ### Online DDL and recovery
 
 `generate <name> --online` sets `transaction: "none"` and generates concurrent
 indexes, `NOT VALID` / `VALIDATE CONSTRAINT` phases for checks and foreign keys,
-and validated checks before setting existing columns to `NOT NULL`. New unique
-constraints on existing columns use a concurrent unique index followed by
-`UNIQUE USING INDEX`. Additive enum changes use `ALTER TYPE ... ADD VALUE` in
-both modes (PostgreSQL 12+), preserving the type OID and dependent columns
-without a table rewrite. Inside a transaction a new label cannot be used before
-commit, so a transactional migration whose defaults or CHECKs already need the
-new label, or that turns a column of another type (text, another enum) into the
-enum, whose rows may hold the new label, rebuilds the type instead; `--online`
-commits each statement and keeps `ADD VALUE`. Enum removals and reordering
-rebuild the type and rewrite dependent columns. A changed default is replaced by
-a single `SET DEFAULT`, so no commit boundary leaves the column without one.
+and validated checks before setting existing columns to `NOT NULL`.
+
+New unique constraints on existing columns use a concurrent unique index
+followed by `UNIQUE USING INDEX`. Additive enum changes use
+`ALTER TYPE ... ADD VALUE` in both modes (PostgreSQL 12+), preserving the type
+OID and dependent columns without a table rewrite.
+
+Inside a transaction a new label cannot be used before commit, so a
+transactional migration whose defaults or CHECKs already need the new label, or
+that turns a column of another type (text, another enum) into the enum, whose
+rows may hold the new label, rebuilds the type instead; `--online` commits each
+statement and keeps `ADD VALUE`.
+
+Enum removals and reordering rebuild the type and rewrite dependent columns. A
+changed default is replaced by a single `SET DEFAULT`, so no commit boundary
+leaves the column without one.
 
 For populated tables, introduce nullable columns first, deploy compatible code,
 backfill in bounded batches, then generate a separate validation migration.
@@ -5205,35 +6281,44 @@ symmetria repair 000003_email_index --action retry --snapshot before.json
 
 `retry` verifies the schema at the starting boundary and resets the journal so
 the unchanged SQL can run again. `complete` verifies the destination boundary
-and records completion. `meta/snapshot.json` holds the latest snapshot, and
-`meta/migration.json` the one from before the latest migration (`undo`, written
-by `generate`; a `squash` baseline and migrations generated before 3.3.0 have
-none). So `complete` on the latest migration needs nothing more, and neither
-does `retry` of it when `undo` is there and no verification server is
-configured. Other boundaries are verified either by replaying the chain on the
+and records completion.
+
+`meta/snapshot.json` holds the latest snapshot, and `meta/migration.json` the
+one from before the latest migration (`undo`, written by `generate`; a `squash`
+baseline and migrations generated before 3.3.0 have none).
+
+So `complete` on the latest migration needs nothing more, and neither does
+`retry` of it when `undo` is there and no verification server is configured.
+
+Other boundaries are verified either by replaying the chain on the
 `--verify-url` server or against the snapshot of that point passed with
 `--snapshot <file>`: `meta/snapshot.json` as version control has it from before
 the migration was generated. Its hash must match the journal's, so another
-snapshot is refused. The API is `runner.repair({ id, action, snapshot? })`. A
-crash may occur after PostgreSQL commits but before the statement count is
-saved; that count is not an exactly-once guarantee. Reconcile data changes as
-well as schema before repair. Schema verification cannot establish whether a
-backfill, external function or other data-only operation has already run.
+snapshot is refused.
+
+The API is `runner.repair({ id, action, snapshot? })`. A crash may occur after
+PostgreSQL commits but before the statement count is saved; that count is not an
+exactly-once guarantee. Reconcile data changes as well as schema before repair.
+Schema verification cannot establish whether a backfill, external function or
+other data-only operation has already run.
 
 Generation and squash use a durable filesystem publication journal. After a
 process crash, `symmetria recover` restores the previous files or finishes
 cleanup of a committed publication, and removes the staging directory
 (`.symmetria-XXXXXX`) of a generator that stopped before it published anything.
+
 It refuses a lock owned by a live process or another host, and keeps a staging
 directory whose `backup/` holds files that no publication record accounts for,
 naming it. With no lock left behind it prints `Nothing to recover`
-(`recoverMigrationFiles` resolves `false`, and `true` after a recovery). Keep
-the SQL directories and both shared metadata files on the same filesystem. A
-lock without readable ownership metadata requires manual inspection; the error
+(`recoverMigrationFiles` resolves `false`, and `true` after a recovery).
+
+Keep the SQL directories and both shared metadata files on the same filesystem.
+A lock without readable ownership metadata requires manual inspection; the error
 names the lock directory. While a lock exists, every command that reads the
-migrations stops with a message that names `symmetria recover`. Ctrl-C or
-SIGTERM during `generate`, `squash` or `discard` stops before anything is
-published and leaves no lock; once the files are being published, they are
+migrations stops with a message that names `symmetria recover`.
+
+Ctrl-C or SIGTERM during `generate`, `squash` or `discard` stops before anything
+is published and leaves no lock; once the files are being published, they are
 published. `generateMigration`, `squashMigrations` and `discardMigration` take
 the same `signal`.
 
@@ -5246,26 +6331,30 @@ symmetria verify --verify-url "$VERIFY_DATABASE_URL" --json
 `verify` requires `--verify-url` or `verificationDatabaseUrl` in the config; it
 never falls back to the application `DATABASE_URL`, because it creates and drops
 databases on the server it is pointed at. The connection needs `CREATEDB`
-permission. Kit creates uniquely named databases from `template0`, executes
-migration SQL there, and drops them in `finally`. It checks a fresh installation
-against the latest snapshot, then upgrades each boundary, rolls it back,
-compares catalogs and reapplies it.
+permission.
+
+Kit creates uniquely named databases from `template0`, executes migration SQL
+there, and drops them in `finally`. It checks a fresh installation against the
+latest snapshot, then upgrades each boundary, rolls it back, compares catalogs
+and reapplies it.
 
 The drop is sent again, up to four times, over a new connection when the
 administrative connection was lost in the meantime. When that connection is lost
 while `CREATE DATABASE` runs, Kit cannot know whether the statement reached the
 server: for about two seconds it looks for the database and for the session
-creating it, ends that session and drops the database. If neither shows up in
-that time, the error says that the database may still appear, with its name and
-the `DROP DATABASE` to run by hand; a database that cannot be dropped is named
-the same way.
+creating it, ends that session and drops the database.
+
+If neither shows up in that time, the error says that the database may still
+appear, with its name and the `DROP DATABASE` to run by hand; a database that
+cannot be dropped is named the same way.
 
 When the verification had failed already, that failure is not lost: it is the
 `cause` of this error, or, for a `MigrationExecutionError`, stays the error and
-gains the line. A hard process or server crash can still leave a
-`symmetria_verify_*` database for manual cleanup; Kit never drops a database
-another run created. Use a PostgreSQL instance matching the deployment version
-and required extensions.
+gains the line.
+
+A hard process or server crash can still leave a `symmetria_verify_*` database
+for manual cleanup; Kit never drops a database another run created. Use a
+PostgreSQL instance matching the deployment version and required extensions.
 
 For representative-data tests, use config `verify.beforeMigration` /
 `verify.afterMigration`, or the equivalent `verifyMigrations` API hooks:
@@ -5292,53 +6381,77 @@ await verifyMigrations({
 
 Hooks run during the upgrade/rollback/reapplication pass; `phase` is `up`,
 `down` or `reapply`. Configure `verify.schemaName` for a non-public application
-schema. Managed catalog checks cover tables, columns, constraints, indexes and
-enums; use hooks for data preservation and custom SQL objects such as functions
-and views. Historical snapshots remain unnecessary. `connectionTimeoutMs` limits
-how long the verification server may take to accept each connection (the CLI
-passes `--connect-timeout`); it is a whole number of milliseconds from 0 (no
-limit) to 2147483647, and anything else is refused. The error names the server's
-host and port, also when the URL gives them as `?host=…&port=…`, never its
-credentials. `onConnect` is called each time a connection to it opens.
+schema.
+
+Managed catalog checks cover tables, columns, constraints, indexes and enums;
+use hooks for data preservation and custom SQL objects such as functions and
+views. Historical snapshots remain unnecessary.
+
+`connectionTimeoutMs` limits how long the verification server may take to accept
+each connection (the CLI passes `--connect-timeout`); it is a whole number of
+milliseconds from 0 (no limit) to 2147483647, and anything else is refused.
+
+The error names the server's host and port, also when the URL gives them as
+`?host=…&port=…`, never its credentials. `onConnect` is called each time a
+connection to it opens.
 
 ### Migration APIs and test databases
 
-Programmatic APIs are exported from `symmetria-kit`: `migrationSnapshot`,
-`createSchemaSQL`, `diffSchemas`, `lintMigration`, `lintMigrationSQL`,
-`detectDrift`, `generateMigration`, `squashMigrations`, `loadMigrations`,
-`loadMigrationState` (returns `{ migrations, snapshot, undo? }`), and
-`migrator({ driver, directory })` with `migrate`, `rollback`, `status`, `plan`,
-`repair` and `adopt`; plus `verifyMigrations` and `recoverMigrationFiles`.
-`loadMigrations` returns the SQL chain and checksums; historical migrations do
-not carry snapshots. The one exception is `undo: { migration, snapshot }`, the
-snapshot from before the latest migration, which `generate` keeps in the journal
-so that `discard` can take that migration back; it is absent after a squash or a
-discard. `generateMigration` and `squashMigrations` also return the new
-snapshot.
+Import these functions from `symmetria-kit`:
 
-`detectDrift({ execute, snapshot, schemaName, metadataSchema, metadataTable })`
-accepts an explicit application `schemaName`; omitting it uses
-`current_schema()`. The journal defaults to `public._symmetria_migrations`,
-matching `migrator`.
+| Task                                      | API                                         |
+| ----------------------------------------- | ------------------------------------------- |
+| Describe the schema and generate SQL      | `migrationSnapshot`, `createSchemaSQL`      |
+| Compare versions or check a live database | `diffSchemas`, `detectDrift`                |
+| Review changes before applying them       | `lintMigration`, `lintMigrationSQL`         |
+| Write or consolidate migrations           | `generateMigration`, `squashMigrations`     |
+| Read the chain or its latest state        | `loadMigrations`, `loadMigrationState`      |
+| Verify or recover local files             | `verifyMigrations`, `recoverMigrationFiles` |
+
+Create a runner with `migrator({ driver, directory })`. Use `status` and `plan`
+to review work, `migrate` and `rollback` to apply or undo it, and `repair` or
+`adopt` to reconcile the journal.
+
+`loadMigrationState` returns the migrations, current snapshot and optional undo
+information.
+
+`loadMigrations` returns the SQL chain and checksums; historical migrations do
+not carry snapshots.
+
+The one exception is `undo: { migration, snapshot }`, the snapshot from before
+the latest migration, which `generate` keeps in the journal so that `discard`
+can take that migration back; it is absent after a squash or a discard.
+`generateMigration` and `squashMigrations` also return the new snapshot.
+
+Pass an executor and a snapshot to `detectDrift`. The application schema
+defaults to `current_schema()` unless you set `schemaName`. The journal defaults
+to `public._symmetria_migrations`, matching the migration runner. Set
+`metadataSchema` and `metadataTable` to use a different journal.
 
 #### Isolate tests with testDatabase
 
 `symmetria-kit/testing` exports `testDatabase({ url, schema })`: it creates an
 isolated PostgreSQL schema, runs the DDL, binds a pool whose `search_path`
-points at it and drops everything on `close()`. Extensions the schema needs
-(`vector` for a search by meaning or a vector column, `pg_search` for `bm25()`)
-are created in the database's default schema when they are missing, which needs
-a role allowed to create them, and their schemas follow the test schema on the
-`search_path`, so their types and operators resolve without a `searchPath`
-option. The extension stays installed for later tests. Start-up settings in the
-URL's `options` parameter (`-c TimeZone=…`, `-c statement_timeout=…`) apply to
-the test pool as well; the test schema's `search_path` is added after them, so
-it wins over a `search_path` they set. The URL starts with `postgres://` or
-`postgresql://`; other text, also a URL with only the scheme forgotten
-(`host:5432/db`, which node-postgres would read as localhost), is refused before
-anything is created. White space around it is dropped, a URL whose host comes in
-the query (`postgres://user:password@/db?host=/cloudsql/…`) is accepted, and one
-with an `@` after its host is refused, as on the command line.
+points at it and drops everything on `close()`.
+
+Extensions the schema needs (`vector` for a search by meaning or a vector
+column, `pg_search` for `bm25()`) are created in the database's default schema
+when they are missing, which needs a role allowed to create them, and their
+schemas follow the test schema on the `search_path`, so their types and
+operators resolve without a `searchPath` option. The extension stays installed
+for later tests.
+
+Start-up settings in the URL's `options` parameter (`-c TimeZone=…`,
+`-c statement_timeout=…`) apply to the test pool as well; the test schema's
+`search_path` is added after them, so it wins over a `search_path` they set.
+
+The URL starts with `postgres://` or `postgresql://`; other text, also a URL
+with only the scheme forgotten (`host:5432/db`, which node-postgres would read
+as localhost), is refused before anything is created.
+
+White space around it is dropped, a URL whose host comes in the query
+(`postgres://user:password@/db?host=/cloudsql/…`) is accepted, and one with an
+`@` after its host is refused, as on the command line.
 
 `close()` called inside a session or transaction of the fixture's own driver is
 refused by that driver, as its own `close()` is there. The fixture then drops
@@ -5347,27 +6460,39 @@ has ended.
 
 ## Development
 
+From the repository root, use the versions pinned in `package.json` and
+`.node-version`. Start with the checks that don't require PostgreSQL:
+
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build
 bun run check
 bun run test
-SYMMETRIA_TEST_DATABASE_URL=postgres://user:password@localhost/testdb bun run test:integration
-bun run test:packages
 bun examples/queries.ts
-SYMMETRIA_TEST_DATABASE_URL=postgres://user:password@localhost/testdb bun run test:examples
+```
+
+For the full suite, use a test database where the role can create schemas and
+temporary databases. Set the URL once so the installed-package checks also
+exercise the quick start and adoption:
+
+```sh
+export SYMMETRIA_TEST_DATABASE_URL=postgres://user:password@localhost/testdb
+bun run check:release
 ```
 
 `tsdown` builds both workspace packages, including declarations, source maps and
 package validation; `bun run build:watch` rebuilds on edits. Development
 requires Node 24 LTS for the bundler and Bun 1.4.4+ for the runtime.
 
-Runtime sources live in `packages/runtime/src`, grouped into `schema/`,
-`query/`, `driver/`, `observability/`, `embedders/` (the embedding services'
-HTTP client) and `entries/` (one module per package entry point, such as
-`symmetria/pg`). CLI and migration sources live in `packages/kit/src`. Each
-package builds into its own `dist` directory. See
-[building and publishing](publishing.md).
+In `packages/runtime/src`, start with `schema/` for declarations and `query/`
+for the compiler. Database adapters live in `driver/` and instrumentation in
+`observability/`.
+
+The `embedders/` directory contains the HTTP client for embedding services. Each
+package entry point, such as `symmetria/pg`, has a module in `entries/`.
+
+CLI and migration sources live in `packages/kit/src`. Each package builds into
+its own `dist` directory. See [building and publishing](publishing.md).
 
 [Tests](../tests/README.md) are split into runtime/Kit unit tests,
 CLI/filesystem, PostgreSQL, compile-only types and installed-package checks.
@@ -5380,8 +6505,9 @@ and profiling. They also demonstrate reusable projections, enum mappings and
 relation aggregates. They use the public packages directly and close their
 database pools.
 
-Package validation and release commands: [publishing](publishing.md).
+For a documentation change,
+[preview the site locally](../site/README.md#local-development).
 
 ## License
 
-MIT
+[MIT](../LICENSE)

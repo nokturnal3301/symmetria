@@ -127,7 +127,7 @@ footer a,
 [data-theme="light"] .sun,
 #menu .close,
 #menu[aria-expanded="true"] .menu,
-.check,
+.copy-button .check,
 .copied .copy {
   display: none;
 }

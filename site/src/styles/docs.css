@@ -303,7 +303,15 @@ h4 {
 .shell p,
 .shell ul,
 .shell ol {
-  margin-block: 18px;
+  margin-block: 1em;
+}
+.shell main > :is(p, ul, ol),
+.shell blockquote p {
+  max-width: 72ch;
+  text-wrap: pretty;
+}
+.shell main > :is(h2, h3, h4) + :is(p, ul, ol) {
+  margin-top: 0;
 }
 .shell h1 + p {
   font-size: 17px;
@@ -312,7 +320,7 @@ h4 {
   max-width: 72ch;
 }
 .shell li + li {
-  margin-top: 6px;
+  margin-top: 0.55em;
 }
 .shell :is(ul, ol) {
   padding-left: 1.4em;
@@ -412,30 +420,31 @@ h4 {
   color: var(--doc-api);
   text-decoration-color: currentColor;
 }
+/* In running text, distinguish names by typeface, not syntax colors. */
 .shell main :not(pre) > code {
-  font-size: 0.86em;
-  font-weight: 505;
-  line-height: 1.55;
-  padding: 0.07em 0.32em;
-  border-radius: 0.38em;
-  background-color: color-mix(in srgb, currentColor 8%, transparent);
-  color: var(--token, var(--doc-api));
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
+  font-size: 0.88em;
+  font-weight: 470;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
 }
-.inline-package {
-  --token: var(--doc-package);
+.shell main :is(p, li, td) > code {
+  color: color-mix(in srgb, var(--ink) 50%, var(--doc-prose));
 }
-.inline-file {
-  --token: var(--doc-file);
+.shell main td:first-child > code {
+  color: var(--ink);
+  font-weight: 530;
 }
-.inline-file,
-.inline-package {
-  display: inline-block;
-  max-width: 100%;
+.shell main > details:not(.contents) {
+  border-bottom: 1px solid var(--line);
 }
-.inline-value {
-  --token: var(--doc-value);
+.shell main > details:not(.contents) > summary {
+  padding-block: 12px;
+  color: var(--ink);
+  font-weight: 520;
+}
+.shell main > details:not(.contents) > summary::marker {
+  color: var(--accent);
 }
 .shell img {
   margin-block: 12px;
@@ -479,7 +488,7 @@ h4 {
 .snippet .line:hover {
   background: color-mix(in srgb, var(--blue) 6%, transparent);
 }
-.bound-query #sql {
+.bound-query pre > code {
   padding: 0;
 }
 .bound-query .params pre {
@@ -543,10 +552,6 @@ table {
 .fields:where(:has(th:nth-child(4))) :is(td, th) {
   padding-inline: 10px;
 }
-.shell .fields td code {
-  display: inline-block;
-  max-width: 100%;
-}
 .metrics :is(td, th):not(:first-child) {
   text-align: right;
 }
@@ -562,9 +567,6 @@ table {
 .shell td a:hover code {
   text-decoration: underline;
   text-underline-offset: 3px;
-}
-.shell td a .inline-file {
-  white-space: nowrap;
 }
 td,
 th {

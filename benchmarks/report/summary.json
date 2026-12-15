@@ -17,10 +17,10 @@
     "src/publish.ts": "6a08fb88f1c0efe4e1a8d9c2fc0dfd53f4024d1c6718ef0d97b4a466903eee20",
     "src/report.ts": "11fb7d9caa25e0f895f243c10545e6a42edff17102ebcce77fc7ea3a9d644a35",
     "src/harness/summary.ts": "3ea3697513677db3ee6495a874e2a688d07054e35795758ce0df280a262acbad",
-    "src/render/report.ts": "e8dd8ef46de290a7924835e4a4e4193e4944a0960ebbdf89022a3574e1b72852"
+    "src/render/report.ts": "c52d23c41280edfe1c14abcefa99d68c6b836d208684e9354466a91f90fe2cb8"
   },
   "generated": {
-    "report/README.md": "e5a56ec2d59c35bfe3bc80afddd5054e1225cd13b03b080824043920bed37177",
+    "report/README.md": "846af91ccefb583cd903169606a3ba9aa4c26bc86b9434cb49f7dcd3e8b15967",
     "docs/assets/benchmarks.svg": "ef54f4878194f07a8da9bafc55e9fef63c28bbcd97dbc528c89f4aa5c094edb2"
   },
   "summary": {

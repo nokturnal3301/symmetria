@@ -94,7 +94,12 @@ const sqlPreview = (sql: string, trace: boolean) => {
 
 // Bind by PostgreSQL position, not by value: two equal values can be distinct
 // parameters, and an array or JSON object still occupies just one position.
-export function queryPreview(sql: string, parameters: string, trace = false) {
+export function queryPreview(
+  sql: string,
+  parameters: string,
+  trace = false,
+  prefix = "",
+) {
   const values: unknown = JSON.parse(parameters);
   const html = sqlPreview(sql, trace);
   if (!Array.isArray(values) || !values.length)
@@ -106,13 +111,13 @@ export function queryPreview(sql: string, parameters: string, trace = false) {
     /(?<![\p{L}\p{N}_$])\$<span class="val">([1-9]\d*)<\/span>/gu,
     (token, n: string) =>
       Number(n) <= values.length
-        ? `<button data-bind="${n}" aria-pressed="false" aria-describedby="param-${n}">$${n}</button>`
+        ? `<button data-bind="${n}" aria-pressed="false" aria-describedby="${prefix}param-${n}">$${n}</button>`
         : token,
   );
   const chips = values.map((value, i) => {
     const n = i + 1;
     const kind = typeof value === "string" ? "str" : "val";
-    return `<button id="param-${n}" data-bind="${n}" aria-pressed="false"><b>$${n}</b> <span class="${kind}">${escape(JSON.stringify(value))}</span></button>`;
+    return `<button id="${prefix}param-${n}" data-bind="${n}" aria-pressed="false"><b>$${n}</b> <span class="${kind}">${escape(JSON.stringify(value))}</span></button>`;
   });
   return { sql: bound, parameters: chips.join("") };
 }

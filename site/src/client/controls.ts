@@ -72,7 +72,7 @@ document
     button.onclick = async () => {
       const code = button
         .closest(".install, .snippet, section, .params")!
-        .querySelector<HTMLElement>("code, #sql, #editor, #parameters")!;
+        .querySelector<HTMLElement>("code, #sql, #editor, [data-source]")!;
       const value = code.dataset.source ?? code.textContent;
       const notice = document.getElementById("notice")!;
       clearTimeout(noticeTimeout);

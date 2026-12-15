@@ -1,12 +1,20 @@
 # Tests
 
-Migration integration tests cover transaction groups, online DDL failure and
-repair, advisory/DDL/statement timeouts, cancellation, expanded drift checks and
-schema-verified adoption. Disposable verification tests require `CREATEDB` on
-the PostgreSQL test connection and clean up their generated databases.
+Run commands from the repository root. Start without a database:
 
-Run `bun run test` for the database-free suite. Test schemas live in
-`fixtures/`, independently of the runnable examples.
+```sh
+bun install --frozen-lockfile
+bun run build
+bun run check
+bun run test
+```
+
+`bun run test` runs unit, CLI and compile-only type checks. Unit tests set
+`SYMMETRIA_FREEZE=1`: accidentally changing a query plan in place fails the
+test. The shared test fixtures live in [fixtures](fixtures/keyed-schema.ts) and
+are independent of the [runnable examples](../examples/README.md).
+
+## Choose a suite
 
 | Command                    | Scope                                                                                                           |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------- |
@@ -18,28 +26,44 @@ Run `bun run test` for the database-free suite. Test schemas live in
 | `bun run test:packages`    | Packed npm artifacts installed into a fresh application, declarations, bundled runtime and installed CLI        |
 | `bun run test:examples`    | Runnable examples, temporary generated migrations, idempotent seeding and final database state                  |
 
-PostgreSQL commands require `SYMMETRIA_TEST_DATABASE_URL`. They create unique
-schemas and clean them up; new PostgreSQL tests can use `testDatabase()` from
-`symmetria-kit/testing` instead of managing the schema by hand.
-`test:integration`, `test:drivers` and `test:examples` fail immediately when the
-URL is absent, rather than reporting a skipped suite as a successful run. The
-pgvector suites (`runtime/postgres/vector.test.ts`,
-`kit/postgres/vector.test.ts`) are the exception: they skip with a log line when
-the server cannot provide the `vector` extension, and CI runs
-`pgvector/pgvector` images so they execute there. The optional database phase of
-`test:packages` uses the same variable. `bun run check:release` combines all
-release checks, including package builds, installed tarballs, compile-only type
-contracts and these database-backed suites.
+## Run against PostgreSQL
+
+Use a [dedicated test database](../CONTRIBUTING.md#build-and-test). Most tests
+create and drop unique schemas. Migration verification and the installed README
+walkthrough also create temporary databases, so the role needs `CREATEDB`. For a
+new isolated test, see
+[`testDatabase()`](../docs/reference.md#isolate-tests-with-testdatabase).
 
 ```sh
-bun run build
-bun run check
-bun run test
 export SYMMETRIA_TEST_DATABASE_URL=postgres://user:password@localhost/testdb
 bun run test:integration
+bun run test:drivers
 bun run test:packages
 bun run test:examples
 ```
+
+The integration runner executes the PostgreSQL suite twice, first with Bun.SQL,
+then with node-postgres. The driver suite runs the built packages under Bun and
+Node.js. `test:integration`, `test:drivers` and `test:examples` fail immediately
+without the test URL.
+
+`test:packages` also runs without a database. With a URL, it extracts the schema
+and `read.ts` from the [root README](../README.md), migrates an empty database
+and checks that the read returns `[]`. It then imports and adopts existing
+tables and checks that their rows survive. For a CLI change, run the
+database-backed project scenarios that CI selects explicitly:
+
+```sh
+bun test tests/kit/cli/project.test.ts --test-name-pattern "with a database:"
+```
+
+For the full package checks, use `bun run check:release`. For changes to site
+content, also [build the documentation](../site/README.md#local-development).
+
+## What the tests cover
+
+Migration tests exercise transaction boundaries, failed online changes and
+repair, timeouts, cancellation, drift detection and baseline adoption.
 
 `*.types.ts` files are compiled, never executed. Negative contracts use
 `@ts-expect-error`; exact inferred results use type equality assertions. Runtime
@@ -82,6 +106,11 @@ enum mappings, aggregate result types and direct-row mutation callbacks.
 Installed-package checks exercise these APIs through the public npm exports as
 well.
 
+## Optional PostgreSQL extensions
+
+The pgvector tests skip with a message if PostgreSQL cannot provide `vector`. CI
+uses `pgvector/pgvector` images to include these tests.
+
 The BM25 half of `runtime/postgres/table-search.test.ts` needs the `pg_search`
 extension and skips without it. To run it, point the suites at a ParadeDB
 server, which has both `pg_search` and `vector`:
@@ -89,8 +118,10 @@ server, which has both `pg_search` and `vector`:
 ```sh
 docker run -d --name symmetria-paradedb -e POSTGRES_PASSWORD=secret \
   -p 127.0.0.1:55442:5432 paradedb/paradedb:latest
+# Wait for PostgreSQL to accept connections before running the test.
 SYMMETRIA_TEST_DATABASE_URL=postgres://postgres:secret@127.0.0.1:55442/postgres \
   bun test tests/runtime/postgres/table-search.test.ts
+docker rm -f symmetria-paradedb
 ```
 
 ## PostgreSQL versions and PgBouncer
@@ -106,11 +137,22 @@ for version in 14 15 16 17 18; do
     -p "127.0.0.1:154$version:5432" "pgvector/pgvector:pg$version"
 done
 
-for version in 14 15 16 17 18; do
-  export SYMMETRIA_TEST_DATABASE_URL="postgres://postgres:secret@127.0.0.1:154$version/postgres"
-  bun run test:integration && bun run test:drivers && bun run test:examples
-done
+(
+  set -e
+  for version in 14 15 16 17 18; do
+    export SYMMETRIA_TEST_DATABASE_URL="postgres://postgres:secret@127.0.0.1:154$version/postgres"
+    pg_isready -d "$SYMMETRIA_TEST_DATABASE_URL"
+    bun run test:integration
+    bun run test:drivers
+    bun run test:examples
+  done
+)
+```
 
+If `pg_isready` reports a server is still starting, rerun the second loop once
+the containers are ready. Remove the test containers after the last run:
+
+```sh
 docker rm -f symmetria-pg14 symmetria-pg15 symmetria-pg16 symmetria-pg17 symmetria-pg18
 ```
 
