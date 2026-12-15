@@ -1,8 +1,13 @@
+import { summary } from "../../../benchmarks/report/summary.json";
 import { version } from "../../../packages/runtime/package.json";
 import { repo } from "../content";
 import { ribbon } from "../motion/ribbon";
 import { editor } from "./editor";
 import { copy, icon } from "./icons";
+
+const nestedRead = summary.nestedKeyset.find(
+  (row) => row.library === "symmetria",
+)!;
 
 export const home = () => `<div class="landing frame">
   <section class="hero" aria-label="Symmetria">
@@ -20,6 +25,16 @@ export const home = () => `<div class="landing frame">
           </select>
         </label>${copy("install command")}</div>
       </div>
+      <div class="highlights">
+        <a href="#symmetria-kit">
+          <b>${icon("terminal")}Symmetria Kit ${icon("right")}</b>
+          Browse tables, test migrations and trace slow queries.
+        </a>
+        <a href="#performance">
+          <b>${icon("performance")}Benchmarks ${icon("right")}</b>
+          Fetching 50 users with posts and tags typically took <strong>${nestedRead.p50Ms.toFixed(3)}&nbsp;ms</strong>.
+        </a>
+      </div>
     </div>
     <div class="art">
       <div class="orbits" aria-hidden="true"><i></i><i></i></div>
@@ -31,5 +46,6 @@ export const home = () => `<div class="landing frame">
     </div>
   </section>
   <script type="module" src="sculpture.js"></script>
+  <script type="module" src="benchmarks.js"></script>
   ${editor(true)}
 </div>`;

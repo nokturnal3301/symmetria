@@ -13,6 +13,10 @@ export const methods: Record<string, string> = {
   "query-options":
     "where orderby groupby having offset limit distinct forupdate forshare",
   "local-joins": "join innerjoin leftjoin crossjoin",
+  "filtered-to-one-fields":
+    "filtered relations relation filter editor where left join",
+  "symmetria-kit": "cli migrations inspect profile advise",
+  performance: "benchmarks drizzle kysely prisma bun.sql",
   "read-the-sql": "tosql",
   "how-many-rows-do-you-expect": "first one maybeone execute",
   "unique-key-lookups": "byid get find",

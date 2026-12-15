@@ -15,7 +15,9 @@ for (const lab of document.querySelectorAll<HTMLElement>(".lab")) {
     );
     lab.style.setProperty("--choice", String(index));
     cases.forEach((panel, i) => (panel.hidden = i !== index));
-    for (const group of lab.querySelectorAll(".lab-code, .lab-result")) {
+    for (const group of lab.querySelectorAll(
+      ".lab-code, .lab-result, .lab-values",
+    )) {
       Array.from(group.children).forEach((item, i) =>
         item.toggleAttribute("hidden", i !== index),
       );

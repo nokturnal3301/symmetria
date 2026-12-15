@@ -15,9 +15,17 @@
   <a href="https://nokturnal3301.github.io/symmetria/playground.html">Playground</a> ·
   <a href="https://nokturnal3301.github.io/symmetria/">Documentation</a> ·
   <a href="https://nokturnal3301.github.io/symmetria/reference.html">API reference</a> ·
-  <a href="examples/README.md">Examples</a> ·
-  <a href="#performance">Benchmarks</a>
+  <a href="examples/README.md">Examples</a>
 </p>
+
+**[Symmetria Kit](#symmetria-kit)** imports your PostgreSQL schema, generates
+SQL migrations and tests upgrades and rollbacks. Trace a slow request, inspect
+its query plan and get index suggestions in the same terminal.
+
+**[Benchmarks](#performance)** · In our PostgreSQL test, Symmetria typically
+took **1.036 ms**<!-- benchmark:nested --> to fetch 50 users, up to three posts
+each and their tags.
+[Compare with hand-written SQL, Drizzle, Kysely and Prisma](benchmarks/report/README.md).
 
 ## Schema and query
 
@@ -267,8 +275,24 @@ console.log(feed.toSQL());
 
 `author.name` adds an `INNER JOIN` on `posts.author_id = users.id`. PostgreSQL
 receives `true` as the value of `$1`. The result contains only `title` and
-`author`. See [Core concepts](docs/guide.md) for optional relationships and
-nested objects.
+`author`.
+
+Put a filter on the relation when you want to hide a field but keep the post.
+For example, show a byline only for authors with a published post:
+
+```ts
+const bylines = db.posts(({ title, author }) => ({
+  title,
+  byline: author({
+    where: (user) => user.posts.some((post) => post.published.is(true)),
+  }).name,
+}));
+```
+
+If an author has only drafts, their posts still appear with `byline: null`.
+TypeScript infers `string | null` even though the author is required. See the
+[query conventions](docs/guide.md#query-conventions) and
+[compare filtering a field with filtering a row](docs/guide.md#filter-the-name-or-the-post).
 
 ## Compose and reuse
 
@@ -320,7 +344,24 @@ requests can increment it without overwriting each other's changes. See
 [nested inserts](docs/reference.md#atomic-nested-inserts) and
 [transactions](docs/reference.md#transactions).
 
-## See what actually runs
+## Symmetria Kit
+
+[Symmetria Kit](packages/kit/README.md) is the companion CLI. It reads the same
+TypeScript schema as your queries. [Install it](#get-started) and run
+`npx --package symmetria-kit symmetria` to open the terminal dashboard, or use
+individual commands in package scripts and CI:
+
+| Task                                                                  | Command                    | What you get                                                    |
+| --------------------------------------------------------------------- | -------------------------- | --------------------------------------------------------------- |
+| [Import existing tables](#existing-database)                          | `symmetria pull`           | TypeScript declarations for your PostgreSQL schema.             |
+| [Explore relations](docs/reference.md#diff-and-inspect)               | `symmetria inspect`        | A browser for fields, foreign keys, indexes and SQL.            |
+| [Preview a rollout](#migrations-you-can-read)                         | `symmetria migrate --plan` | Pending statements and transaction boundaries before execution. |
+| [Test an upgrade](docs/reference.md#disposable-database-verification) | `symmetria verify`         | A rehearsal of migrations and rollback in disposable databases. |
+| [Check for drift](docs/reference.md#detect-schema-drift)              | `symmetria drift`          | Differences between the declared schema and the live database.  |
+| [Trace a request](docs/performance.md)                                | `symmetria profile`        | SQL and timings from your running application's profiler.       |
+| [Find missing indexes](docs/reference.md#live-request-profiler)       | `symmetria advise`         | Index suggestions from a live trace or saved plan.              |
+
+### See what actually runs
 
 Use `feed.toSQL()` without a database. With Kit installed,
 `await feed.inspect()` opens the SQL, parameters, results and query plan in your
@@ -358,7 +399,7 @@ live trace or a saved PostgreSQL plan.
 Use `symmetria graph schema.html` to share a
 [searchable offline map](https://nokturnal3301.github.io/symmetria/schema.html).
 
-## Migrations you can read
+### Migrations you can read
 
 `symmetria generate` writes SQL you can review in Git. `migrate --plan` shows
 the statements and transaction boundaries. `status` reports which migrations the
@@ -425,9 +466,14 @@ see
 ## Performance
 
 The benchmark checks that each implementation returns the same data before
-timing it. **Nested keyset** reads 50 users after a given ID, up to three posts
-per user and their tags. **INSERT 500** times the whole batch. Read down one
-column to compare the same operation across libraries.
+timing it. Each value is the typical time in **milliseconds** to build one
+query, run it and decode the result on a warmed-up database. Lower is faster.
+Read down a column to compare the same work across libraries.
+
+**Nested keyset** reads 50 users after a given ID, up to three posts per user
+and their tags. **INSERT 500** times the whole batch. To repeat the
+[experiment](benchmarks/README.md#run), run `bun run --cwd benchmarks docker`
+from the repository root with Docker Compose installed.
 
 <!-- benchmark:start -->
 <a href="benchmarks/report/README.md">

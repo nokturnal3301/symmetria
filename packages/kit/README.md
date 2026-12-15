@@ -1,16 +1,24 @@
 # symmetria-kit
 
-Generate SQL migrations from a
-[Symmetria](https://www.npmjs.com/package/symmetria) schema, import existing
-PostgreSQL tables and check what will change before deploying. Kit also includes
-a schema browser, a query inspector and a live profiler.
+Symmetria Kit brings PostgreSQL migrations, schema exploration and query
+profiling to your terminal. It uses the same TypeScript schema as
+[Symmetria](https://www.npmjs.com/package/symmetria) queries.
 
 **PostgreSQL 14+ · Node.js 24.11+ or Bun 1.4.4+ · ESM · MIT**
 
 [New database](#create-your-first-migration) ·
-[Existing database](#adopting-an-existing-database) · [Commands](#commands) ·
+[Existing database](#adopting-an-existing-database) ·
+[Inspect and profile](#profiling-and-inspection) · [Commands](#commands) ·
 [Flags](#flags) · [Deployment](#deployment-controls) ·
 [Recovery](#recover-a-failed-change)
+
+- **Explore a database.** Import tables with `pull`, follow foreign keys in
+  `inspect` and share a
+  [searchable schema map](https://nokturnal3301.github.io/symmetria/schema.html).
+- **Rehearse a release.** Review the SQL with `migrate --plan`, test an upgrade
+  and rollback with `verify` and spot unexpected database changes with `drift`.
+- **Investigate a slow request.** Use `profile` to find the queries taking the
+  most time, then `advise` to review potential indexes.
 
 ## Install
 
@@ -290,8 +298,53 @@ Without a filename `graph` prints Mermaid to the terminal.
 
 ## Profiling and inspection
 
-Use `await query.inspect()` in your application to open SQL, parameters, results
-and the execution plan. For a whole request,
+### Browse tables and relations
+
+With the [starter schema](#create-your-first-migration), try:
+
+```sh
+npx --package symmetria-kit symmetria inspect users
+npx --package symmetria-kit symmetria graph schema.html
+```
+
+The browser reads the declaration offline. Press **Tab** to switch panes,
+**Enter** to follow a relation, **Backspace** to go back and **q** to quit. Open
+`schema.html` in a browser to search the same schema or share it offline.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/nokturnal3301/symmetria/main/docs/assets/kit-schema.png">
+  <img src="https://raw.githubusercontent.com/nokturnal3301/symmetria/main/docs/assets/kit-schema.webp" width="1280" alt="Browse columns, follow a foreign key and inspect indexes and SQL in the terminal.">
+</picture>
+
+### Inspect a query
+
+After migrating the starter schema, save this as `inspect.ts` in the project
+root and run `bun inspect.ts` or `node --env-file-if-exists=.env inspect.ts`:
+
+```ts
+import { db } from "./src/database/index.ts";
+
+try {
+  const users = db.users(
+    ({ id, name }) => ({
+      id,
+      name,
+    }),
+    { orderBy: { id: "asc" }, limit: 10 },
+  );
+  await users.inspect();
+} finally {
+  await db.$close();
+}
+```
+
+The inspector shows the generated SQL, bound values, results and query plan.
+With an empty table you can still inspect the SQL and see how PostgreSQL plans
+the read.
+
+### Trace a request
+
+For a whole request,
 [start the profiler](https://nokturnal3301.github.io/symmetria/performance.html)
 and set `SYMMETRIA_PROFILE_TOKEN` in the CLI terminal to the token returned by
 `profiler.serve()`.

@@ -4,6 +4,7 @@ import GithubSlugger from "github-slugger";
 import { compileQuery } from "../bundle/compile-query";
 import { chapters, pages, repo } from "../src/content";
 import { layout } from "../src/layout";
+import { benchmarks } from "../src/components/benchmarks";
 import { snippet } from "../src/components/snippet";
 import { queryLab } from "../src/components/query-lab";
 import {
@@ -21,7 +22,10 @@ const example = samples[0]!.code;
 // A CLI option has its own search result, not just a link to the table.
 const flagName = (row: Tokens.TableCell[]) =>
   row[0]?.text.match(/^`--([a-z-]+)/)?.[1];
-type ArticleSection = Section & { flags?: Tokens.TableCell[][] };
+type ArticleSection = Section & {
+  flags?: Tokens.TableCell[][];
+  searchText?: string;
+};
 
 const markdown = new Marked({
   renderer: {
@@ -91,12 +95,21 @@ function sections(source: string) {
 
 async function readPage(id: string, path: string) {
   const md = await Bun.file(`../${path}`).text();
-  if (id === "index")
-    return sections(`# Introduction
+  if (id === "index") {
+    const overview = sections(`# Introduction
 
 Symmetria turns a TypeScript result shape into a PostgreSQL query. Ask for a list of users and up to three published posts per user, and PostgreSQL returns both in one statement.
 
 ${md.slice(md.indexOf("## "))}`);
+    const performance = overview.find(
+      (section) => section.slug === "performance",
+    )!;
+    const chart = benchmarks();
+    performance.label = "PostgreSQL benchmarks";
+    performance.body = chart.html;
+    performance.searchText = chart.body;
+    return overview;
+  }
   if (id === "first-query") {
     return sections(
       md
@@ -214,7 +227,7 @@ export async function buildGuides() {
       search.push({
         title: depth === 1 ? label : `${title} · ${label}`,
         url: `${id}.html#${slug}`,
-        body: plain(section.body),
+        body: section.searchText ?? plain(section.body),
       });
       for (const row of section.flags ?? []) {
         const flag = flagName(row);

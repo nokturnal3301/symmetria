@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 import { test, isolatedDriver } from "../../support/isolated-driver";
 import {
   schema,
+  bool,
   int,
   text,
   type QueryColumn,
@@ -12,6 +13,98 @@ import {
   bigint,
   numeric,
 } from "../../../packages/runtime/src";
+
+test("filtering a related field keeps parent rows and isolates editor, author and scope filters", async () => {
+  const driver = isolatedDriver();
+  const db = createDatabase({
+    schema: schema({
+      users: {
+        id: int,
+        name: text,
+        active: bool,
+        manager: self.nullable,
+      },
+      posts: ({ users }) => ({
+        id: int,
+        author: users,
+        editor: users.nullable.inverse("edited"),
+      }),
+    }),
+    driver,
+  });
+  driver.createTables(db);
+  try {
+    await db.users.insert([
+      { id: 1, name: "Ada", active: true, managerId: null },
+      { id: 2, name: "Lin", active: false, managerId: 1 },
+    ]);
+    await db.posts.insert([
+      { id: 1, authorId: 2, editorId: 1 },
+      { id: 2, authorId: 1, editorId: 2 },
+      { id: 3, authorId: 1, editorId: null },
+    ]);
+    const cards = db.posts.shape(({ author, editor }) => {
+      const active = editor({ where: { active: true } });
+      return {
+        active: active.name,
+        assigned: editor.name,
+        inactive: editor({ where: { active: false } }).name,
+        author: author({ where: { active: true } }).name,
+      };
+    });
+    const options = { orderBy: { id: "asc" } } as const;
+    expect(await db.posts(cards, options)).toEqual([
+      { active: "Ada", assigned: "Ada", inactive: null, author: null },
+      { active: null, assigned: "Lin", inactive: "Lin", author: "Ada" },
+      { active: null, assigned: null, inactive: null, author: "Ada" },
+    ]);
+    const scoped = db.$scope({ users: (user) => user.id.isNot(1) });
+    expect((await scoped.posts(cards, options))[0]).toEqual({
+      active: null,
+      assigned: null,
+      inactive: null,
+      author: null,
+    });
+    const byManager = db.posts(
+      ({ editor, authorId }) => ({
+        editor: editor({ where: (user) => user.manager.id.is(authorId) }).name,
+        manager: editor({ where: { active: false } }).manager.name,
+      }),
+      options,
+    );
+    expect(await byManager).toEqual([
+      { editor: null, manager: null },
+      { editor: "Lin", manager: "Ada" },
+      { editor: null, manager: null },
+    ]);
+    const writers = db.users(({ id }) => ({ id })).as("writers");
+    const firstEdit = db.posts((post, { innerJoin }) => {
+      const writer = innerJoin(writers, (user) => user.id.is(post.authorId));
+      return {
+        editor: post.editor({
+          where: (user) => [
+            user.id.isNot(writer.id),
+            user
+              .edited({ orderBy: { id: "asc" }, limit: 1 })
+              .maximum.id.above(1),
+          ],
+        }).name,
+      };
+    }, options);
+    expect(await firstEdit).toEqual([
+      { editor: null },
+      { editor: "Lin" },
+      { editor: null },
+    ]);
+    expect(
+      await db.posts(({ editor }) => ({ name: editor.name }), {
+        where: ({ editor }) => editor.active.is(true),
+      }),
+    ).toEqual([{ name: "Ada" }]);
+  } finally {
+    await db.$close();
+  }
+});
 
 test("nested scopes see an outer JOIN added after an earlier relation resolved bindings", async () => {
   const driver = isolatedDriver();

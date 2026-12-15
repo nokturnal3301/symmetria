@@ -141,12 +141,20 @@ type AggregateFields<
     ? QueryColumn<Decimal | null, Name>
     : QueryColumn<Row[Key] | null, Name, RowColumnTraits<Row, Key>>;
 };
+type FilteredPath<Options, Path extends string> = (
+  Options extends unknown
+    ? keyof Options
+    : never
+) extends "where"
+  ? Path
+  : never;
 type RelationQuery<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
   Target extends string,
   Alias extends string,
   Many extends boolean,
+  Path extends string,
   Paginated extends boolean = false,
 > = {
   <
@@ -167,12 +175,21 @@ type RelationQuery<
     Target,
     Alias,
     Many,
+    FilteredPath<Options, Path>,
     Paginated extends true
       ? true
       : Options extends { limit: unknown } | { offset: unknown }
         ? true
         : false
-  >;
+  > &
+    RelationPath<
+      Rows,
+      Relations,
+      Target,
+      true,
+      Many,
+      FilteredPath<Options, Path>
+    >;
   <Shape extends Record<string, unknown>>(
     shape: ReusableShape<Target, Shape>,
     options?: QueryOptions<
@@ -218,6 +235,7 @@ type RelationQuery<
         Target,
         Alias,
         Many,
+        never,
         Paginated extends true
           ? true
           : Options extends { limit: unknown } | { offset: unknown }
@@ -296,6 +314,27 @@ type RelationMethods =
   | "some"
   | "none"
   | "every";
+/** A filter can hide even a required target. Its fields and deeper paths become nullable. */
+type RelationPath<
+  Rows extends SchemaRows,
+  Relations extends SchemaRelations,
+  Target extends string,
+  Nullable extends boolean,
+  Many extends boolean,
+  Path extends string,
+> = Many extends true
+  ? {}
+  : [Path] extends [never]
+    ? {}
+    : Omit<Columns<Rows[Target], Nullable, Path>, RelationMethods> &
+        RelationFields<
+          Rows,
+          Relations,
+          Target,
+          Nullable,
+          Path,
+          RelationMethods
+        >;
 type RelationExpressions<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
@@ -305,7 +344,8 @@ type RelationExpressions<
   Many extends boolean,
   Path extends string,
 > = RelationReference<Target, Alias, Nullable> &
-  RelationQuery<Rows, Relations, Target, Alias, Many> & {
+  RelationQuery<Rows, Relations, Target, Alias, Many, Path> &
+  RelationPath<Rows, Relations, Target, Nullable, Many, Path> & {
     readonly as: <const Name extends string>(
       name: Name,
     ) => RelationExpressions<
@@ -317,17 +357,7 @@ type RelationExpressions<
       Many,
       Path
     >;
-  } & (Many extends true
-    ? {}
-    : Omit<Columns<Rows[Target], Nullable, Path>, RelationMethods> &
-        RelationFields<
-          Rows,
-          Relations,
-          Target,
-          Nullable,
-          Path,
-          RelationMethods
-        >);
+  };
 type ForeignKeyFields<
   Relations extends SchemaRelations,
   TableName extends string,

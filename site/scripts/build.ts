@@ -28,6 +28,7 @@ await build({
   entryPoints: {
     playground: "src/playground/playground.ts",
     ui: "src/client/ui.ts",
+    benchmarks: "src/client/benchmarks.ts",
     theme: "src/client/theme.ts",
     sculpture: "src/motion/index.ts",
     style: "src/styles/style.css",

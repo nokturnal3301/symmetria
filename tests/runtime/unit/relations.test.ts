@@ -98,6 +98,40 @@ test("automatic paths infer nullable ancestry and deduplicate joins across query
   ).toHaveLength(2);
 });
 
+test("filtered fields share a LEFT JOIN without changing the ordinary path", () => {
+  const query = prepare({ name: text }, ({ name }) =>
+    model.posts(
+      (post) => {
+        const writer = post.author({ where: { name } });
+        return {
+          name: writer.name,
+          upper: writer.upperName,
+          author: post.author.name,
+        };
+      },
+      { where: { published: true } },
+    ),
+  );
+  const compiled = query.toSQL({ name: "Ada" });
+  expect(compiled.sql.match(/LEFT JOIN/g)).toHaveLength(1);
+  expect(compiled.sql.match(/INNER JOIN/g)).toHaveLength(1);
+  expect(compiled.sql).toMatch(
+    /LEFT JOIN "users".* ON .*"author_id".* AND .*"name" = \$1/,
+  );
+  expect(compiled.sql).toContain('WHERE "posts"."published" = $2');
+  expect(compiled.parameters).toEqual(["Ada", true]);
+  expect(query.toSQL({ name: "Lin" }).parameters).toEqual(["Lin", true]);
+});
+
+test("a relation filter alone stays lazy and does not add a join to nested reads", () => {
+  const query = model.posts(({ editor }) => {
+    const match = editor({ where: { name: "Ada" } });
+    return { card: match(({ name }) => ({ name })), present: match.exists() };
+  });
+  expect(query.toSQL().sql).not.toContain("JOIN");
+  expect(query.toSQL().parameters).toEqual(["Ada", "Ada"]);
+});
+
 test("nested collections preserve shape, codecs, per-parent limit and independent siblings", async () => {
   const database = schema(
     { countries, users, posts, profiles, tags, postTags },

@@ -10,6 +10,8 @@ export const header = (id: string) => `
     <a href="${homeLink(id, "introduction")}" ${id !== "index" && id !== "playground" && id !== "examples" ? 'aria-current="page"' : ""}>Docs</a>
     <a href="examples.html" ${id === "examples" ? 'aria-current="page"' : ""}>Examples</a>
     <a href="playground.html" ${id === "playground" ? 'aria-current="page"' : ""}>Playground</a>
+    <a href="${homeLink(id, "symmetria-kit")}">Kit</a>
+    <a href="${homeLink(id, "performance")}">Benchmarks</a>
     <a class="mobile" href="${homeLink(id, "get-started")}">Get started</a>
     ${pages
       .slice(1)

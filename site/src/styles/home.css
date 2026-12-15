@@ -31,7 +31,7 @@
 .intro {
   position: relative;
   z-index: 1;
-  padding-block: 35px;
+  padding-block: 24px;
 }
 .name {
   display: flex;
@@ -89,7 +89,7 @@
   line-height: 1.55;
   max-width: 510px;
   color: color-mix(in srgb, var(--text) 68%, var(--dim));
-  margin: 22px 0 32px;
+  margin: 20px 0 26px;
   letter-spacing: -0.018em;
   text-wrap: balance;
 }
@@ -107,6 +107,49 @@
 .actions {
   display: flex;
   gap: 12px;
+}
+.highlights {
+  display: grid;
+  grid-template-columns: 1fr 1.12fr;
+  max-width: 494px;
+  margin-top: 26px;
+  text-align: left;
+}
+.highlights a {
+  text-decoration: none;
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.highlights a:first-child {
+  padding-right: 20px;
+}
+.highlights a + a {
+  padding-left: 22px;
+  border-left: 1px solid var(--edge);
+}
+.highlights b {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 560;
+}
+.highlights a + a b {
+  color: var(--blue);
+}
+.highlights .right {
+  width: 13px;
+  transition: transform 0.2s;
+}
+.highlights a:hover .right {
+  transform: translateX(3px);
+}
+.highlights a:hover {
+  color: var(--ink);
 }
 .install {
   background: color-mix(in srgb, var(--panel) 70%, transparent);

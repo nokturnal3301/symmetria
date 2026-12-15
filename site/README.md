@@ -77,6 +77,19 @@ JSON metadata. Each `<!-- explore:… -->` marker in Markdown loads a
 [sample](src/components/query-lab.ts) at build time. Symmetria compiles the SQL;
 the highlighted rows are examples, not a live database connection.
 
+In [Field or row?](http://127.0.0.1:4390/guide.html#try-visibility), **Filter
+editor** changes Lin's name to `null` and keeps all four posts. **Filter posts**
+keeps only the post edited by Ada. Check that the condition moves from `ON` to
+`WHERE`.
+
+The homepage's **Kit** and **Benchmarks** links lead to the matching sections.
+The [benchmark chart](http://127.0.0.1:4390/#performance) and the homepage
+timing use the same [published report](../benchmarks/report/summary.json). The
+site replaces the README's static chart and table at build time. Switch between
+**Time** and **Throughput** and expand a bar to see individual runs. **Insert
+500 posts** measures whole batches. **Build SQL** only measures time because it
+runs locally without PostgreSQL.
+
 Move the pointer over Drift to tilt the loop and pull nearby particles along.
 Click or tap the loop to push them away. Repeated taps add to the current
 motion. Successful query previews send a light pulse around the loop. Drift

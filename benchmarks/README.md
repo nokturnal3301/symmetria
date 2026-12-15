@@ -95,7 +95,8 @@ bun run report "$run"
 
 `bun run publish "$run"` is a local report generator. It verifies the evidence
 and updates `report/README.md`, `report/summary.json`, the SVG chart and the
-table between the benchmark markers in the root README. Edit the
+headline time and table in the root README. The site reads its headline time
+from `report/summary.json` at build time. Edit the
 [report template](src/render/report.ts) to change the generated text. Keep the
 chart, table and report together so readers see one consistent run.
 

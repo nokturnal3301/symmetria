@@ -3,6 +3,7 @@ import {
   table,
   int,
   text,
+  bool,
   many,
   maybe,
   bigint,
@@ -12,6 +13,7 @@ import {
 const users = table({
   id: int,
   name: text,
+  active: bool.default(true),
   edited: many,
 });
 

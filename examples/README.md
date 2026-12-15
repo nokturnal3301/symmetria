@@ -9,12 +9,13 @@ marked for Node.js.
 Switch between three versions of a query and watch which of four sample posts
 match. Open **Inspect SQL and parameters** to see what changed.
 
-| Question                                   | Interactive example                                                                      |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| Does a minimum of zero count as a filter?  | [Optional filters](https://nokturnal3301.github.io/symmetria/api-reads.html#try-filters) |
-| What happens to posts without an editor?   | [Left and inner joins](https://nokturnal3301.github.io/symmetria/guide.html#try-joins)   |
-| Does the order of the words matter?        | [Text search](https://nokturnal3301.github.io/symmetria/api-search.html#try-search)      |
-| Is a missing key different from JSON null? | [JSON comparisons](https://nokturnal3301.github.io/symmetria/api-columns.html#try-json)  |
+| Question                                   | Interactive example                                                                            |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| Does a minimum of zero count as a filter?  | [Optional filters](https://nokturnal3301.github.io/symmetria/api-reads.html#try-filters)       |
+| How do I hide a name but keep the post?    | [Filter a field or a row](https://nokturnal3301.github.io/symmetria/guide.html#try-visibility) |
+| What happens to posts without an editor?   | [Left and inner joins](https://nokturnal3301.github.io/symmetria/guide.html#try-joins)         |
+| Does the order of the words matter?        | [Text search](https://nokturnal3301.github.io/symmetria/api-search.html#try-search)            |
+| Is a missing key different from JSON null? | [JSON comparisons](https://nokturnal3301.github.io/symmetria/api-columns.html#try-json)        |
 
 ## Run the examples locally
 
@@ -106,14 +107,16 @@ because `page()` does not accept joins; the joined feed is shown separately in
 `queries.ts`.
 
 `shapes.ts` prints SQL offline when `DATABASE_URL` is unset; with a connection
-it also executes its four queries against the seeded example schema.
-`join(post.authorId)` infers the target and condition; repeated JOINs get
-automatic aliases.
+it also executes its four queries against the seeded example schema. `reviewed`
+shows the editor's name only when someone other than the author edited the post.
+A self-edited post still appears, with `editor: null`. Compare the
+[query conventions](../docs/guide.md#query-conventions) with `repeated`, which
+calls `join(post.authorId)` twice to demonstrate automatic aliases.
 
-An options-only call such as `feed({ limit: 5 })` preserves the projection. Its
-feed reuses a user card for author/editor, maps enum labels with `.match()` and
-aggregates filtered relations with `.sum` / `.maximum`. `write.ts` updates and
-deletes through a primary-key lookup and names the returned columns.
+An options-only call such as `feed({ limit: 5 })` preserves the projection.
+`feed` reuses a user card for author/editor, maps enum labels with `.match()`
+and aggregates filtered relations with `.sum` / `.maximum`. `write.ts` updates
+and deletes through a primary-key lookup and names the returned columns.
 
 Reusable shapes contain selected fields; filtering and pagination belong in
 query or relation calls. The sum returns a decimal string or `null`; the maximum

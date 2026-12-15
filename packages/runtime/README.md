@@ -8,8 +8,19 @@ infers the result from the fields you select.
 
 [Playground](https://nokturnal3301.github.io/symmetria/playground.html) ·
 [First query](https://nokturnal3301.github.io/symmetria/first-query.html) ·
-[API reference](https://nokturnal3301.github.io/symmetria/reference.html) ·
-[Migrations](https://www.npmjs.com/package/symmetria-kit)
+[Query conventions](https://nokturnal3301.github.io/symmetria/guide.html#query-conventions)
+· [API reference](https://nokturnal3301.github.io/symmetria/reference.html) ·
+[Symmetria Kit](https://www.npmjs.com/package/symmetria-kit) ·
+[Benchmarks](https://nokturnal3301.github.io/symmetria/#performance)
+
+**[Symmetria Kit](https://www.npmjs.com/package/symmetria-kit)** can import an
+existing PostgreSQL database, generate SQL migrations and test a rollback. Use
+its query inspector to see exactly what PostgreSQL ran, or trace a whole request
+in the [live profiler](#inspect-and-profile).
+
+**[Compare performance](https://github.com/nokturnal3301/symmetria/blob/main/benchmarks/report/README.md)**
+with hand-written SQL, Drizzle, Kysely and Prisma. The benchmark checks that
+each returns the same rows, then times reads and writes on the same dataset.
 
 ## Install
 
@@ -31,23 +42,36 @@ migration CLI or interactive inspector.
 
 ## Define a schema
 
-Start with two tables. A user can have many posts. A post belongs to one author.
-Save this as `schema.ts`:
+Start with two tables. A post has one author and an optional editor. Both are
+users. Save this as `schema.ts`:
 
 ```ts
 // schema.ts
-import { schema, table, one, many, int, text, bool, bigint } from "symmetria";
+import {
+  schema,
+  table,
+  one,
+  maybe,
+  many,
+  int,
+  text,
+  bool,
+  bigint,
+} from "symmetria";
 
 const users = table({
   id: int.auto,
   name: text,
   email: text.unique,
+  active: bool.default(true),
   posts: many,
+  edited: many,
 });
 
 const posts = table({
   id: int.auto,
   author: one(users.posts),
+  editor: maybe(users.edited),
   title: text,
   published: bool.default(false),
   views: bigint.default(0n),
@@ -57,9 +81,9 @@ export const appSchema = schema({ users, posts });
 ```
 
 `author: one(users.posts)` gives you `post.author`, `post.authorId` and
-`user.posts`. The migration creates an indexed `author_id` foreign key. Use
-`maybe(users.posts)` if a post can have no author. Columns are required unless
-declared nullable.
+`user.posts`. The migration creates an indexed `author_id` foreign key.
+`editor: maybe(users.edited)` adds a nullable `editor_id` and a separate
+collection of the posts a user edited.
 
 ## Preview SQL without a database
 
@@ -112,6 +136,7 @@ export default defineMigrationConfig({
 npm install -D symmetria-kit
 npx --package symmetria-kit symmetria generate initial
 # Review migrations/000001_initial/up.sql
+npx --package symmetria-kit symmetria migrate --plan
 npx --package symmetria-kit symmetria migrate
 ```
 
@@ -182,23 +207,52 @@ same `db` inside the `try` block, before the pool closes.
 
 ## JOINs and composition
 
-Use a field path for a flat result, or call the relation to return an object:
+Follow a relation for a field. Call it with a shape for an object or a list.
+Here both `author` and `editor` point to `users`; their names in the schema tell
+Symmetria which keys to use.
 
 ```ts
-const feed = db.posts(({ title, author }) => ({
+const feed = db.posts(({ title, author, editor }) => ({
   title,
   authorName: author.name,
-  profile: author(({ name, email }) => ({ name, email })),
+  editorName: editor({ where: { active: true } }).name,
+  profile: author(({ name, email }) => ({
+    name,
+    email,
+  })),
 }));
 
 const recent = feed({ orderBy: { id: "desc" }, limit: 5 });
 const published = recent({ where: { published: true } });
 ```
 
-`published` adds a filter without changing `recent` or `feed`. In this schema
-`authorName` is a string. A nested to-one selection such as `profile` can return
-`null` if a filter hides the related row. See
-[how joins affect missing rows](https://nokturnal3301.github.io/symmetria/guide.html#3-choose-a-flat-field-or-a-nested-result).
+`authorName` is a string. `editorName` is `string | null`: a missing or inactive
+editor leaves the post in the result with a null name. `profile` returns an
+object or `null`. `published` filters the posts without changing `recent` or
+`feed`.
+
+To keep **only posts with an active editor**, put `where` on `db.posts`. For a
+display label, take `coalesce` from the second callback argument:
+
+```ts
+const reviewed = db.posts(
+  ({ title, editor }) => ({
+    title,
+    editor: editor.name,
+  }),
+  { where: ({ editor }) => editor.active.is(true) },
+);
+
+const labels = db.posts(({ title, editor }, { coalesce }) => ({
+  title,
+  editor: coalesce(editor.name, "Unassigned"),
+}));
+```
+
+Neither example post has an editor, so `await reviewed` returns `[]` and
+`await labels` returns both posts with `"Unassigned"`.
+[Switch between the filters](https://nokturnal3301.github.io/symmetria/guide.html#try-visibility)
+to compare the SQL and results.
 
 ## Reusable projections and aggregates
 

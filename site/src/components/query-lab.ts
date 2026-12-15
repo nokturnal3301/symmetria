@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { when } from "../../../packages/runtime/src";
 import { typescriptLanguage } from "@codemirror/lang-javascript";
 import { escape, highlight } from "../playground/syntax";
 import { icon } from "./icons";
@@ -16,7 +15,7 @@ const labSchema = readFileSync(
 );
 const searchPosts = (title?: string, minViews?: number) =>
   db.posts(({ title, views }) => ({ title, views }), {
-    where: (post) => [
+    where: (post, { when }) => [
       title && post.title.ilike(`%${title}%`),
       when(minViews, (n) => post.views.atLeast(n)),
     ],
@@ -29,16 +28,19 @@ const withEditor = db.posts((post) => ({
 
 // The four rows stay in place, including the ones the selected query excludes.
 const rows = ["Typed SQL", "SQL for teams", "Typed results", "SQL typed"];
+type Values = [string, string, string, string];
+const editors: Values = ["Ada", "null", "Lin", "null"];
 type Example = {
   name: string;
   expression: string;
   explanation: string;
   matches: number[];
+  values?: Values;
   query: { toSQL(): { sql: string; parameters: readonly unknown[] } };
 };
 type Lab = {
   title: string;
-  values: [string, string, string, string];
+  values: Values;
   focus: string | [string, string, string];
   examples: [Example, Example, Example];
 };
@@ -74,6 +76,45 @@ const labs: Record<string, Lab> = {
       },
     ],
   },
+  visibility: {
+    title: "Field or row?",
+    focus: [
+      "posts.editor users.name",
+      "posts.editor users.active users.name",
+      "posts.editor users.active",
+    ],
+    values: editors,
+    examples: [
+      {
+        name: "No filter",
+        expression: "editor: editor.name",
+        explanation:
+          "Ada is active. Lin is inactive. Both names appear, and the two unassigned posts show null.",
+        matches: [1, 2, 3, 4],
+        query: withEditor,
+      },
+      {
+        name: "Filter editor",
+        expression: "editor: editor({ where: { active: true } }).name",
+        explanation:
+          "Lin’s name becomes null, but Typed results stays. The LEFT JOIN checks active in ON.",
+        matches: [1, 2, 3, 4],
+        values: ["Ada", "null", "null", "null"],
+        query: db.posts(({ title, editor }) => ({
+          title,
+          editor: editor({ where: { active: true } }).name,
+        })),
+      },
+      {
+        name: "Filter posts",
+        expression: "where: ({ editor }) => editor.active.is(true)",
+        explanation:
+          "The outer WHERE removes Lin’s post and both unassigned posts. Only Ada’s post remains.",
+        matches: [1],
+        query: withEditor({ where: ({ editor }) => editor.active.is(true) }),
+      },
+    ],
+  },
   joins: {
     title: "Follow the editor",
     focus: [
@@ -81,7 +122,7 @@ const labs: Record<string, Lab> = {
       "posts.editor users.id users.name",
       "posts.editor",
     ],
-    values: ["Ada", "null", "Lin", "null"],
+    values: editors,
     examples: [
       {
         name: "Left join",
@@ -93,13 +134,13 @@ const labs: Record<string, Lab> = {
       },
       {
         name: "Inner join",
-        expression: "editor: innerJoin(post.editorId).name",
+        expression: "editor: innerJoin(post.editor).name",
         explanation:
           "Only posts with a matching editor survive. The returned editor name is a string.",
         matches: [1, 3],
         query: db.posts((post, { innerJoin }) => ({
           title: post.title,
-          editor: innerJoin(post.editorId).name,
+          editor: innerJoin(post.editor).name,
         })),
       },
       {
@@ -190,6 +231,11 @@ export function queryLab(id: string) {
   const lab = labs[id];
   if (!lab) throw new Error(`Unknown query example: ${id}`);
   const { title, examples, values } = lab;
+  const rowValue = (i: number) => {
+    if (!examples.some((v) => v.values))
+      return `<span>${escape(values[i]!)}</span>`;
+    return `<span class="lab-values">${examples.map((v, j) => `<span ${j ? "hidden" : ""}>${escape((v.values ?? values)[i]!)}</span>`).join("")}</span>`;
+  };
   const choices = examples.map(
     (example, i) =>
       `<button aria-pressed="${i === 0}">${escape(example.name)}</button>`,
@@ -209,7 +255,7 @@ export function queryLab(id: string) {
       ${rows
         .map(
           (name, i) => `<div role="listitem" class="lab-row">
-        <span>${name}</span><i aria-hidden="true"></i><span>${escape(values[i]!)}</span>
+        <span>${name}</span><i aria-hidden="true"></i>${rowValue(i)}
         <span class="lab-mark" role="img">${icon("check")}</span>
       </div>`,
         )

@@ -4,7 +4,12 @@ import type {
   PredicateDescription,
   ValueNode,
 } from "../expressions";
-import type { OrderingDescription, SelectPlan, TableBinding } from "./types";
+import {
+  containsBinding,
+  type OrderingDescription,
+  type SelectPlan,
+  type TableBinding,
+} from "./types";
 
 const remap = <Value>(
   values: readonly Value[],
@@ -17,11 +22,12 @@ const remap = <Value>(
  */
 const rebinder = (
   replace: (binding: TableBinding) => TableBinding | undefined,
+  outer?: SelectPlan["bindings"],
 ) => {
   const derivedBindings = new Map<TableBinding, TableBinding>();
 
   const binding = (original: TableBinding): TableBinding => {
-    if (!original.derived) {
+    if (!original.derived || (outer && containsBinding(outer, original))) {
       return replace(original) ?? original;
     }
 
@@ -266,8 +272,21 @@ const rebinder = (
       ordering: remap(original.ordering, ordering),
     });
 
-  return { query, expression };
+  return { query, expression, predicate };
 };
+
+/** Lift filters into ON, including correlations inside local derived tables.
+ * Derived sources captured from the outer query keep their identity. */
+export const pathPredicates = (
+  predicates: readonly PredicateDescription[],
+  from: TableBinding,
+  to: TableBinding,
+  outer: SelectPlan["bindings"],
+): readonly PredicateDescription[] =>
+  remap(
+    predicates,
+    rebinder((binding) => (binding === from ? to : undefined), outer).predicate,
+  );
 
 /** Give a reusable query new local sources, retaining its correlated ancestors. */
 export const queryOccurrence = (source: SelectPlan): SelectPlan => {

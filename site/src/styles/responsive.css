@@ -33,6 +33,9 @@
     margin-left: 16px;
     gap: 20px;
   }
+  #search {
+    width: 175px;
+  }
 }
 @media (max-width: 880px) {
   :root {
@@ -51,7 +54,7 @@
     padding-block: 5px 14px;
   }
   .intro {
-    max-width: 63%;
+    max-width: max(63%, 380px);
   }
   .art {
     position: absolute;
@@ -218,6 +221,20 @@
     text-wrap: balance;
     font-size: 16px;
   }
+  .highlights {
+    margin: 22px auto 0;
+    max-width: 430px;
+  }
+  .highlights a:first-child {
+    padding-right: 12px;
+  }
+  .highlights a + a {
+    padding-left: 14px;
+  }
+  .highlights b {
+    font-size: 13px;
+    gap: 4px;
+  }
   .actions {
     flex-wrap: wrap;
   }
@@ -370,6 +387,9 @@
   }
 }
 @media (max-width: 420px) {
+  .highlights .right {
+    display: none;
+  }
   .actions {
     flex-direction: column;
     max-width: 305px;

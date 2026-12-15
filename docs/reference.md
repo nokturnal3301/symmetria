@@ -542,17 +542,16 @@ with all key fields, for example
 
 ### Join the author and editor
 
-Select just the fields the caller needs. The second argument of the shape
-callback provides `join()`, which gives you the columns of the related row:
+Start with [relation paths](#follow-relations-directly). Selecting a field
+through a relation tells Symmetria which table to join and which key to use:
 
 ```ts
 const query = db.posts(
-  ({ title, authorId, editorId }, { join }) => {
-    const author = join(authorId);
-    const editor = join(editorId);
-
-    return { title, authorName: author.name, editorName: editor.name };
-  },
+  ({ title, author, editor }) => ({
+    title,
+    authorName: author.name,
+    editorName: editor.name,
+  }),
   {
     where: ({ views }) => views.above(10n),
     orderBy: ({ createdAt }) => createdAt.descending,
@@ -565,10 +564,15 @@ const rows = await query;
 // { title: string; authorName: string; editorName: string | null }[]
 ```
 
-JOIN returns a handle for use in the current callback. LEFT JOIN makes joined
-fields nullable; INNER JOIN preserves each column's declared nullability.
-Queries are immutable and thenable: `await query` runs it, as does `.execute()`.
-`first()` returns one row or `null`.
+Here the author is required and the editor is optional. To show the name only
+for active editors, use `editor({ where: { active: true } }).name`. See
+[filtered to-one fields](#filtered-to-one-fields) and the
+[query conventions](guide.md#query-conventions).
+
+An explicit JOIN returns a handle for use in the current callback. LEFT JOIN
+makes joined fields nullable; INNER JOIN preserves each column's declared
+nullability. Queries are immutable and thenable: `await query` runs it, as does
+`.execute()`. `first()` returns one row or `null`.
 
 `join(reference)` chooses INNER for required forward FKs, and LEFT for nullable
 FKs, reverse relations and junction relations. LEFT propagates through optional
@@ -587,9 +591,7 @@ Explicit and multi-hop JOINs use the same handles:
 
 ```ts
 db.posts((post, { innerJoin, join }) => {
-  const reviewer = innerJoin(db.users.as("reviewer"), (user) =>
-    post.editorId.is(user.id),
-  );
+  const reviewer = innerJoin(post.editor);
   const writer = join(post.author);
   const otherPost = join(writer.posts);
 
@@ -619,10 +621,8 @@ Symmetria rejects a null list element when you build the query. For example, to
 include unassigned posts as well as posts edited by two people:
 
 ```ts
-import { or } from "symmetria";
-
 db.posts({
-  where: ({ editorId }) => or(editorId.in([7, 9]), editorId.is(null)),
+  where: ({ editorId }, { or }) => or(editorId.in([7, 9]), editorId.is(null)),
 });
 ```
 
@@ -860,39 +860,44 @@ would be lost in a JOIN of its table; select its fields and name it with
 `.as("active_users")` to join it as a derived table.
 
 `crossJoin(source)` also accepts a relationship or FK column to infer the
-target, but always produces a Cartesian product without ON:
+target, but always produces a Cartesian product without ON.
+
+Use a table and an ON callback for a match that the schema does not declare. For
+example, check whether an author has already used the same title. Match each
+published post to earlier posts by the same author, using the lower ID to
+identify an earlier post:
 
 ```ts
 db.posts(
-  (post, { join, leftJoin }) => {
-    const author = join(post.authorId);
-    const editor = leftJoin(db.users.as("reviewer"), (user) => [
-      user.id.is(post.editorId),
-      user.active.is(true),
+  (post, { leftJoin }) => {
+    const previous = leftJoin(db.posts, (other) => [
+      other.authorId.is(post.authorId),
+      other.title.is(post.title),
+      other.id.below(post.id),
     ]);
 
     return {
       title: post.title,
-      author: author.name,
-      editor: editor.name,
+      author: post.author.name,
+      previousId: previous.id,
     };
   },
   { where: { state: "published" } },
 );
 ```
 
-Here `active` stays in `ON`, so a post without an active editor remains in the
-result with `editor: null`. LEFT JOIN handles make every joined column nullable;
-INNER JOIN preserves column nullability. Handles can be captured by later JOIN
-callbacks. Repeated sources and self-JOINs get deterministic automatic aliases:
+The first use of a title has `previousId: null`. If two earlier posts match, the
+query returns two rows for the new post. LEFT JOIN handles make every joined
+column nullable; INNER JOIN preserves column nullability. Handles can be
+captured by later JOIN callbacks. Repeated sources and self-JOINs get
+deterministic automatic aliases:
 
 ```ts
-db.users((user, { join }) => {
-  const manager = join(user.managerId);
-  const director = join(manager.managerId);
-
-  return { name: user.name, manager: manager.name, director: director.name };
-});
+db.users((user) => ({
+  name: user.name,
+  manager: user.manager.name,
+  director: user.manager.manager.name,
+}));
 ```
 
 Here the schema declares a `manager` self-reference. A nullable manager makes
@@ -984,8 +989,9 @@ columns do not.
 
 #### SQL expression helpers
 
-All public SQL expression helpers are available in the second callback argument,
-with their original types. They also remain available as named imports:
+Take these helpers from the second callback argument for a query, or import them
+from `symmetria` to write a shared function. They are the same functions with
+the same TypeScript types:
 
 | Category                | Helpers                                                     |
 | ----------------------- | ----------------------------------------------------------- |
@@ -994,12 +1000,15 @@ with their original types. They also remain available as named imports:
 | Dates                   | `dateTrunc`                                                 |
 | Windows                 | `rowNumber`, `rank`, `denseRank`, `lag`, `lead`, `over`     |
 | SQL template            | `sql`                                                       |
-| Local narrowing         | `whereNotNull`                                              |
+
+`join`, `innerJoin`, `leftJoin`, `crossJoin` and `whereNotNull` belong to a
+specific query and are available only through the callback. The first argument
+holds the row. For example, count publications by author:
 
 ```ts
 db.posts(
-  (post, { join, count, sum }) => ({
-    author: join(post.author).name,
+  (post, { count, sum }) => ({
+    author: post.author.name,
     publications: count(),
     views: sum(post.views),
   }),
@@ -1134,14 +1143,13 @@ Return the author's ID and name together under `author` by nesting them in the
 object you select:
 
 ```ts
-db.posts((post, { join }) => {
-  const author = join(post.authorId);
-
-  return {
-    title: post.title,
-    author: { id: author.id, name: author.name },
-  };
-});
+db.posts(({ title, author }) => ({
+  title,
+  author: {
+    id: author.id,
+    name: author.name,
+  },
+}));
 // { title: string; author: { id: number; name: string } }[]
 ```
 
@@ -1206,6 +1214,68 @@ Method names (`count`, `exists`, `as`, etc.) belong to the relation API. If a
 related table has a column with such a name, access it inside its shape
 callback, where row fields retain their normal names.
 
+### Filtered to-one fields
+
+In the [reference schema](#schema-and-connection), `users.active` is a boolean
+and `posts.editor` points to at most one user. Put `where` **on the relation**
+to decide whether to show that user's name. Keep the post's own filter outside:
+
+```ts
+const feed = db.posts(
+  ({ title, author, editor }) => ({
+    title,
+    author: author.name,
+    editor: editor({ where: { active: true } }).name,
+  }),
+  { where: { state: "published" } },
+);
+```
+
+The result has `title: string`, `author: string` and `editor: string | null`.
+The editor is `null` if unassigned, inactive or hidden by a scope. Every
+published post with a visible author still appears. With aliases shortened, the
+relevant SQL is:
+
+```sql
+LEFT JOIN users AS editor
+  ON posts.editor_id = editor.id AND editor.active = $1
+WHERE posts.state = $2
+```
+
+`$1` is `true` and `$2` is `"published"`. An outer
+`where: ({ editor }) => editor.active.is(true)` would discard posts without an
+active editor. [Compare the results](guide.md#filter-the-name-or-the-post).
+
+A callback can compare the editor with the post itself. Reuse the filtered
+relation to read multiple fields through the same join:
+
+```ts
+const reviews = db.posts(({ authorId, editor }) => {
+  const reviewer = editor({
+    where: (user) => [user.active.is(true), user.id.isNot(authorId)],
+  });
+
+  return {
+    assigned: editor.name,
+    reviewer: reviewer.name,
+    reviewerId: reviewer.id,
+  };
+});
+```
+
+If the author edited their own post, `assigned` still shows their name while
+`reviewer` and `reviewerId` are `null`. The original path and each separately
+filtered relation are independent.
+
+- A filter makes the path nullable even for `one()`. Further paths stay
+  nullable: with a `manager` relation, `reviewer.manager.name` can be `null`.
+- Dot access works after `where` alone. For sorting, grouping, paging or a
+  collection, use a nested shape or an aggregate. Explicit `join()` helpers take
+  the original unfiltered reference.
+- To return an object instead of a scalar, use
+  `editor(({ name }) => ({ name }), { where: { active: true } })`. Its type is
+  `{ name: string } | null`.
+
 ### Filter related rows
 
 ```ts
@@ -1254,15 +1324,19 @@ Suppose a search form has two optional fields: a title and a minimum view count.
 An empty title should leave the search open, but **zero is a valid minimum**.
 
 ```ts
-import { when } from "symmetria";
-
 const searchPosts = (title?: string, minViews?: number) =>
-  db.posts(({ title, views }) => ({ title, views }), {
-    where: (post) => [
-      title && post.title.ilike(`%${title}%`),
-      when(minViews, (n) => post.views.atLeast(n)),
-    ],
-  });
+  db.posts(
+    ({ title, views }) => ({
+      title,
+      views,
+    }),
+    {
+      where: (post, { when }) => [
+        title && post.title.ilike(`%${title}%`),
+        when(minViews, (n) => post.views.atLeast(n)),
+      ],
+    },
+  );
 ```
 
 <!-- explore:filters -->
@@ -1288,10 +1362,8 @@ alternatives. Here a post qualifies if it is published and has either an editor
 or at least 100 views:
 
 ```ts
-import { and, or } from "symmetria";
-
 const featured = db.posts({
-  where: (post) =>
+  where: (post, { and, or }) =>
     and(
       post.state.is.published,
       or(post.editorId.isNot(null), post.views.atLeast(100)),
@@ -1326,11 +1398,9 @@ For a case-insensitive regular expression, use PostgreSQL's `~*` operator.
 Declare the result as boolean so Symmetria can use it as a condition:
 
 ```ts
-import { sql } from "symmetria";
-
 const pattern = "^SQL";
 const matching = db.posts({
-  where: (post) => sql<boolean>`${post.title} ~* ${pattern}`,
+  where: (post, { sql }) => sql<boolean>`${post.title} ~* ${pattern}`,
 });
 ```
 

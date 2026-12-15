@@ -152,6 +152,11 @@ const publish = async (directory: string) => {
     const readme = await Bun.file(readmePath).text();
     const marker = /<!-- benchmark:start -->[\s\S]*?<!-- benchmark:end -->/;
     assert.ok(marker.test(readme), "README benchmark markers missing");
+    const headline = /\*\*[\d.]+ ms\*\*<!-- benchmark:nested -->/;
+    assert.ok(headline.test(readme), "README benchmark headline missing");
+    const nested = summary.nestedKeyset.find(
+      (row) => row.library === "symmetria",
+    )!;
     const postgresVersion =
       /PostgreSQL ([\d.]+)/.exec(manifest.environment.postgres)?.[1] ??
       "unknown";
@@ -168,7 +173,15 @@ const publish = async (directory: string) => {
       "[Full results](benchmarks/report/README.md) · [Methodology and reproduction](benchmarks/README.md) · [Static chart](docs/assets/benchmarks.svg)",
       "<!-- benchmark:end -->",
     ].join("\n");
-    await Bun.write(readmePath, readme.replace(marker, snippet));
+    await Bun.write(
+      readmePath,
+      readme
+        .replace(
+          headline,
+          `**${nested.p50Ms.toFixed(3)} ms**<!-- benchmark:nested -->`,
+        )
+        .replace(marker, snippet),
+    );
     console.log(
       `Published ${manifest.id}: ${Object.keys(manifest.files).length} verified artifacts, report, SVG chart and README table.`,
     );

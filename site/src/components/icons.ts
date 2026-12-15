@@ -24,6 +24,7 @@ const paths = {
   examples: "m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16",
   advanced: "m12 2 9 5v10l-9 5-9-5V7zm0 10L3 7m9 5 9-5m-9 5v10",
   performance: "M2 12h5l3-9 4 18 3-9h5",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
   switching: "M3 7h17l-4-4M21 17H4l4 4",
   frameworks: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   vscode: "m3 8 3-2 12 10V6L6 18l-3-2 14-14 4 2v16l-4 2z",

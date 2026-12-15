@@ -1,5 +1,6 @@
 /** JOIN construction: relation JOINs, explicit sources and the local join helpers of a shape. */
 import { freeze } from "../plan/freeze";
+import { pathPredicates } from "../plan/occurrence";
 import type { PredicateList } from "./types";
 import {
   COLUMN_EXPRESSION,
@@ -481,6 +482,54 @@ export const joinRelation = (
     ...state,
     joins: freeze(joins),
     bindings: freeze({ ...state.bindings, [alias]: target }),
+  });
+};
+
+/** A filtered to-one path keeps its parent, even for a required foreign key.
+ * The nested plan already contains the key comparison and the target scope. */
+export const joinFilteredPath = (
+  context: QueryContext,
+  query: SelectPlan,
+  alias: string,
+): SelectPlan => {
+  const state = context.plan;
+  if (
+    Object.hasOwn(state.bindings, alias) ||
+    state.joins.some((join) => join.binding.alias === alias)
+  ) {
+    throw new Error(`symmetria: duplicate query alias "${alias}"`);
+  }
+
+  const binding = freeze({ ...query.root, alias });
+  const on = pathPredicates(
+    query.joins.length ? query.predicates.slice(0, 1) : query.predicates,
+    query.root,
+    binding,
+    context.bindings(),
+  );
+  // A filter that joins another table must keep those joins local. The
+  // relation identifies at most one row, so testing its existence suffices.
+  const predicates = query.joins.length
+    ? freeze([
+        ...on,
+        freeze({
+          kind: "exists" as const,
+          query: freeze({ ...query, selection: presentSelection }),
+          negated: false,
+        }),
+      ])
+    : on;
+  // Do not register this as the ordinary relation: post.editor.name must
+  // still read the unfiltered editor, regardless of projection order.
+  const join: JoinDescription = freeze({
+    kind: "LEFT",
+    binding,
+    condition: freeze({ kind: "group", operator: "AND", predicates }),
+  });
+  return freeze({
+    ...state,
+    bindings: freeze({ ...state.bindings, [alias]: binding }),
+    joins: freeze([...state.joins, join]),
   });
 };
 

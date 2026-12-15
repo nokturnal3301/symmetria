@@ -15,6 +15,7 @@ type Topic = Omit<(typeof chapters)[number], "sections"> & {
 // The source headings and their links stay intact. The reading rail uses
 // shorter labels so long chapter titles don't swallow the outline.
 const labels: Record<string, string> = {
+  performance: "Benchmarks",
   "1-describe-data-once-connect-where-needed": "Schema & connection",
   "2-a-shape-describes-the-result": "Result shapes",
   "3-choose-a-flat-field-or-a-nested-result": "Related data",

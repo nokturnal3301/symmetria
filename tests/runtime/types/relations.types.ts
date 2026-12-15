@@ -66,6 +66,46 @@ const model = schema({ countries, users, posts, profiles, tags, postTags });
       { label: string | null }[]
     >
   >;
+  const names = model.posts((post) => {
+    const writer = post.author({ where: { name: "Ada" } });
+    const editor = post.editor({
+      where: (user) => user.id.isNot(post.authorId),
+    });
+    return {
+      author: post.author.name,
+      matching: writer.name,
+      upper: writer.upperName,
+      country: writer.country.label,
+      reviewer: editor.name,
+      card: editor(({ name }) => ({ name })),
+    };
+  });
+  type FilteredPaths = Assert<
+    Equal<
+      Awaited<typeof names>,
+      {
+        author: string;
+        matching: string | null;
+        upper: string | null;
+        country: string | null;
+        reviewer: string | null;
+        card: { name: string } | null;
+      }[]
+    >
+  >;
+  model.posts((post, { join }) => {
+    // @ts-expect-error filter values use the target column's type
+    post.editor({ where: { name: false } });
+    // @ts-expect-error filtered paths have fields but are not unfiltered JOIN references
+    join(post.editor({ where: { name: "Ada" } }));
+    // @ts-expect-error a filtered user does not have a post title
+    post.editor({ where: { name: "Ada" } }).title;
+    // @ts-expect-error pagination is a nested query, not a filtered path
+    post.editor({ limit: 0 })({ where: { name: "Ada" } }).id;
+    // @ts-expect-error a filtered collection still needs a shape or an aggregate
+    post.tags({ where: { label: "SQL" } }).label;
+    return { id: post.id };
+  });
 
   {
     model.posts((posts, { innerJoin }) => {

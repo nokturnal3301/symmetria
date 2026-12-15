@@ -43,20 +43,12 @@ try {
     },
   );
 
-  const joined = db.posts(
-    (post, { join, leftJoin }) => {
-      const author = join(post.authorId);
-      const editor = leftJoin(db.users.as("reviewer"), (user) => [
-        user.id.is(post.editorId),
-        user.id.isNot(author.id),
-      ]);
-
-      return {
-        title: post.title,
-        author: author.name,
-        editor: editor.name,
-      };
-    },
+  const reviewed = db.posts(
+    ({ title, author, authorId, editor }) => ({
+      title,
+      author: author.name,
+      editor: editor({ where: (user) => user.id.isNot(authorId) }).name,
+    }),
     {
       where: { state: "published" },
       orderBy: { id: "asc" },
@@ -143,7 +135,7 @@ try {
 
   for (const [name, query] of Object.entries({
     feed,
-    joined,
+    reviewed,
     repeated,
     analytics,
   })) {

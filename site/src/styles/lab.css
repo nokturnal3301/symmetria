@@ -42,6 +42,7 @@
 }
 .lab-head span {
   margin-left: auto;
+  white-space: nowrap;
   color: var(--dim);
   font: 11px var(--mono);
   letter-spacing: 0.02em;
@@ -159,6 +160,7 @@
   border-top: 1.5px solid;
 }
 .lab summary {
+  overflow-wrap: normal;
   list-style: none;
   color: var(--accent);
   font-weight: 510;
@@ -183,7 +185,7 @@
   border-radius: 0 0 14px 14px;
   box-shadow: none;
 }
-#try-filters:not([hidden]) + .table-wrap {
+:is(#try-filters, #try-visibility):not([hidden]) + .table-wrap {
   display: none;
 }
 @container (max-width: 410px) {

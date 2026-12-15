@@ -223,6 +223,13 @@ const authors = table({ id: int.auto, name: text, books: many, drafts: many });
 const genres = table({ id: int.auto, label: text.unique, books: many });
 const books = table({ id: int.auto, title: text, author: one(authors.books), editor: maybe(authors.drafts).setNull, genres: many(genres.books) });
 const library = schema({ authors, genres, books });
+const featured = library.books(({ author, editor }) => ({
+  author: author({ where: { name: "Ada" } }).name,
+  editor: editor({ where: (user) => user.id.isNot(author.id) }).name,
+}));
+const featuredType: Promise<{ author: string | null; editor: string | null }[]> = null as unknown as ReturnType<typeof featured.execute>;
+void featuredType;
+assert.match(featured.toSQL().sql, /LEFT JOIN "authors".*"name" = \\$1/);
 assert.equal(typeof link, "function");
 const shelved = library.authors((author) => ({ name: author.name, books: author.books(({ title, genres }) => ({ title, genres: genres(({ label }) => ({ label })) })) }), { where: { name: "Ada" }, orderBy: { id: "desc" } });
 assert.match(shelved.toSQL().sql, /"books_genres"/);

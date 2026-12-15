@@ -7,9 +7,10 @@ A post has one author and may have an editor. Use those two relationships to
 learn when to select a field, when to return a nested object and when to join
 tables explicitly.
 
-The examples use the schema below. It adds an optional editor and omits the
-`published` flag from [Get started](../README.md#get-started). Choose how to
-follow along:
+The examples use the schema below. Compared with
+[Get started](../README.md#get-started), users have an `active` flag and posts
+have an optional editor instead of a `published` flag. Choose how to follow
+along:
 
 - **Offline:** use `appSchema.posts(...)` instead of `db.posts(...)`. Call
   `toSQL()` to see the SQL and parameters. Skip the connection and `await`.
@@ -25,12 +26,23 @@ a connection, so migrations can import it independently of your application.
 
 ```ts
 // src/database/schema.ts
-import { schema, table, one, maybe, many, int, text, bigint } from "symmetria";
+import {
+  schema,
+  table,
+  one,
+  maybe,
+  many,
+  int,
+  text,
+  bool,
+  bigint,
+} from "symmetria";
 
 const users = table({
   id: int.auto,
   name: text,
   email: text.unique,
+  active: bool.default(true),
   posts: many,
   edited: many,
 });
@@ -103,15 +115,40 @@ console.log(query.toSQL()); // SQL and bound parameters; no execution
 const rows = await query; // { title: string; views: bigint }[]
 ```
 
-Options accept values or synchronous callbacks. Each callback also receives SQL
-tools as its second argument, for example `where: ({ views }, { and }) => ...`.
-The projection only selects fields; everything that picks or orders rows lives
-in the options object.
+### Query conventions
 
-Two tools of the projection are the exception, because the type of a field they
-return depends on the filter they add: an explicit `innerJoin()`
-([section 4](#4-use-an-explicit-join-when-its-behavior-matters)) and
-`whereNotNull(column)`, which adds `IS NOT NULL` and returns the column without
+Start with the result you want to return. In this guide we use these
+conventions:
+
+- **Read a field through its relation.** Write `author.name` for a string,
+  `author(({ name }) => ({ name }))` for an object and `posts(...)` for a list.
+  Use `authorId` when you need the key itself.
+- **Put the filter on the thing it should change.** Filter `editor` to hide a
+  name. Filter `db.posts` to remove a post. Put sorting and limits on the
+  collection they apply to.
+- **Take tools from the second argument** when you use them in one callback.
+  Import an expression helper from `symmetria` when you share it across
+  functions. Both forms build the same SQL.
+- **Reach for an explicit JOIN** when you want different matching rules or a
+  source outside the declared relationships.
+
+For example, give an unassigned editor a display label:
+
+```ts
+const labels = db.posts(({ title, editor }, { coalesce }) => ({
+  title,
+  editor: coalesce(editor.name, "Unassigned"),
+}));
+```
+
+`coalesce` returns the first non-null value. The second argument also offers
+`join`, `leftJoin`, `innerJoin`, `crossJoin` and `whereNotNull`. These tools
+change the current query, so they are available only inside its callbacks. See
+[SQL expression helpers](reference.md#sql-expression-helpers).
+
+Two tools also narrow the result type. An explicit
+[`innerJoin()`](#4-use-an-explicit-join-when-its-behavior-matters) requires a
+match. `whereNotNull(column)` adds `IS NOT NULL` and returns the column without
 `null` in its type.
 
 ### How many rows do you expect?
@@ -164,6 +201,64 @@ post stays and `authorName` reads `null` there, although its type still says
 `string` ([scoped databases](reference.md#scoped-databases)). Use
 `innerJoin(post.author)` to keep only the posts whose author the scope admits.
 
+### Filter the name or the post?
+
+Suppose Ada is active, Lin is inactive and a third post has no editor. You want
+every post, but only active editors should appear by name:
+
+```ts
+const activeEditors = await db.posts(({ title, author, editor }) => ({
+  title,
+  author: author.name,
+  editor: editor({ where: { active: true } }).name,
+}));
+```
+
+The filter belongs to `editor`. Symmetria adds it to the `LEFT JOIN` condition.
+You get `editor: string | null` directly, with no object to unwrap. Even a
+required `author` can fail a filter, so
+`author({ where: { active: true } }).name` also returns `string | null`.
+
+Now suppose you want **only posts with an active editor**. Move the filter to
+the posts query:
+
+```ts
+const reviewed = await db.posts(
+  ({ title, editor }) => ({
+    title,
+    editor: editor.name,
+  }),
+  { where: ({ editor }) => editor.active.is(true) },
+);
+```
+
+<!-- explore:visibility -->
+
+| Assigned editor | `editor.name` | Filter on `editor` | Filter on `db.posts` |
+| --------------- | ------------- | ------------------ | -------------------- |
+| Ada, active     | `"Ada"`       | `"Ada"`            | `"Ada"`              |
+| Lin, inactive   | `"Lin"`       | `null`             | Post omitted         |
+| No editor       | `null`        | `null`             | Post omitted         |
+
+To read several fields with the same condition, give the filtered relation a
+name. Both fields use one join. The original `editor` still sees Lin:
+
+```ts
+const contacts = db.posts(({ title, editor }) => {
+  const active = editor({ where: { active: true } });
+
+  return {
+    title,
+    assigned: editor.name,
+    displayName: active.name,
+    contact: active.email,
+  };
+});
+```
+
+See [filtered fields](reference.md#filtered-to-one-fields) for callback
+conditions and how to follow a filtered relation further.
+
 ### An object or collection inside the current row
 
 ```ts
@@ -187,6 +282,27 @@ Each query executes one SQL statement. The nested limit is **three posts per
 user**. Users without posts get `[]`, and nested collections do not multiply the
 outer rows. Each nested callback has its own filters, ordering and limit.
 
+To return the active editor as a **single object**, put the fields inside the
+relation callback. This keeps the ID and name together, even when you add more
+fields later:
+
+```ts
+const bylines = await db.posts(({ title, editor }) => ({
+  title,
+  editor: editor(
+    ({ id, name }) => ({
+      id,
+      name,
+    }),
+    { where: { active: true } },
+  ),
+}));
+```
+
+Ada's post has `editor: { id: 1, name: "Ada" }` if her ID is 1. Lin's has
+`editor: null`. If you build an object yourself from two filtered fields, you
+get an object with two null fields instead.
+
 ### Why a required author still has a nullable object
 
 A required foreign key guarantees that a referenced row exists. A nested query
@@ -205,31 +321,33 @@ A post written by Grace remains in `filtered`, with `author: null`. Scopes and
 row-level security can also hide related rows. Nested to-one types therefore
 conservatively include `null`, even for required foreign keys.
 
-| Shape                                            | Missing related result             | Effect on parent rows                             |
-| ------------------------------------------------ | ---------------------------------- | ------------------------------------------------- |
-| `post.author.name`                               | Required INNER JOIN finds no match | Parent is omitted (a scope keeps it, with `null`) |
-| `post.editor.name`                               | `null`                             | LEFT JOIN retains the parent                      |
-| `post.author(author => ({ name: author.name }))` | `null`                             | Nested projection retains the parent              |
-| `user.posts(post => ({ title: post.title }))`    | `[]`                               | Nested projection retains the parent              |
+| Shape                                            | Missing related result                          | Effect on parent rows                             |
+| ------------------------------------------------ | ----------------------------------------------- | ------------------------------------------------- |
+| `post.author.name`                               | Required INNER JOIN finds no match              | Parent is omitted (a scope keeps it, with `null`) |
+| `post.editor.name`                               | `null`                                          | LEFT JOIN retains the parent                      |
+| `post.editor({ where: { active: true } }).name`  | `null` even for an assigned but inactive editor | Filtered LEFT JOIN retains the parent             |
+| `post.author(author => ({ name: author.name }))` | `null`                                          | Nested projection retains the parent              |
+| `user.posts(post => ({ title: post.title }))`    | `[]`                                            | Nested projection retains the parent              |
 
 ## 4. Use an explicit JOIN when its behavior matters
 
 For example, to return only posts with a visible editor:
 
 ```ts
-const edited = await db.posts((post, { innerJoin }) => {
-  const editor = innerJoin(post.editorId);
-
-  return { title: post.title, editorName: editor.name };
-});
+const edited = await db.posts((post, { innerJoin }) => ({
+  title: post.title,
+  editorName: innerJoin(post.editor).name,
+}));
 // { title: string; editorName: string }[]
 ```
 
 <!-- explore:joins -->
 
 `innerJoin` requires a match; `leftJoin` retains unmatched parents and makes
-joined fields nullable. Both infer the target and ON condition from the foreign
-key. The shorthand `join` chooses a kind from the relationship:
+joined fields nullable. Both infer the target and ON condition from the relation
+or its foreign key. Here `innerJoin(post.editorId)` works too. There is no need
+to name the users table twice: `post.author` and `post.editor` already identify
+the two roles. The shorthand `join` chooses a kind from the relationship:
 
 | Source for `join(...)`                        | Automatic choice |
 | --------------------------------------------- | ---------------- |

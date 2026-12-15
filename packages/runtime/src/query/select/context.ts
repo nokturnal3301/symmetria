@@ -29,6 +29,7 @@ import {
   type TableBinding,
 } from "../plan/types";
 import {
+  joinFilteredPath,
   joinRelation,
   readShapePredicates,
   type ShapeCallback,
@@ -118,7 +119,7 @@ const relationHandle: object = Object.freeze(
   }),
 );
 
-/** The methods of an unfiltered to-one relation handle; a column of the same name is reached inside a shape. */
+/** The methods of a to-one relation handle; a column of the same name is reached inside a shape. */
 const RELATION_METHODS: ReadonlySet<string> = new Set([
   "as",
   "count",
@@ -311,17 +312,20 @@ export const createContext = (
         const pathColumns = (
           selectedAlias: string,
           customAlias: boolean,
+          filter?: SelectPlan,
         ): RuntimeScope[string] => {
           // A CROSS JOIN of the relation pairs every row with every other;
           // a path reads the row's own related row, unless it names the
           // CROSS JOIN by its alias.
-          const previous = context.plan.joins.find(
-            (join) =>
-              (join.kind !== "CROSS" || customAlias) &&
-              join.relation?.from === binding &&
-              join.relation.name === property &&
-              (!customAlias || join.binding.alias === selectedAlias),
-          );
+          const previous =
+            !filter &&
+            context.plan.joins.find(
+              (join) =>
+                (join.kind !== "CROSS" || customAlias) &&
+                join.relation?.from === binding &&
+                join.relation.name === property &&
+                (!customAlias || join.binding.alias === selectedAlias),
+            );
 
           if (previous) {
             return columnsFor(previous.binding);
@@ -333,14 +337,16 @@ export const createContext = (
             : uniqueAlias(
                 depth ? `__symmetria_path_${depth}_` : "__symmetria_path_",
               );
-          context.plan = joinRelation(
-            registry,
-            context.plan,
-            nullable ? "LEFT" : "INNER",
-            binding.alias,
-            property,
-            alias,
-          );
+          context.plan = filter
+            ? joinFilteredPath(context, filter, alias)
+            : joinRelation(
+                registry,
+                context.plan,
+                nullable ? "LEFT" : "INNER",
+                binding.alias,
+                property,
+                alias,
+              );
 
           return columnsFor(context.plan.bindings[alias]!);
         };
@@ -348,8 +354,8 @@ export const createContext = (
         const build = (
           plan?: SelectPlan,
           selectedAlias = property,
-          filtered = false,
           customAlias = false,
+          allowPath = !many,
         ): object => {
           const current = () => {
             const query = plan ?? nestedPlan();
@@ -559,7 +565,14 @@ export const createContext = (
               }
 
               if (!query.selection.length) {
-                return build(query, selectedAlias, true);
+                return build(
+                  query,
+                  selectedAlias,
+                  customAlias,
+                  allowPath &&
+                    typeof callback === "object" &&
+                    Object.keys(callback).every((key) => key === "where"),
+                );
               }
 
               return createExpression({
@@ -575,7 +588,7 @@ export const createContext = (
             relationMethods.set(
               Object.setPrototypeOf(handle, relationHandle),
               (): RelationMethods => ({
-                ...(!filtered
+                ...(!plan
                   ? {
                       [RELATION_SOURCE]: freeze({
                         from: binding.alias,
@@ -589,7 +602,7 @@ export const createContext = (
                       as: (alias: string) => {
                         quoteIdentifier(alias);
 
-                        return build(plan, alias, false, true);
+                        return build(plan, alias, true);
                       },
                     }
                   : {}),
@@ -663,7 +676,7 @@ export const createContext = (
             return handle;
           };
 
-          if (filtered || many) {
+          if (!allowPath) {
             return createMethods();
           }
 
@@ -671,6 +684,7 @@ export const createContext = (
           // which needs none of the methods: they are built when one is asked
           // for or the relation is called.
           let methods: object | undefined;
+          let path: RuntimeScope[string] | undefined;
           const materialized = (): object => (methods ??= createMethods());
 
           return new Proxy((() => {}) as object, {
@@ -707,7 +721,8 @@ export const createContext = (
                 throw unknownMember(table, name, members);
               }
 
-              return pathColumns(selectedAlias, customAlias)[name];
+              path ??= pathColumns(selectedAlias, customAlias, plan);
+              return path[name];
             },
           });
         };
