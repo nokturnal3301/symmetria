@@ -49,13 +49,15 @@ bun examples/shapes.ts
 [`queries.ts`](queries.ts) prints three statements. Compare how each uses
 `posts.author_id`:
 
-1. **Read the ID.** `postKeys` selects `post.authorId` from `posts`. It doesn't
-   need `users` at all.
-2. **Read a name.** `recentPosts` selects both `post.authorId` and
-   `post.author.name`. PostgreSQL joins `posts.author_id` to `users.id` for the
-   name. The optional editor uses a separate `editor_id` and a LEFT JOIN.
-3. **Read a list.** `authorFeed` starts at `users`. `user.posts(...)` returns
-   the posts whose `author_id` matches that user's `id`.
+1. **Read the ID.** `postKeys` selects `authorId` from `posts`. It doesn't need
+   `users` at all.
+2. **Read a name.** `recentPosts` takes `authorId` and `author` from the same
+   callback argument. Reading `author.name` joins `posts.author_id` to
+   `users.id` for the name. The optional editor uses a separate `editor_id` and
+   a LEFT JOIN.
+3. **Read a list.** `authorFeed` starts at `users`. Destructure
+   `({ name, posts })` and call `posts(...)` to return the posts whose
+   `author_id` matches that user's `id`.
 
 [`users.ts`](schema/users.ts) declares `posts: many`. The declaration
 `author: one(users.posts)` in [`posts.ts`](schema/posts.ts) connects that list

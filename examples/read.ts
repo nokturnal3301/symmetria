@@ -8,15 +8,15 @@ try {
   console.log(await authorFeed(db));
 
   const feed = db.posts(
-    (post) => ({
-      id: post.id,
-      title: post.title,
-      views: post.views,
-      createdAt: post.createdAt,
+    ({ id, title, views, createdAt }) => ({
+      id,
+      title,
+      views,
+      createdAt,
     }),
     {
-      where: (post) => post.state.is.published,
-      orderBy: (post) => [post.createdAt.descending, post.id.descending],
+      where: ({ state }) => state.is.published,
+      orderBy: ({ createdAt, id }) => [createdAt.descending, id.descending],
     },
   );
 
@@ -33,9 +33,9 @@ try {
   }
 
   const lookup = prepare({ slug: text }, ({ slug }) =>
-    db.posts.by.slug(slug)((post) => ({
-      title: post.title,
-      views: post.views,
+    db.posts.by.slug(slug)(({ title, views }) => ({
+      title,
+      views,
     })),
   );
   console.log(await lookup({ slug: "typed-sql" }));

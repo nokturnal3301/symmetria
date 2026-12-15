@@ -34,10 +34,11 @@ and supplies `authorId`. You don’t declare `authorId` separately.
 
 Suppose Ada’s ID is `1`. A post with `author_id = 1` belongs to Ada:
 
-- `post.authorId` reads `1` from the post itself.
-- `post.author.name` follows the link to `users` and reads `"Ada"`.
-- `user.posts(...)` follows the same link in reverse. For Ada, it selects posts
-  whose `author_id` is `1`. There is no `posts` column on `users`.
+- In `db.posts`, `authorId` reads `1` from the post itself.
+- In the same query, `author.name` follows the link to `users` and reads
+  `"Ada"`.
+- In `db.users`, `posts(...)` follows the same link in reverse. For Ada, it
+  selects posts whose `author_id` is `1`. There is no `posts` column on `users`.
 
 In the
 [interactive schema](https://nokturnal3301.github.io/symmetria/index.html#show-schema),
@@ -52,16 +53,21 @@ PostgreSQL. To follow along locally, run `npm install symmetria` or
 
 ## Choose the result
 
-The first argument describes the fields you want back. The second controls which
-rows qualify, how PostgreSQL sorts them and when it stops.
+`db.posts` takes a callback and an options object. Destructure the fields you
+need at the start of the callback: `({ title, authorId, author })`. TypeScript
+knows which columns and relations belong to `posts`. The object you **return**
+defines the result.
 
 ```ts
 // {{query}}
 ```
 
-The result is flat: `title` and `authorId` come from `posts`, while `authorName`
-comes from `users`. Try removing just the `authorName` line. You still get the
-author’s ID, and PostgreSQL no longer needs a join.
+`title` and `authorId` keep their names. `authorName: author.name` gives the
+name from `users` a new key in the result. The options below the callback filter
+and sort the posts and limit the result to ten rows.
+
+Try removing just the `authorName` line. The join disappears even though you
+still destructure `author`. Reading `author.name` is what adds the join.
 
 ## Read the SQL
 
@@ -82,8 +88,8 @@ alias `__symmetria_path_0` refers to the author’s row in `users`.
 
 | TypeScript                | What PostgreSQL does                                                                    |
 | ------------------------- | --------------------------------------------------------------------------------------- |
-| `post.authorId`           | Reads `posts.author_id` and returns it as `authorId`.                                   |
-| `post.author.name`        | Joins the post to its author by ID. The required relation uses `INNER JOIN`.            |
+| `authorId`                | Reads `posts.author_id` and returns it as `authorId`.                                   |
+| `author.name`             | Joins the post to its author by ID. The required relation uses `INNER JOIN`.            |
 | `published: true`         | Compares the column to `$1`. The driver sends `true` separately as the first parameter. |
 | `orderBy: { id: "desc" }` | Starts with the highest post ID.                                                        |
 | `limit: 10`               | Returns at most ten matching posts, even if more qualify.                               |
@@ -155,20 +161,19 @@ any posts. Try this in the
 by replacing the query below the table declarations:
 
 ```ts
-const query = db.users((user) => ({
-  name: user.name,
-  posts: user.posts(
-    (post) => ({
-      title: post.title,
-    }),
-    { where: { published: true } },
-  ),
+const query = db.users(({ name, posts }) => ({
+  name,
+  posts: posts(({ title }) => ({ title }), {
+    where: { published: true },
+  }),
 }));
 ```
 
-The SQL matches `users.id` to `posts.author_id` again. Ada’s list contains
-`"Typed SQL"` but not her draft. A user without published posts gets an empty
-list.
+In `posts: posts(...)`, the first `posts` names the result field. The second is
+the relation you took from `users`. Its callback gets the fields of each
+matching post. The SQL matches `users.id` to `posts.author_id` again. Ada’s list
+contains `"Typed SQL"` but not her draft. A user without published posts gets an
+empty list.
 
 ## Check the result
 

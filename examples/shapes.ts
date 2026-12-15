@@ -4,40 +4,43 @@ import { appSchema } from "./schema";
 const db = process.env.DATABASE_URL ? connect() : appSchema;
 
 try {
-  const userCard = db.users.shape((user) => ({ name: user.name }));
+  const userCard = db.users.shape(({ name }) => ({ name }));
 
   const feed = db.users(
-    (user) => {
-      const published = user.posts({
-        where: (post) => post.state.is.published,
+    ({ name, posts }) => {
+      const published = posts({
+        where: ({ state }) => state.is.published,
       });
 
       return {
-        name: user.name,
+        name,
         publications: published.count(),
         totalViews: published.sum.views,
         latestPost: published.maximum.createdAt,
         posts: published(
-          (post) => ({
-            title: post.title,
-            views: post.views,
-            status: post.state.match({
+          ({ title, views, state, author, editor, tags }) => ({
+            title,
+            views,
+            status: state.match({
               draft: "Draft",
               published: "Published",
             }),
-            author: post.author(userCard),
-            editor: post.editor(userCard),
-            tags: post.tags(({ label }) => ({ label })),
+            author: author(userCard),
+            editor: editor(userCard),
+            tags: tags(({ label }) => ({ label })),
           }),
           {
-            orderBy: (post) => [post.createdAt.descending, post.id.descending],
+            orderBy: ({ createdAt, id }) => [
+              createdAt.descending,
+              id.descending,
+            ],
             limit: 3,
           },
         ),
       };
     },
     {
-      where: (user) => user.posts.some((post) => post.state.is.published),
+      where: ({ posts }) => posts.some(({ state }) => state.is.published),
       orderBy: { id: "asc" },
       limit: 20,
     },
@@ -47,7 +50,7 @@ try {
     ({ title, author, authorId, editor }) => ({
       title,
       author: author.name,
-      editor: editor({ where: (user) => user.id.isNot(authorId) }).name,
+      editor: editor({ where: ({ id }) => id.isNot(authorId) }).name,
     }),
     {
       where: { state: "published" },
@@ -56,13 +59,13 @@ try {
   );
 
   const repeated = db.posts(
-    (post, { join }) => {
-      const author = join(post.authorId);
-      const editor = join(post.editorId);
-      const sameAuthor = join(post.authorId);
+    ({ title, authorId, editorId }, { join }) => {
+      const author = join(authorId);
+      const editor = join(editorId);
+      const sameAuthor = join(authorId);
 
       return {
-        title: post.title,
+        title,
         author: author.name,
         editor: editor.name,
         sameAuthor: sameAuthor.name,
@@ -73,13 +76,13 @@ try {
 
   const ranked = db
     .posts(
-      (post, { rowNumber }) => ({
-        authorId: post.authorId,
-        title: post.title,
-        views: post.views,
+      ({ authorId, title, views, id }, { rowNumber }) => ({
+        authorId,
+        title,
+        views,
         position: rowNumber().over({
-          partitionBy: [post.authorId],
-          orderBy: [post.views.descending, post.id.ascending],
+          partitionBy: [authorId],
+          orderBy: [views.descending, id.ascending],
         }),
       }),
       { where: { state: "published" } },
@@ -87,45 +90,45 @@ try {
     .cte("ranked_posts");
 
   const topPosts = ranked(
-    (post) => ({
-      authorId: post.authorId,
-      title: post.title,
-      views: post.views,
-      position: post.position,
+    ({ authorId, title, views, position }) => ({
+      authorId,
+      title,
+      views,
+      position,
     }),
-    { where: (post) => post.position.atMost(2) },
+    { where: ({ position }) => position.atMost(2) },
   ).cte("top_posts");
 
   const totals = db
     .posts(
-      (post, { count }) => ({
-        authorId: post.authorId,
+      ({ authorId }, { count }) => ({
+        authorId,
         publications: count(),
       }),
       {
         where: { state: "published" },
-        groupBy: (post) => [post.authorId],
-        having: (post, { selected }) => selected.publications.above(0),
+        groupBy: ({ authorId }) => [authorId],
+        having: (_, { selected }) => selected.publications.above(0),
       },
     )
     .cte("post_totals");
 
   const analytics = db.users(
-    (user, { leftJoin, coalesce }) => {
-      const total = leftJoin(totals, (total) => total.authorId.is(user.id));
+    ({ id: userId, name }, { leftJoin, coalesce }) => {
+      const total = leftJoin(totals, ({ authorId }) => authorId.is(userId));
 
       return {
-        name: user.name,
+        name,
         publications: coalesce(total.publications, 0),
         best: topPosts(
-          (post) => ({
-            title: post.title,
-            views: post.views,
-            position: post.position,
+          ({ title, views, position }) => ({
+            title,
+            views,
+            position,
           }),
           {
-            where: (post) => post.authorId.is(user.id),
-            orderBy: (post) => post.position.ascending,
+            where: ({ authorId }) => authorId.is(userId),
+            orderBy: ({ position }) => position.ascending,
           },
         ),
       };

@@ -61,10 +61,10 @@ export const appSchema = schema({ users, posts });
 `posts: many` and `edited: many` name two different lists on a user. The
 declarations on `posts` say which foreign key fills each list:
 
-| Stored on the post | TypeScript key  | From post to user | From user to posts |
-| ------------------ | --------------- | ----------------- | ------------------ |
-| `author_id`        | `post.authorId` | `post.author`     | `user.posts(...)`  |
-| `editor_id`        | `post.editorId` | `post.editor`     | `user.edited(...)` |
+| PostgreSQL column | TypeScript key | In `db.posts` | In `db.users` |
+| ----------------- | -------------- | ------------- | ------------- |
+| `posts.author_id` | `authorId`     | `author.name` | `posts(...)`  |
+| `posts.editor_id` | `editorId`     | `editor.name` | `edited(...)` |
 
 If Ada wrote a post and Lin edited it, that post appears in Ada's `posts` and
 Lin's `edited`. Both directions use the same stored IDs. `one(users.posts)`
@@ -122,22 +122,8 @@ const rows = await query; // { title: string; views: bigint }[]
 
 ### Query conventions
 
-Start with the result you want to return. In this guide we use these
-conventions:
-
-- **Read a field through its relation.** Write `author.name` for a string,
-  `author(({ name }) => ({ name }))` for an object and `posts(...)` for a list.
-  Use `authorId` when you need the key itself.
-- **Put the filter on the thing it should change.** Filter `editor` to hide a
-  name. Filter `db.posts` to remove a post. Put sorting and limits on the
-  collection they apply to.
-- **Take tools from the second argument** when you use them in one callback.
-  Import an expression helper from `symmetria` when you share it across
-  functions. Both forms build the same SQL.
-- **Reach for an explicit JOIN** when you want different matching rules or a
-  source outside the declared relationships.
-
-For example, give an unassigned editor a display label:
+**Destructure columns and relations from the first argument, SQL tools from the
+second.** Return an object with the keys you want in the result:
 
 ```ts
 const labels = db.posts(({ title, editor }, { coalesce }) => ({
@@ -146,9 +132,28 @@ const labels = db.posts(({ title, editor }, { coalesce }) => ({
 }));
 ```
 
-`coalesce` returns the first non-null value. The second argument also offers
-`join`, `leftJoin`, `innerJoin`, `crossJoin` and `whereNotNull`. These tools
-change the current query, so they are available only inside its callbacks. See
+Here `title` keeps its name. `editor` in the argument list is a relation;
+`editor` in the result is a string. `coalesce` returns the first non-null value,
+so a post without an editor shows `"Unassigned"`.
+
+The same pattern works in `where`, `orderBy` and nested queries. For example,
+`({ views }) => views.above(10)` can filter by `views` even if you only return
+`title`. TypeScript offers the fields of the current table in each callback.
+
+- **Read a field through its relation.** Write `author.name` for a string,
+  `author(({ name }) => ({ name }))` for an object and `posts(...)` for a list.
+  Use `authorId` when you need the key itself.
+- **Put the filter on the thing it should change.** Filter `editor` to hide a
+  name. Filter `db.posts` to remove a post. Put sorting and limits on the
+  collection they apply to.
+- **Import a helper for reuse** when you share an expression across functions.
+  An imported `coalesce` builds the same SQL as the one in the second argument.
+- **Reach for an explicit JOIN** when you want different matching rules or a
+  source outside the declared relationships.
+
+The second argument also offers `join`, `leftJoin`, `innerJoin`, `crossJoin` and
+`whereNotNull`. These tools change the current query, so they are available only
+inside its callbacks. See
 [SQL expression helpers](reference.md#sql-expression-helpers).
 
 Two tools also narrow the result type. An explicit
@@ -182,17 +187,17 @@ Most relationship queries start with one of these two forms.
 ### A related field in the current row
 
 ```ts
-const cards = await db.posts((post) => ({
-  title: post.title,
-  authorId: post.authorId,
-  authorName: post.author.name,
-  editorName: post.editor.name,
+const cards = await db.posts(({ title, authorId, author, editor }) => ({
+  title,
+  authorId,
+  authorName: author.name,
+  editorName: editor.name,
 }));
 ```
 
-`post.authorId` reads the ID without a JOIN. The names need JOINs: INNER JOIN
-for the required author and LEFT JOIN for the optional editor. If the
-transaction example gives Ada ID `1`, you get:
+`authorId` reads the ID without a JOIN. The names need JOINs: INNER JOIN for the
+required author and LEFT JOIN for the optional editor. If the transaction
+example gives Ada ID `1`, you get:
 
 ```json
 [
@@ -212,7 +217,7 @@ the author, the author JOIN leaves that post out. This is how the returned
 A `$scope()` on `users` works differently: the path becomes a LEFT JOIN, so the
 post stays and `authorName` reads `null` there, although its type still says
 `string` ([scoped databases](reference.md#scoped-databases)). Use
-`innerJoin(post.author)` to keep only the posts whose author the scope admits.
+`innerJoin(author)` to keep only the posts whose author the scope admits.
 
 ### Filter the name or the post?
 
@@ -281,9 +286,9 @@ const articles = await db.posts(({ title, author }) => ({
 }));
 // { title: string; author: { name: string } | null }[]
 
-const authors = await db.users((user) => ({
-  name: user.name,
-  posts: user.posts((post) => ({ title: post.title }), {
+const authors = await db.users(({ name, posts }) => ({
+  name,
+  posts: posts(({ title }) => ({ title }), {
     orderBy: ({ id }) => id.descending,
     limit: 3,
   }),
@@ -291,10 +296,10 @@ const authors = await db.users((user) => ({
 // { name: string; posts: { title: string }[] }[]
 ```
 
-`user.posts(...)` looks up posts by `author_id`. Use `user.edited(...)` in its
-place to look them up by `editor_id`. Each query executes one SQL statement. The
-nested limit is **three posts per user**. Users without posts get `[]`, and
-nested collections do not multiply the outer rows.
+`posts(...)` looks up posts by `author_id`. To look them up by `editor_id`,
+destructure `edited` instead and call `edited(...)`. Each query executes one SQL
+statement. The nested limit is **three posts per user**. Users without posts get
+`[]`, and nested collections do not multiply the outer rows.
 
 To return the active editor as a **single object**, put the fields inside the
 relation callback. This keeps the ID and name together, even when you add more
@@ -335,22 +340,22 @@ A post written by Grace remains in `filtered`, with `author: null`. Scopes and
 row-level security can also hide related rows. Nested to-one types therefore
 conservatively include `null`, even for required foreign keys.
 
-| Shape                                            | Missing related result                          | Effect on parent rows                             |
-| ------------------------------------------------ | ----------------------------------------------- | ------------------------------------------------- |
-| `post.author.name`                               | Required INNER JOIN finds no match              | Parent is omitted (a scope keeps it, with `null`) |
-| `post.editor.name`                               | `null`                                          | LEFT JOIN retains the parent                      |
-| `post.editor({ where: { active: true } }).name`  | `null` even for an assigned but inactive editor | Filtered LEFT JOIN retains the parent             |
-| `post.author(author => ({ name: author.name }))` | `null`                                          | Nested projection retains the parent              |
-| `user.posts(post => ({ title: post.title }))`    | `[]`                                            | Nested projection retains the parent              |
+| Shape                                      | Missing related result                          | Effect on parent rows                             |
+| ------------------------------------------ | ----------------------------------------------- | ------------------------------------------------- |
+| `author.name`                              | Required INNER JOIN finds no match              | Parent is omitted (a scope keeps it, with `null`) |
+| `editor.name`                              | `null`                                          | LEFT JOIN retains the parent                      |
+| `editor({ where: { active: true } }).name` | `null` even for an assigned but inactive editor | Filtered LEFT JOIN retains the parent             |
+| `author(({ name }) => ({ name }))`         | `null`                                          | Nested projection retains the parent              |
+| `posts(({ title }) => ({ title }))`        | `[]`                                            | Nested projection retains the parent              |
 
 ## 4. Use an explicit JOIN when its behavior matters
 
 For example, to return only posts with a visible editor:
 
 ```ts
-const edited = await db.posts((post, { innerJoin }) => ({
-  title: post.title,
-  editorName: innerJoin(post.editor).name,
+const edited = await db.posts(({ title, editor }, { innerJoin }) => ({
+  title,
+  editorName: innerJoin(editor).name,
 }));
 // { title: string; editorName: string }[]
 ```
@@ -359,9 +364,9 @@ const edited = await db.posts((post, { innerJoin }) => ({
 
 `innerJoin` requires a match; `leftJoin` retains unmatched parents and makes
 joined fields nullable. Both infer the target and ON condition from the relation
-or its foreign key. Here `innerJoin(post.editorId)` works too. There is no need
-to name the users table twice: `post.author` and `post.editor` already identify
-the two roles. The shorthand `join` chooses a kind from the relationship:
+or its foreign key. Destructure `editorId` instead of `editor` and
+`innerJoin(editorId)` works too. `author` and `editor` identify the two roles of
+`users`. The shorthand `join` chooses a kind from the relationship:
 
 | Source for `join(...)`                        | Automatic choice |
 | --------------------------------------------- | ---------------- |
@@ -480,10 +485,10 @@ import { voyage4 } from "symmetria/voyage";
 const chunks = table({
   id: int.auto,
   content: text,
-}).search((chunk) => ({
+}).search(({ content }) => ({
   about: {
-    words: bm25(chunk.content),
-    meaning: voyage4(chunk.content),
+    words: bm25(content),
+    meaning: voyage4(content),
   },
 }));
 ```
@@ -513,19 +518,19 @@ const posts = table({
   id: int.auto,
   title: text,
   authorName: text,
-}).relations((post, { to }) => ({
-  author: to(users).one((user) => post.authorName.is(user.name)),
+}).relations(({ authorName }, { to }) => ({
+  author: to(users).one(({ name }) => authorName.is(name)),
 }));
 const legacy = schema({ users, posts });
-const byAuthor = legacy.posts((post) => ({
-  title: post.title,
-  author: post.author.name,
+const byAuthor = legacy.posts(({ title, author }) => ({
+  title,
+  author: author.name,
 }));
 ```
 
-`post.author.name`, nested `post.author(...)` and `innerJoin(post.author)` then
-work like any other relation; the to-one side is always optional because no key
-guarantees a match.
+`author.name`, nested `author(...)` and `innerJoin(author)` then work like any
+other relation; the to-one side is always optional because no key guarantees a
+match.
 
 When several users share the name, `one()` takes the first match by the target's
 primary key, so a post never appears twice. Nothing is added to the database or

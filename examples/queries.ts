@@ -1,45 +1,45 @@
 import { appSchema } from "./schema";
 
 // authorId reads posts.author_id. No users JOIN is needed for the key.
-const postKeys = appSchema.posts((post) => ({
-  title: post.title,
-  authorId: post.authorId,
+const postKeys = appSchema.posts(({ title, authorId }) => ({
+  title,
+  authorId,
 }));
 
 export const recentPosts = (db: typeof appSchema) =>
   db.posts(
-    (post) => ({
-      id: post.id,
-      title: post.title,
-      authorId: post.authorId,
-      authorName: post.author.name,
-      editorName: post.editor.name,
-      views: post.views,
+    ({ id, title, authorId, author, editor, views }) => ({
+      id,
+      title,
+      authorId,
+      authorName: author.name,
+      editorName: editor.name,
+      views,
     }),
     {
-      where: (post) => post.state.is.published,
-      orderBy: (post) => [post.createdAt.descending, post.id.descending],
+      where: ({ state }) => state.is.published,
+      orderBy: ({ createdAt, id }) => [createdAt.descending, id.descending],
     },
   );
 
-// user.posts follows the same key in reverse: users.id = posts.author_id.
+// From users, posts(...) follows the same key in reverse: users.id = posts.author_id.
 export const authorFeed = (db: typeof appSchema) =>
   db.users(
-    (user) => ({
-      name: user.name,
-      posts: user.posts(
-        (post) => ({
-          title: post.title,
-          tags: post.tags((tag) => ({ label: tag.label })),
+    ({ name, posts }) => ({
+      name,
+      posts: posts(
+        ({ title, tags }) => ({
+          title,
+          tags: tags(({ label }) => ({ label })),
         }),
         {
-          where: (post) => post.state.is.published,
-          orderBy: (post) => post.id.descending,
+          where: ({ state }) => state.is.published,
+          orderBy: ({ id }) => id.descending,
           limit: 3,
         },
       ),
     }),
-    { where: (user) => user.posts.some((post) => post.state.is.published) },
+    { where: ({ posts }) => posts.some(({ state }) => state.is.published) },
   );
 
 if (import.meta.main) {

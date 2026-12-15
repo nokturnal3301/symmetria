@@ -13,17 +13,17 @@ const labSchema = readFileSync(
 ).replace(/^import \{[^}]+\}/, (list) =>
   list.replace(/\s+/g, " ").replace(", }", " }"),
 );
-const searchPosts = (title?: string, minViews?: number) =>
+const searchPosts = (term?: string, minViews?: number) =>
   db.posts(({ title, views }) => ({ title, views }), {
-    where: (post, { when }) => [
-      title && post.title.ilike(`%${title}%`),
-      when(minViews, (n) => post.views.atLeast(n)),
+    where: ({ title, views }, { when }) => [
+      term && title.ilike(`%${term}%`),
+      when(minViews, (n) => views.atLeast(n)),
     ],
   });
 const titles = db.posts(({ title }) => ({ title }));
-const withEditor = db.posts((post) => ({
-  title: post.title,
-  editor: post.editor.name,
+const withEditor = db.posts(({ title, editor }) => ({
+  title,
+  editor: editor.name,
 }));
 
 // The four rows stay in place, including the ones the selected query excludes.
@@ -126,7 +126,7 @@ const labs: Record<string, Lab> = {
     examples: [
       {
         name: "Left join",
-        expression: "editor: post.editor.name",
+        expression: "editor: editor.name",
         explanation:
           "The editor is optional. Posts without one keep their place and return a null editor.",
         matches: [1, 2, 3, 4],
@@ -134,22 +134,22 @@ const labs: Record<string, Lab> = {
       },
       {
         name: "Inner join",
-        expression: "editor: innerJoin(post.editor).name",
+        expression: "editor: innerJoin(editor).name",
         explanation:
           "Only posts with a matching editor survive. The returned editor name is a string.",
         matches: [1, 3],
-        query: db.posts((post, { innerJoin }) => ({
-          title: post.title,
-          editor: innerJoin(post.editor).name,
+        query: db.posts(({ title, editor }, { innerJoin }) => ({
+          title,
+          editor: innerJoin(editor).name,
         })),
       },
       {
         name: "Unassigned",
-        expression: "where: (post) => post.editorId.is(null)",
+        expression: "where: ({ editorId }) => editorId.is(null)",
         explanation:
           "editorId reads posts.editor_id directly. A null ID means nobody is assigned to the post.",
         matches: [2, 4],
-        query: withEditor({ where: (post) => post.editorId.is(null) }),
+        query: withEditor({ where: ({ editorId }) => editorId.is(null) }),
       },
     ],
   },

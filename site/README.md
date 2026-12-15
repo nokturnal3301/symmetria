@@ -43,7 +43,7 @@ aliases for methods in [`keywords.ts`](src/client/keywords.ts).
 
 ## Check the preview
 
-On the home page, select `authorId` in **Schema** to trace `post.authorId` to
+On the home page, select `authorId` in **Schema** to trace `authorId` to
 `posts.author_id`. Selecting `author` highlights the JOIN and the reverse
 `users.posts` relation. **Nested read** follows that link back to the posts, and
 **Insert** writes the key. On narrow screens, switch between **Query** and

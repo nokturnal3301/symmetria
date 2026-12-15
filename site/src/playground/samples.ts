@@ -36,11 +36,11 @@ type Example = {
 };
 
 const authorJoin = (optional: boolean): Step => [
-  "post.author.name",
+  "author.name",
   optional ? "LEFT JOIN" : "INNER JOIN",
   optional
     ? "With maybe(), LEFT JOIN keeps posts without an author. Both authorId and authorName can be null."
-    : "post.author.name joins users to read the name. In reverse, user.posts lists that author’s posts.",
+    : "Reading author.name joins users to get the name. Destructuring author alone adds no JOIN.",
   "posts.author",
   "users.posts",
 ];
@@ -53,20 +53,20 @@ export const samples: Example[] = [
     steps: [
       authorJoin(false),
       [
-        "post.authorId",
+        "authorId,",
         '"author_id" AS "authorId"',
-        "post.authorId reads posts.author_id directly. Remove authorName and the JOIN disappears.",
+        "authorId reads posts.author_id directly. Remove the authorName line and the JOIN disappears.",
         "posts.authorId",
       ],
       [
-        "post.author.name",
+        "author.name",
         '"author_id" =',
         "PostgreSQL matches posts.author_id to users.id to find the author.",
         "posts.authorId",
         "users.id",
       ],
       [
-        "post.author.name",
+        "author.name",
         '"name" AS "authorName"',
         "Return the name from users as authorName alongside the ID from posts.",
         "users.name",
@@ -85,17 +85,17 @@ export const samples: Example[] = [
         "posts",
       ],
       [
-        "post.title",
+        "title,",
         '"posts"."title"',
         "Select the post title under its original name.",
         "posts.title",
       ],
     ],
     code: `const query = db.posts(
-  (post) => ({
-    title: post.title,
-    authorId: post.authorId,
-    authorName: post.author.name,
+  ({ title, authorId, author }) => ({
+    title,
+    authorId,
+    authorName: author.name,
   }),
   {
     where: { published: true },
@@ -109,27 +109,27 @@ export const samples: Example[] = [
     symbol: "nested",
     steps: [
       [
-        "user.posts(",
+        "posts: posts(",
         "json_agg",
-        "user.posts follows post.author in reverse and collects the matching posts into an array.",
+        "From users, posts(...) follows the author relationship in reverse and returns an array per user.",
         "users.posts",
         "posts.author",
       ],
       [
-        "user.posts(",
+        "posts: posts(",
         'WHERE "users"."id"',
         "The same key works in both directions: users.id must match posts.author_id.",
         "posts.authorId",
         "users.id",
       ],
       [
-        "post.title",
+        "title,",
         '"title" AS "title"',
         "Include the title of each post in the nested array.",
         "posts.title",
       ],
       [
-        "post.views",
+        "views,",
         '"views")::text',
         "Read views as text inside JSON so Symmetria can restore the exact bigint.",
         "posts.views",
@@ -159,18 +159,18 @@ export const samples: Example[] = [
         "users",
       ],
       [
-        "user.name",
+        "name,",
         '"users"."name"',
         "Include the user’s name even if their list of posts is empty.",
         "users.name",
       ],
     ],
-    code: `const query = db.users((user) => ({
-  name: user.name,
-  posts: user.posts(
-    (post) => ({
-      title: post.title,
-      views: post.views,
+    code: `const query = db.users(({ name, posts }) => ({
+  name,
+  posts: posts(
+    ({ title, views }) => ({
+      title,
+      views,
     }),
     {
       where: { published: true },
@@ -185,22 +185,22 @@ export const samples: Example[] = [
     symbol: "aggregate",
     steps: [
       [
-        "user.posts.sum.views",
+        "posts.sum.views",
         "SUM(",
         "PostgreSQL totals each user’s post views without loading the posts.",
         "posts.views",
       ],
       [
-        "user.posts.sum.views",
+        "posts.sum.views",
         'WHERE "users"."id"',
-        "user.posts uses posts.author_id to find the current user’s posts before adding up views.",
+        "Match posts.author_id to the current user’s ID before adding up views.",
         "users.posts",
         "posts.author",
         "posts.authorId",
         "users.id",
       ],
       [
-        "user.name",
+        "name,",
         '"users"."name"',
         "Return the user’s name alongside the total.",
         "users.name",
@@ -212,9 +212,9 @@ export const samples: Example[] = [
         "users",
       ],
     ],
-    code: `const query = db.users((user) => ({
-  name: user.name,
-  totalViews: user.posts.sum.views,
+    code: `const query = db.users(({ name, posts }) => ({
+  name,
+  totalViews: posts.sum.views,
 }));`,
   },
   {
@@ -230,7 +230,7 @@ export const samples: Example[] = [
       [
         "authorId:",
         "$1",
-        "Write 1 to posts.author_id. This post now belongs to the user with ID 1 and appears in user.posts.",
+        "Write 1 to posts.author_id. The post now appears in the posts collection of the user with ID 1.",
         "posts.authorId",
         "posts.author",
         "users.posts",

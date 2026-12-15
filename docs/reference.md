@@ -508,9 +508,12 @@ chapter. `users.name` is unique in this schema. Call the table to select a list,
 or pass a key to `get()` or `find()` to read a single row:
 
 ```ts
-await db.users((user) => ({ id: user.id, name: user.name }));
+await db.users(({ id, name }) => ({
+  id,
+  name,
+}));
 await db.users.get(42); // the row; rejects when there is none
-await db.users.find(42, (user) => ({ name: user.name })); // or null
+await db.users.find(42, ({ name }) => ({ name })); // or null
 await db.users.find({ name: "Ada" }); // by a unique key
 ```
 
@@ -590,13 +593,13 @@ at most two rows while respecting an existing LIMIT.
 Explicit and multi-hop JOINs use the same handles:
 
 ```ts
-db.posts((post, { innerJoin, join }) => {
-  const reviewer = innerJoin(post.editor);
-  const writer = join(post.author);
+db.posts(({ title, editor, author }, { innerJoin, join }) => {
+  const reviewer = innerJoin(editor);
+  const writer = join(author);
   const otherPost = join(writer.posts);
 
   return {
-    title: post.title,
+    title,
     reviewer: reviewer.name,
     otherTitle: otherPost.title,
   };
@@ -644,9 +647,10 @@ full-text search read the value as text, as PostgreSQL prints it
 
 ### Shape-first queries
 
-Tables, aliases, relations, derived tables and CTEs are callable. Pass a
-projection followed by an optional options object. The projection's keys
-describe the result; options describe filtering, ordering and pagination:
+Tables, aliases, relations, derived tables and CTEs are callable. In a query
+callback, destructure columns and relations from the first argument and SQL
+tools from the second. The keys you return describe the result. The options
+after the callback control filtering, ordering and pagination:
 
 ```ts
 const feed = db.users(
@@ -682,8 +686,7 @@ await feed;
 Each nested limit applies per parent. To-many relations produce arrays
 (including `[]`); to-one selections produce an object or `null`, with
 conservatively nullable types even for required relations. Automatic paths such
-as `post.editor.name` retain their existing JOIN behavior and scalar
-nullability.
+as `editor.name` retain their existing JOIN behavior and scalar nullability.
 
 #### Query options
 
@@ -702,9 +705,13 @@ including on columns such as `id.asc`.
 
 ```ts
 await db.posts({ where: { state: "published", editorId: null } });
-db.users((user) => ({ name: user.name, written: user.posts.count() }), {
-  orderBy: [{ written: "desc" }, { id: "asc" }],
-});
+db.users(
+  ({ name, posts }) => ({
+    name,
+    written: posts.count(),
+  }),
+  { orderBy: [{ written: "desc" }, { id: "asc" }] },
+);
 ```
 
 Every key of a `where` object is a column of the source and must equal its
@@ -720,14 +727,17 @@ query is built.
 A query that is given options and no fields reads the source's own columns,
 computed fields included: `await db.users({ where: { active: true } })`. A CTE
 or a derived table reads the fields it was built with the same way,
-`await ranked({ where: (post) => post.position.atMost(3) })`.
+`await ranked({ where: ({ position }) => position.atMost(3) })`.
 
 A bare table is not such a query (`await db.users` reads nothing and is refused
 when awaited), and neither is a grouped source. Inside a shape, the tools carry
 the same columns as `row`, for "everything plus":
 
 ```ts
-db.posts((post, { row }) => ({ ...row, author: post.author.name }));
+db.posts(({ author }, { row }) => ({
+  ...row,
+  author: author.name,
+}));
 ```
 
 Every option accepts the listed value or a synchronous
@@ -747,20 +757,20 @@ also the callbacks' third argument, `(user, tools, selected) => …`.
 
 ```ts
 db.users(
-  (user) => ({
-    name: user.name,
-    views: user.posts.sum.views,
+  ({ name, posts }) => ({
+    name,
+    views: posts.sum.views,
   }),
-  { orderBy: (user, { selected }) => selected.views.descending.nullsLast },
+  { orderBy: (_, { selected }) => selected.views.descending.nullsLast },
 );
 
 db.posts(
-  (post, { sql, count }) => ({
-    month: sql<string>`to_char(${post.createdAt}, 'YYYY-MM')`,
+  ({ createdAt }, { sql, count }) => ({
+    month: sql<string>`to_char(${createdAt}, 'YYYY-MM')`,
     posts: count(),
   }),
   {
-    groupBy: (post, { selected }) => [selected.month],
+    groupBy: (_, { selected }) => [selected.month],
     orderBy: { month: "asc" },
   },
 );
@@ -779,11 +789,10 @@ is built for untyped code.
 window functions exist; filter on source columns there and on aggregates in
 `having`.
 
-The fields also reach a relation's own options
-(`user.posts(shape, { orderBy })`), reusable shapes, prepared queries, and
-options added later to a selected query
-(`feed({ orderBy: (post, { selected }) => … })`), where they are the selection
-the query already has.
+The fields also reach a relation's own options (`posts(shape, { orderBy })`),
+reusable shapes, prepared queries, and options added later to a selected query
+(`feed({ orderBy: (_, { selected }) => … })`), where they are the selection the
+query already has.
 
 `page()` accepts a selected field in `orderBy` under its usual rule: an
 expression over the root table's columns, next to the primary key; an aggregate
@@ -796,15 +805,15 @@ A projection holds fields only; a `$`-prefixed key in it is rejected.
 Each JOIN call in a projection creates a separate JOIN. Option callbacks run
 after the projection, so they can reuse its JOINs:
 
-- **Follow a path.** `post.author.name` uses the JOIN created by
-  `innerJoin(post.authorId)`.
+- **Follow a path.** `author.name` uses the JOIN created by
+  `innerJoin(authorId)`.
 - **Refer to a source.** Calling `innerJoin(source)` without an ON callback
   finds the source if the projection joined it once.
 - **Refer to a relation.** Use the same relation and JOIN kind as the
   projection, whether you used `join`, `innerJoin` or `leftJoin`.
 
 If you joined the same source or relation twice, specify the alias, for example
-`innerJoin(user.posts.as("first"))`. An ambiguous call fails.
+`innerJoin(posts.as("first"))`. An ambiguous call fails.
 
 A `crossJoin` of a relation is a JOIN of its own: a path through the relation
 still reads the row's own related row. Filters, ordering and grouping append
@@ -869,16 +878,16 @@ identify an earlier post:
 
 ```ts
 db.posts(
-  (post, { leftJoin }) => {
+  ({ id, title, authorId, author }, { leftJoin }) => {
     const previous = leftJoin(db.posts, (other) => [
-      other.authorId.is(post.authorId),
-      other.title.is(post.title),
-      other.id.below(post.id),
+      other.authorId.is(authorId),
+      other.title.is(title),
+      other.id.below(id),
     ]);
 
     return {
-      title: post.title,
-      author: post.author.name,
+      title,
+      author: author.name,
       previousId: previous.id,
     };
   },
@@ -893,10 +902,10 @@ captured by later JOIN callbacks. Repeated sources and self-JOINs get
 deterministic automatic aliases:
 
 ```ts
-db.users((user) => ({
-  name: user.name,
-  manager: user.manager.name,
-  director: user.manager.manager.name,
+db.users(({ name, manager }) => ({
+  name,
+  manager: manager.name,
+  director: manager.manager.name,
 }));
 ```
 
@@ -905,9 +914,9 @@ both joined names nullable. Explicit `.as(...)` names must be unique within a
 query. Ordinary scalar columns, arithmetic expressions and projected CTE fields
 do not carry FK provenance and cannot infer a JOIN target.
 
-`innerJoin(user.posts)` multiplies rows as an ordinary SQL JOIN;
-`posts: user.posts(...)` builds a nested array. Filtered relation builders
-remain callable for nested results; JOIN helpers accept unfiltered references.
+`innerJoin(posts)` multiplies rows as an ordinary SQL JOIN; `posts: posts(...)`
+builds a nested array. Filtered relation builders remain callable for nested
+results; JOIN helpers accept unfiltered references.
 
 Local helpers are valid during their own synchronous projection and option
 callbacks. Their handles belong to that query; duplicate explicit aliases and
@@ -916,15 +925,15 @@ foreign bindings are rejected.
 #### Reusable projections
 
 ```ts
-const userCard = db.users.shape((user) => ({
-  name: user.name,
-  posts: user.posts.count(),
+const userCard = db.users.shape(({ name, posts }) => ({
+  name,
+  posts: posts.count(),
 }));
 
-db.posts((post) => ({
-  title: post.title,
-  author: post.author(userCard),
-  editor: post.editor(userCard),
+db.posts(({ title, author, editor }) => ({
+  title,
+  author: author(userCard),
+  editor: editor(userCard),
 }));
 db.users.as("member")(userCard);
 ```
@@ -942,9 +951,9 @@ For example, define a projection on the offline registry, then use it on a
 connected database, an alias or the corresponding relation:
 
 ```ts
-const postCard = appSchema.posts.shape((post) => ({
-  title: post.title,
-  status: post.state.match({ draft: "Draft", published: "Published" }),
+const postCard = appSchema.posts.shape(({ title, state }) => ({
+  title,
+  status: state.match({ draft: "Draft", published: "Published" }),
 }));
 
 db.users(({ name, posts }) => ({
@@ -967,9 +976,9 @@ scopes.
 For a column declared with `oneOf("draft", "published")`:
 
 ```ts
-db.posts((post) => ({
-  status: post.state.match({ draft: "Draft", published: "Published" }),
-  visibleViews: post.state.match({ draft: 0n, published: post.views }),
+db.posts(({ state, views }) => ({
+  status: state.match({ draft: "Draft", published: "Published" }),
+  visibleViews: state.match({ draft: 0n, published: views }),
 }));
 ```
 
@@ -978,7 +987,7 @@ rejected.
 
 Branches accept scalar literals or compatible SQL expressions; expression
 branches must share a SQL storage type, and literal branches take it: next to
-`post.views` (a `bigint`) the literal `0` reads as `0n`, and the result is typed
+`views` (a `bigint`) the literal `0` reads as `0n`, and the result is typed
 `bigint`.
 
 Literals alone must share one type (`"Draft"` and `1` are a type error). Bigint,
@@ -1007,15 +1016,15 @@ holds the row. For example, count publications by author:
 
 ```ts
 db.posts(
-  (post, { count, sum }) => ({
-    author: post.author.name,
+  ({ author, views }, { count, sum }) => ({
+    author: author.name,
     publications: count(),
-    views: sum(post.views),
+    views: sum(views),
   }),
   {
-    where: (post) => post.state.is.published,
-    groupBy: (post, { selected }) => [selected.author],
-    having: (post, { selected }) => selected.publications.above(2),
+    where: ({ state }) => state.is.published,
+    groupBy: (_, { selected }) => [selected.author],
+    having: (_, { selected }) => selected.publications.above(2),
     orderBy: { publications: "desc" },
   },
 );
@@ -1030,8 +1039,8 @@ non-null typed expression; on a JSON value it also leaves out JSON `null`, which
 reads as `null` too. Select or reuse that returned expression:
 
 ```ts
-db.posts((post, { whereNotNull }) => ({
-  editorId: whereNotNull(post.editorId), // number, not number | null
+db.posts(({ editorId }, { whereNotNull }) => ({
+  editorId: whereNotNull(editorId), // number, not number | null
 }));
 ```
 
@@ -1041,31 +1050,35 @@ can be reused in ordinary functions and nested callbacks.
 
 #### Nested SELECTs and CTEs
 
-An arbitrary selected query in a result field also produces an array, in the
-same SQL statement. JavaScript closures express correlation:
+An arbitrary selected query in a result field also produces an array in the same
+SQL statement. Here `({ id: userId, name })` gives the user's ID a local name so
+the inner filter can match it against `authorId`:
 
 ```ts
 const ranked = db
-  .posts((post, { rowNumber }) => ({
-    authorId: post.authorId,
-    title: post.title,
+  .posts(({ authorId, title, views, id }, { rowNumber }) => ({
+    authorId,
+    title,
     position: rowNumber().over({
-      partitionBy: [post.authorId],
-      orderBy: [post.views.descending, post.id.ascending],
+      partitionBy: [authorId],
+      orderBy: [views.descending, id.ascending],
     }),
   }))
   .cte("ranked_posts");
 
-db.users((user) => ({
-  name: user.name,
+db.users(({ id: userId, name }) => ({
+  name,
   best: ranked(
-    (post) => ({
-      title: post.title,
-      position: post.position,
+    ({ title, position }) => ({
+      title,
+      position,
     }),
     {
-      where: (post) => [post.authorId.is(user.id), post.position.atMost(3)],
-      orderBy: (post) => post.position.ascending,
+      where: ({ authorId, position }) => [
+        authorId.is(userId),
+        position.atMost(3),
+      ],
+      orderBy: ({ position }) => position.ascending,
     },
   ),
 }));
@@ -1092,13 +1105,13 @@ asked for by an earlier call stays too; `forUpdate: false` adds none and takes
 none away:
 
 ```ts
-const published = db.posts({ where: (post) => post.state.is.published });
-const titles = published((post) => ({ title: post.title }));
-const recent = titles({ orderBy: (post) => post.id.descending, limit: 10 });
+const published = db.posts({ where: ({ state }) => state.is.published });
+const titles = published(({ title }) => ({ title }));
+const recent = titles({ orderBy: ({ id }) => id.descending, limit: 10 });
 ```
 
-Each branch is immutable. Callbacks receive the root source directly (`post`);
-local JOINs are accessed through their handles inside the callback.
+Each branch is immutable. Destructure fields from the same table in each
+callback, even if the previous callback didn't return them.
 
 After selecting fields you can still:
 
@@ -1119,8 +1132,8 @@ with `forUpdate`/`forShare` locks every row it selects (see
 
 An object selection containing exactly one scalar expression supports
 `.scalar()` and column `.in(query)` / `.notIn(query)`. For example,
-`db.posts((post) => ({ id: post.id }), { limit: 1 }).scalar()` is a typed
-nullable scalar subquery.
+`db.posts(({ id }) => ({ id }), { limit: 1 }).scalar()` is a typed nullable
+scalar subquery.
 
 `.in(query)` accepts a subquery over a nullable column of the same type; its
 NULLs never match, and, as in SQL, `.notIn(query)` matches no row when the
@@ -1164,17 +1177,21 @@ also work in RETURNING, prepared queries and derived tables.
 ### Follow relations directly
 
 ```ts
-db.posts((post) => ({
-  title: post.title,
-  author: post.author.name,
-  editor: post.editor.name, // string | null
+db.posts(({ title, authorId, author, editor }) => ({
+  title,
+  authorId,
+  author: author.name,
+  editor: editor.name, // string | null
 }));
 ```
 
+`authorId` reads the key stored on the post. Destructuring `author` adds no JOIN
+by itself. Reading `author.name` adds a JOIN to `users`.
+
 For a longer path, declare a `country` relation on `users` and select
-`post.author.country.name`. Each step adds a JOIN automatically. Required
-forward FKs use INNER; nullable FKs and reverse one-to-one relations use LEFT,
-including optional ancestors.
+`author.country.name`. Each step adds a JOIN automatically. Required forward FKs
+use INNER; nullable FKs and reverse one-to-one relations use LEFT, including
+optional ancestors.
 
 The same path is reused across SELECT, WHERE, ORDER BY, GROUP BY and HAVING, and
 can reuse an existing explicit relation JOIN. Each query branch remains
@@ -1184,16 +1201,16 @@ reference columns of their declared table aliases.
 To-many relations expose collection operations instead of scalar fields:
 
 ```ts
-db.users((user) => ({
-  name: user.name,
-  posts: user.posts(
-    (post) => ({
-      title: post.title,
-      editor: post.editor((editor) => ({ name: editor.name })),
+db.users(({ name, posts }) => ({
+  name,
+  posts: posts(
+    ({ title, editor }) => ({
+      title,
+      editor: editor(({ name }) => ({ name })),
     }),
     {
-      where: (post) => post.views.above(0n),
-      orderBy: (post) => post.createdAt.descending,
+      where: ({ views }) => views.above(0n),
+      orderBy: ({ createdAt }) => createdAt.descending,
       limit: 3,
     },
   ),
@@ -1252,7 +1269,7 @@ relation to read multiple fields through the same join:
 ```ts
 const reviews = db.posts(({ authorId, editor }) => {
   const reviewer = editor({
-    where: (user) => [user.active.is(true), user.id.isNot(authorId)],
+    where: ({ active, id }) => [active.is(true), id.isNot(authorId)],
   });
 
   return {
@@ -1279,26 +1296,17 @@ filtered relation are independent.
 ### Filter related rows
 
 ```ts
-db.users(
-  (user) => ({
-    name: user.name,
-  }),
-  { where: (user) => user.posts.some((post) => post.views.above(0n)) },
-);
+db.users(({ name }) => ({ name }), {
+  where: ({ posts }) => posts.some(({ views }) => views.above(0n)),
+});
 
-db.users(
-  (user) => ({
-    name: user.name,
-  }),
-  { where: (user) => user.posts.none((post) => post.title.is("Untitled")) },
-);
+db.users(({ name }) => ({ name }), {
+  where: ({ posts }) => posts.none(({ title }) => title.is("Untitled")),
+});
 
-db.users(
-  (user) => ({
-    name: user.name,
-  }),
-  { where: (user) => user.posts.every((post) => post.editorId.isNot(null)) },
-);
+db.users(({ name }) => ({ name }), {
+  where: ({ posts }) => posts.every(({ editorId }) => editorId.isNot(null)),
+});
 ```
 
 | Filter  | Which users qualify?                                            | User with no posts |
@@ -1324,16 +1332,16 @@ Suppose a search form has two optional fields: a title and a minimum view count.
 An empty title should leave the search open, but **zero is a valid minimum**.
 
 ```ts
-const searchPosts = (title?: string, minViews?: number) =>
+const searchPosts = (term?: string, minViews?: number) =>
   db.posts(
     ({ title, views }) => ({
       title,
       views,
     }),
     {
-      where: (post, { when }) => [
-        title && post.title.ilike(`%${title}%`),
-        when(minViews, (n) => post.views.atLeast(n)),
+      where: ({ title, views }, { when }) => [
+        term && title.ilike(`%${term}%`),
+        when(minViews, (n) => views.atLeast(n)),
       ],
     },
   );
@@ -1347,7 +1355,7 @@ const searchPosts = (title?: string, minViews?: number) =>
 | `searchPosts("", 0)`     | Only the view count matters. It must be at least zero.          |
 | `searchPosts()`          | No filter. All posts qualify.                                   |
 
-**Use a guard** like `title && …` when an empty value should skip the filter.
+**Use a guard** like `term && …` when an empty value should skip the filter.
 Condition lists ignore false, empty strings, zero (including bigint zero),
 `null` and `undefined`.
 
@@ -1363,11 +1371,8 @@ or at least 100 views:
 
 ```ts
 const featured = db.posts({
-  where: (post, { and, or }) =>
-    and(
-      post.state.is.published,
-      or(post.editorId.isNot(null), post.views.atLeast(100)),
-    ),
+  where: ({ state, editorId, views }, { and, or }) =>
+    and(state.is.published, or(editorId.isNot(null), views.atLeast(100))),
 });
 ```
 
@@ -1387,8 +1392,8 @@ An empty AND group matches every row. An empty OR group matches none.
 TypeScript knows every returned editor ID is a number.
 
 ```ts
-const edited = db.posts((post, { whereNotNull }) => ({
-  editorId: whereNotNull(post.editorId),
+const edited = db.posts(({ editorId }, { whereNotNull }) => ({
+  editorId: whereNotNull(editorId),
 }));
 ```
 
@@ -1400,7 +1405,7 @@ Declare the result as boolean so Symmetria can use it as a condition:
 ```ts
 const pattern = "^SQL";
 const matching = db.posts({
-  where: (post, { sql }) => sql<boolean>`${post.title} ~* ${pattern}`,
+  where: ({ title }, { sql }) => sql<boolean>`${title} ~* ${pattern}`,
 });
 ```
 

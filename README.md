@@ -56,19 +56,22 @@ const db = schema({ users, posts });
 
 `posts: many` names the reverse relationship. `author: one(users.posts)`
 connects the two directions with one foreign key: `posts.author_id` points to
-`users.id`. Read that key as `post.authorId` in TypeScript. Follow `post.author`
-to the writer, or `user.posts` back to the posts they wrote.
+`users.id`. From a post, read `authorId` for the key or `author.name` for the
+writer's name. From a user, call `posts(...)` to follow the link back.
 
-Read up to twenty users and up to three published posts **per user**:
+**Destructure what you need, return what you want.** The first callback argument
+gives you the table's columns and relations. Here `({ name, posts })` takes both
+from `users`, and `({ title, views })` takes two fields from each post. The
+query reads up to twenty users and three published posts **per user**:
 
 ```ts
 const authors = db.users(
-  (user) => ({
-    name: user.name,
-    posts: user.posts(
-      (post) => ({
-        title: post.title,
-        views: post.views,
+  ({ name, posts }) => ({
+    name,
+    posts: posts(
+      ({ title, views }) => ({
+        title,
+        views,
       }),
       {
         where: { published: true },
@@ -95,9 +98,9 @@ posts, you get:
 ];
 ```
 
-`user.posts(...)` finds posts whose `author_id` matches the current user's `id`.
-The filter removes Ada's draft and keeps Grace in the result. TypeScript infers
-the nested array, including `views: bigint`.
+`posts(...)` finds posts whose `author_id` matches the current user's `id`. The
+filter removes Ada's draft and keeps Grace in the result. TypeScript infers the
+nested array, including `views: bigint`.
 
 ## Why Symmetria
 
@@ -120,20 +123,32 @@ without installing anything. The
 walks through the generated SQL for a join.
 
 For a local project, use **PostgreSQL 14+** and **Node.js 24.11+ or Bun
-1.4.4+**. Run these commands in an ESM project:
+1.4.4+**. In an ESM project, install the runtime, PostgreSQL driver and Kit with
+**npm**:
 
 ```sh
 npm install symmetria pg
 npm install -D symmetria-kit
 ```
 
-With Bun, run `bun add symmetria pg` and `bun add -d symmetria-kit`. Substitute
-`bunx --bun` for `npx` below. The generated connection uses `pg` on both
-runtimes. To use Bun's native pool, change its import to `symmetria/bun`.
+Or with **Bun**:
 
-Set `DATABASE_URL` in your shell or `.env`, for example
-`postgres://postgres:postgres@localhost:5432/my_app`. Choose the path that
-matches your database: [empty](#new-database) or
+```sh
+bun add symmetria pg
+bun add -d symmetria-kit
+```
+
+With Bun, use `bunx --bun` in place of `npx` below. The generated connection
+uses `pg` on both runtimes. To use Bun's native pool, change the driver import
+to `symmetria/bun`.
+
+Set `DATABASE_URL` in `.env` or export it in your shell:
+
+```sh
+export DATABASE_URL=postgres://postgres:postgres@localhost:5432/my_app
+```
+
+Choose the path that matches your database: [empty](#new-database) or
 [already has tables](#existing-database).
 
 ### New database
@@ -176,8 +191,8 @@ const posts = table({
   title: text,
   published: bool.default(false),
   views: bigint.default(0n),
-}).indexes((post) => ({
-  latest: index(post.authorId, post.published, post.id.descending),
+}).indexes(({ authorId, published, id }) => ({
+  latest: index(authorId, published, id.descending),
 }));
 
 export const appSchema = schema({ users, posts });
@@ -268,10 +283,10 @@ connection.
 
 ```ts
 const feed = db.posts(
-  (post) => ({
-    title: post.title,
-    authorId: post.authorId,
-    authorName: post.author.name,
+  ({ title, authorId, author }) => ({
+    title,
+    authorId,
+    authorName: author.name,
   }),
   {
     where: { published: true },
@@ -283,9 +298,9 @@ const feed = db.posts(
 console.log(feed.toSQL());
 ```
 
-`post.authorId` reads `posts.author_id` directly. Only `post.author.name` needs
-the `INNER JOIN` on `posts.author_id = users.id`. Remove the `authorName` line
-and compare the SQL. The join disappears, but you still get `authorId`.
+`authorId` reads `posts.author_id` directly. Reading `author.name` adds an
+`INNER JOIN` on `posts.author_id = users.id`. Remove the `authorName` line and
+compare the SQL. Even with `author` in the argument list, the join disappears.
 
 Put a filter on the relation when you want to hide a field but keep the post.
 For example, show a byline only for authors with a published post:
@@ -294,7 +309,7 @@ For example, show a byline only for authors with a published post:
 const bylines = db.posts(({ title, author }) => ({
   title,
   byline: author({
-    where: (user) => user.posts.some((post) => post.published.is(true)),
+    where: ({ posts }) => posts.some(({ published }) => published.is(true)),
   }).name,
 }));
 ```
