@@ -1,3 +1,5 @@
+import { repo } from "../content";
+
 export type Measurement = {
   library: string;
   name: string;
@@ -36,6 +38,8 @@ export function benchmarkChart(
   const max = Math.max(...ordered.map(value));
   const symmetria = ordered.find((row) => row.library === "symmetria")!;
   const rows = ordered.map((row) => {
+    // Both Prisma strategies, raw SQL plans and Symmetria modes share adapters.
+    const adapter = row.library.split("-")[0];
     const passes = throughput ? row.concurrentPasses : row.p50PassesMs;
     const sql = row.statements;
     const note =
@@ -48,7 +52,9 @@ export function benchmarkChart(
         <span class="bench-track" aria-hidden="true"><i style="width:${(value(row) / max) * 100}%"></i></span>
         <span class="bench-value">${format(value(row))} <small>${unit}</small></span>
       </summary>
-      <div class="bench-runs">${passes.map((pass, i) => `<span>Run ${i + 1}<b>${format(pass)} ${unit}</b></span>`).join("")}${note}</div>
+      <div class="bench-runs">${passes.map((pass, i) => `<span>Run ${i + 1}<b>${format(pass)} ${unit}</b></span>`).join("")}${note}
+        <a href="${repo}/blob/main/benchmarks/src/adapters/${adapter}.ts" aria-label="View ${row.name} benchmark code">View code ↗</a>
+      </div>
     </details>`;
   });
   const work = build ? "build" : batch ? "batch" : "operation";

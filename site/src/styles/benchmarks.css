@@ -22,15 +22,17 @@
 .bench-controls button,
 .bench-highlight,
 .bench-axis,
-.benchmark figcaption,
-.benchmark figcaption :is(span, a) {
+.bench-views,
+.bench-views :is(button, a),
+.benchmark > figcaption,
+.benchmark > figcaption :is(span, a) {
   display: flex;
   align-items: center;
   gap: 7px;
 }
 .bench-controls,
 .bench-axis,
-.benchmark figcaption {
+.benchmark > figcaption {
   justify-content: space-between;
 }
 .bench-controls label {
@@ -115,6 +117,64 @@
   color: var(--text);
   text-wrap: balance;
   line-height: 1.6;
+}
+.bench-examples {
+  border-bottom: 1px solid var(--line);
+}
+.bench-views {
+  padding: 8px var(--inset);
+  font-size: 13px;
+  font-weight: 510;
+  color: var(--dim);
+}
+.bench-views > span {
+  margin-right: 4px;
+}
+.bench-views button {
+  height: 34px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--ink);
+}
+.bench-views button:hover {
+  background: var(--raised);
+}
+.bench-views [aria-expanded="true"] {
+  background: var(--active);
+  color: var(--accent);
+}
+.bench-views .examples {
+  color: var(--blue);
+}
+.bench-views .down {
+  width: 13px;
+  color: var(--dim);
+}
+.bench-views [aria-expanded="true"] .down {
+  transform: rotate(180deg);
+}
+.bench-views a {
+  margin-left: auto;
+  gap: 4px;
+  text-decoration: none;
+}
+.bench-views .external {
+  width: 14px;
+}
+#bench-code {
+  padding: 4px var(--inset) 16px;
+}
+#bench-code .snippet {
+  margin: 0;
+  box-shadow: none;
+}
+#bench-code .snippet > pre {
+  max-height: min(46vh, 380px);
+}
+#bench-code p {
+  margin: 10px 0 0;
+  color: var(--dim);
+  font-size: 13px;
 }
 .bench-plot {
   padding: 18px calc(var(--inset) - 10px);
@@ -235,19 +295,24 @@
   color: var(--ink);
   font: 500 12px var(--mono);
 }
-.benchmark figcaption {
+.bench-runs a {
+  align-self: center;
+  font-weight: 520;
+  text-decoration: none;
+}
+.benchmark > figcaption {
   border-top: 1px solid var(--line);
   color: var(--dim);
   padding: 14px var(--inset);
   font-size: 12.5px;
   flex-wrap: wrap;
 }
-.benchmark figcaption a {
+.benchmark > figcaption a {
   gap: 4px;
   font-weight: 530;
   text-decoration: none;
 }
-.benchmark figcaption .external {
+.benchmark > figcaption .external {
   width: 14px;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -262,6 +327,16 @@
   }
 }
 @container (max-width: 545px) {
+  .bench-views > span {
+    display: none;
+  }
+  .bench-views,
+  .bench-views :is(button, a) {
+    gap: 4px;
+  }
+  .bench-views button {
+    padding: 0 5px;
+  }
   .bench-controls {
     align-items: stretch;
     flex-direction: column;
@@ -312,5 +387,21 @@
   }
   .bench-track i {
     height: 7px;
+  }
+}
+@container (max-width: 360px) {
+  .bench-views button .icon:not(.down) {
+    display: none;
+  }
+  #bench-code .params {
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+  #bench-code .params pre {
+    grid-area: 2 / 1 / 3 / -1;
+    padding: 0;
+  }
+  #bench-code .params .copy-button {
+    grid-area: 1 / 2;
   }
 }

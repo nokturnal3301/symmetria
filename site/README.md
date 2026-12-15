@@ -88,9 +88,12 @@ The homepage's **Kit** and **Benchmarks** links lead to the matching sections.
 The [benchmark chart](http://127.0.0.1:4390/#performance) and the homepage
 timing use the same [published report](../benchmarks/report/summary.json). The
 site replaces the README's static chart and table at build time. Switch between
-**Time** and **Throughput** and expand a bar to see individual runs. **Insert
-500 posts** measures whole batches. **Build SQL** only measures time because it
-runs locally without PostgreSQL.
+**Time** and **Throughput** and expand a bar to see individual runs and the
+library's benchmark code. Open **TypeScript** or **SQL** and switch between
+**Nested read · cursor** and **Nested read · skip 1,900**. They read the same
+users on this dataset, but only the cursor query filters by ID. **Insert 500
+posts** measures whole batches. **Build SQL** only measures time because it runs
+locally without PostgreSQL.
 
 Move the pointer over Drift to tilt the loop and pull nearby particles along.
 Click or tap the loop to push them away. Repeated taps add to the current
