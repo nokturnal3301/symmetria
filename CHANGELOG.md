@@ -6,10 +6,24 @@ crossing a major version, read its upgrade notes before updating.
 
 | Release line | Start here                                                            |
 | ------------ | --------------------------------------------------------------------- |
-| 4.x          | [4.1.0 highlights](#410--2026-12-13) · [Upgrading to 4.0](#upgrading) |
+| 4.x          | [4.2.0 highlights](#420--2026-12-15) · [Upgrading to 4.0](#upgrading) |
 | 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)      |
 | 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                 |
 | 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)         |
+
+## 4.2.0 — 2026-12-15
+
+- [Filter a related field](docs/reference.md#filtered-to-one-fields) with
+  `editor({ where: { active: true } }).name`. The post stays in the result even
+  if the editor is missing or inactive. TypeScript infers `string | null`.
+  Reading several fields from the same filtered relation uses one `LEFT JOIN`.
+- The [query guide](docs/guide.md#query-conventions) shows when to use a direct
+  path, a nested result or an explicit join. The
+  [Kit walkthrough](packages/kit/README.md) covers the schema browser and query
+  inspector.
+- [Interactive PostgreSQL benchmarks](https://nokturnal3301.github.io/symmetria/#performance)
+  compare typical times and throughput across ten scenarios. Expand a result to
+  see the individual runs.
 
 ## 4.1.0 — 2026-12-13
 
