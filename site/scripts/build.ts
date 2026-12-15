@@ -3,14 +3,15 @@ import { dirname, posix } from "node:path";
 import { build } from "esbuild";
 import { Marked } from "marked";
 import GithubSlugger from "github-slugger";
-import { compiler } from "./bundle";
-import { compileQuery } from "./compile-query";
-import { samples, schema } from "./samples";
-import { schemaContent, schemaScript } from "../packages/kit/src/graph/html";
-import { schemaGraph } from "../packages/kit/src/graph/mermaid";
-import { appSchema } from "../examples/schema";
-import { layout, pages, playground, repo, snippet } from "./layout";
-import { escape } from "./syntax";
+import { compiler } from "../bundle";
+import { schemaContent, schemaScript } from "../../packages/kit/src/graph/html";
+import { schemaGraph } from "../../packages/kit/src/graph/mermaid";
+import { appSchema } from "../../examples/schema";
+import { layout } from "../src/layout";
+import { pages, repo } from "../src/content";
+import { playground } from "../src/components/editor";
+import { inlineCode, snippet } from "../src/components/snippet";
+import { escape } from "../src/playground/syntax";
 
 const text = (html: string) =>
   html
@@ -23,13 +24,11 @@ const text = (html: string) =>
 const search: { title: string; url: string; body: string }[] = [];
 const write = (name: string, body: string) => Bun.write(`dist/${name}`, body);
 
-process.chdir(import.meta.dir);
+process.chdir(dirname(import.meta.dir));
 await rm("dist", { recursive: true, force: true });
 await mkdir("dist");
 await cp("../docs/assets", "dist/assets", { recursive: true });
-await cp("style.css", "dist/style.css");
-await cp("motion.html", "dist/motion.html");
-await cp("mark.svg", "dist/mark.svg");
+await cp("public", "dist", { recursive: true });
 for (const name of ["geist", "geist-mono"]) {
   const dir = `node_modules/@fontsource-variable/${name}`;
   await cp(
@@ -39,18 +38,14 @@ for (const name of ["geist", "geist-mono"]) {
   await cp(`${dir}/LICENSE`, `dist/${name}-LICENSE.txt`);
 }
 await build({
-  entryPoints: [
-    "playground.ts",
-    "ui.ts",
-    "theme.ts",
-    "sculpture.ts",
-    "motion.ts",
-  ],
-  define: {
-    GLYPH_ROWS: JSON.stringify(
-      samples.map(({ code }) => [code, compileQuery(schema + code).sql]),
-    ),
+  entryPoints: {
+    playground: "src/playground/playground.ts",
+    ui: "src/client/ui.ts",
+    theme: "src/client/theme.ts",
+    sculpture: "src/motion/index.ts",
+    style: "src/styles/style.css",
   },
+  external: ["*.woff2"],
   bundle: true,
   format: "esm",
   outdir: "dist",
@@ -73,6 +68,9 @@ for (const [id, title, path] of pages) {
     renderer: {
       code({ text, lang }) {
         return snippet(text, lang);
+      },
+      codespan({ text }) {
+        return inlineCode(text);
       },
       heading({ tokens, depth }) {
         const inner = this.parser.parseInline(tokens);

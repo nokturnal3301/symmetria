@@ -1,0 +1,10 @@
+@import "./base.css";
+@import "./navigation.css";
+@import "./home.css";
+@import "./syntax.css";
+@import "./editor.css";
+@import "./trace.css";
+@import "./docs.css";
+@import "./search.css";
+@import "./schema.css";
+@import "./responsive.css";

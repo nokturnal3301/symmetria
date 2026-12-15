@@ -27,16 +27,33 @@ repository's PostgreSQL compiler; it strips TypeScript types and displays SQL
 and parameters without connecting to a database.
 
 Press `/` to search the guides. Examples are highlighted at build time and can
-be wrapped or copied without their line numbers.
+be wrapped or copied without their line numbers. On the home page, hover over an
+example or use the **Query trace** arrows to see how its TypeScript maps to SQL.
+The walkthrough hides when you edit the example. Small changes in the resulting
+SQL or parameter values light up briefly. Reset restores the walkthrough.
 
-Move the pointer over Drift to tilt the loop, or click it to scatter the
-particles. Successful query previews send a light pulse around the loop. The
-animation pauses off screen and respects reduced motion. Browsers without WebGL
-2 show the static SVG.
+Hover over a PostgreSQL placeholder like `$2` to see its value in Parameters, or
+hover over the value to locate it in SQL. Click or tap to pin the pair. Press
+Escape or click again to release it. The copy button beside Parameters copies
+the original JSON array.
 
-Open `motion.html` directly to compare the separate motion studies. Use the
-arrow keys to switch studies and click the ribbon to trigger each effect. Glyph
-uses the playground examples and their SQL, compiled at build time.
+Move the pointer over Drift to tilt the loop and pull nearby particles along.
+Click or tap the loop to push them away. Repeated taps add to the current
+motion. Successful query previews send a light pulse around the loop. Drift
+pauses off screen and respects reduced motion. Browsers without WebGL 2 show the
+static SVG.
+
+## Source layout
+
+- `scripts/` builds the static site and serves the local preview.
+- `src/content.ts` lists the guides and their Markdown sources. `src/layout.ts`
+  assembles pages from `src/components/`.
+- `src/client/` handles navigation, search, reading controls and themes.
+- `src/playground/` contains the examples, editor, SQL display and query traces.
+- `src/motion/` renders Drift and its SVG fallback.
+- `src/styles/style.css` imports the stylesheets by feature.
+- `public/` contains files copied as-is.
+- `bundle/` builds the same offline compiler for the site and VS Code extension.
 
 `bun run --cwd site build` creates a static `site/dist/` directory. Serve it
 over HTTP at any path. The site reads the Markdown guides at build time. For

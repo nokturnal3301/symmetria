@@ -1,5 +1,5 @@
 import { transform } from "sucrase";
-import * as symmetria from "../packages/runtime/src";
+import * as symmetria from "../../packages/runtime/src";
 
 // Called with the built-in example at build time, and only inside the
 // disposable worker for edits made in the browser or VS Code.

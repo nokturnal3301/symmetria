@@ -1,5 +1,10 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": { "lib": ["ESNext", "DOM"] },
-  "include": ["*.ts", "../vscode/build.ts"]
+  "include": [
+    "src/**/*.ts",
+    "bundle/**/*.ts",
+    "scripts/**/*.ts",
+    "../vscode/build.ts"
+  ]
 }

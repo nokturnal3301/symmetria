@@ -27,10 +27,13 @@ export const ribbon = () => {
     <linearGradient id="front" gradientUnits="userSpaceOnUse" x1="-243" x2="243">
       <stop stop-color="#7196ff"/><stop offset=".2" stop-color="#91d0ff"/><stop offset=".48" stop-color="#a099ff"/><stop offset=".75" stop-color="#ae8bff"/><stop offset="1" stop-color="#a07df9"/>
     </linearGradient>
+    <mask id="crossing">
+      <rect x="-300" y="-200" width="600" height="400" fill="white"/>
+      <path fill="black" d="M-87 -136 Q-5 -40 92 51 L92 126 Q-12 30 -87 -55 Z"/>
+    </mask>
   </defs>
   <g transform="rotate(-14)">
-    <g stroke="url(#back)">${lines("back")}</g>
-    <path fill="var(--bg)" d="M-87 -136 Q-5 -40 92 51 L92 126 Q-12 30 -87 -55 Z"/>
+    <g stroke="url(#back)" mask="url(#crossing)">${lines("back")}</g>
     <g stroke="url(#front)">${lines("front")}</g>
   </g>
 </svg>`;

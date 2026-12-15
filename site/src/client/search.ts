@@ -1,0 +1,112 @@
+const dialog = document.querySelector("dialog")!;
+const field = dialog.querySelector("input")!;
+dialog.querySelector("button")!.onclick = () => dialog.close();
+const results = document.getElementById("results")!;
+type Section = { title: string; url: string; body: string };
+let sections: Section[] = [];
+const shortcuts = [
+  "index.html#get-started",
+  "guide.html#core-concepts",
+  "reference.html#api-reference",
+  "index.html#performance",
+];
+
+function emphasize(parent: HTMLElement, text: string, term: string) {
+  const at = term ? text.toLowerCase().indexOf(term) : -1;
+  if (at < 0) {
+    parent.textContent = text;
+    return;
+  }
+  const mark = document.createElement("mark");
+  mark.textContent = text.slice(at, at + term.length);
+  parent.append(text.slice(0, at), mark, text.slice(at + term.length));
+}
+
+const render = () => {
+  const query = field.value.trim().toLowerCase();
+  const terms = query.split(/\s+/);
+  results.replaceChildren();
+  const hits = query
+    ? sections.filter((s) =>
+        terms.every((t) => `${s.title} ${s.body}`.toLowerCase().includes(t)),
+      )
+    : shortcuts.flatMap((url) => sections.filter((s) => s.url === url));
+  hits.sort(
+    (a, b) =>
+      Number(b.title.toLowerCase().includes(query)) -
+      Number(a.title.toLowerCase().includes(query)),
+  );
+  for (const hit of hits.slice(0, 20)) {
+    const link = document.createElement("a");
+    const here = `${document.body.className}.html`;
+    link.href = hit.url.startsWith(`${here}#`)
+      ? hit.url.slice(here.length)
+      : hit.url;
+    emphasize(link, hit.title, terms[0]!);
+    link.onclick = () => dialog.close();
+    const detail = document.createElement("small");
+    const start = Math.max(0, hit.body.toLowerCase().indexOf(terms[0]!) - 50);
+    if (query) {
+      const excerpt = hit.body.slice(start, start + 155);
+      emphasize(
+        detail,
+        (start ? "…" : "") +
+          excerpt +
+          (start + 155 < hit.body.length ? "…" : ""),
+        terms[0]!,
+      );
+      link.append(detail);
+    }
+    results.append(link);
+  }
+  if (!hits.length) results.textContent = "No matching sections.";
+  results.scrollTop = 0;
+};
+const openSearch = async () => {
+  dialog.showModal();
+  field.select();
+  if (!sections.length) {
+    try {
+      const response = await fetch("search.json");
+      if (!response.ok) throw new Error();
+      sections = await response.json();
+    } catch {
+      results.textContent = "Search index unavailable.";
+      return;
+    }
+  }
+  render();
+};
+document.getElementById("search")!.onclick = openSearch;
+field.oninput = render;
+field.onkeydown = (e) => {
+  if (e.key === "Enter") results.querySelector("a")?.click();
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    results.querySelector("a")?.focus();
+  }
+};
+results.onkeydown = (e) => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();
+  const link = e.target as HTMLAnchorElement;
+  const next =
+    e.key === "ArrowDown"
+      ? link.nextElementSibling
+      : link.previousElementSibling;
+  ((next as HTMLElement | null) ?? field).focus();
+};
+document.addEventListener("keydown", (e) => {
+  if (
+    (e.key === "/" || ((e.metaKey || e.ctrlKey) && e.key === "k")) &&
+    !dialog.open &&
+    !(e.target as HTMLElement).isContentEditable &&
+    !(e.target instanceof HTMLInputElement)
+  ) {
+    e.preventDefault();
+    void openSearch();
+  }
+});
+dialog.onclick = (e) => {
+  if (e.target === dialog) dialog.close();
+};

@@ -1,0 +1,298 @@
+/* The cover sits directly on the page, on the same grid as the live query. */
+.landing {
+  position: relative;
+  padding-bottom: 76px;
+}
+.index #content {
+  overflow: clip;
+}
+.landing:before {
+  content: "";
+  position: absolute;
+  inset: -10% -25% 28% 22%;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 34% 49% at 62% 37%, #7543ea1c, transparent),
+    radial-gradient(ellipse 32% 49% at 41% 57%, #1960d819, transparent);
+}
+[data-theme="light"] .landing:before {
+  inset: 0 calc(50% - 50vw);
+  background:
+    radial-gradient(ellipse 55% 44% at 83% 29%, #e8e6ffb8, transparent),
+    radial-gradient(ellipse 56% 52% at 27% 61%, #e2f2ff, transparent),
+    linear-gradient(165deg, #fff 14%, #f1f5ff 58%, var(--bg) 93%);
+}
+.hero {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  padding-block: 16px 10px;
+}
+.intro {
+  position: relative;
+  z-index: 1;
+  padding-block: 35px;
+}
+.name {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+.name h1 {
+  font-size: clamp(54px, 6.9vw, 98px);
+  line-height: 1.06;
+  letter-spacing: -0.065em;
+  font-weight: 570;
+  margin-left: -0.045em;
+  background: linear-gradient(163deg, #fff 20%, #f2f3ff 50%, #b4b9e6 105%);
+  color: transparent;
+  background-clip: text;
+  padding: 0 0.04em 0.12em;
+  margin-bottom: -0.12em;
+}
+[data-theme="light"] .name h1 {
+  background-image: linear-gradient(
+    112deg,
+    #0a1435 12%,
+    #162661 45%,
+    #3849c4 76%,
+    #7246de
+  );
+}
+[data-theme="light"] .name a {
+  background: #f1efff;
+  border-color: #dcd6ff;
+}
+.name a {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font: 500 12px / 1.7 var(--mono);
+  border-radius: 20px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  padding: 1px 5px 1px 9px;
+  text-decoration: none;
+  margin-top: 1.45em;
+}
+.name .right {
+  width: 12px;
+  height: 12px;
+}
+.name a:hover {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.intro p {
+  font-size: clamp(17px, 1.47vw, 20px);
+  line-height: 1.55;
+  max-width: 510px;
+  color: color-mix(in srgb, var(--text) 68%, var(--dim));
+  margin: 22px 0 32px;
+  letter-spacing: -0.018em;
+  text-wrap: balance;
+}
+.intro strong {
+  font-weight: 510;
+  color: var(--ink);
+}
+[data-theme="light"] .intro p {
+  color: #43516e;
+}
+[data-theme="light"] .intro strong {
+  color: #1c3678;
+  font-weight: 575;
+}
+.actions {
+  display: flex;
+  gap: 12px;
+}
+.install {
+  background: color-mix(in srgb, var(--panel) 70%, transparent);
+  border: 1px solid var(--edge);
+  padding: 0 5px 0 14px;
+  font-size: 13px;
+  color: var(--text);
+  gap: 4px;
+}
+.install label {
+  display: flex;
+  position: relative;
+  align-items: center;
+  gap: 9px;
+  height: 100%;
+  white-space: nowrap;
+}
+.install select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.install:has(select:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.install .down {
+  width: 13px;
+  color: var(--dim);
+}
+.install .terminal {
+  color: var(--dim);
+}
+.install .copy-button {
+  margin-left: 3px;
+}
+[data-theme="light"] .install {
+  background: #ffffffed;
+  box-shadow:
+    0 2px 4px #1d316309,
+    0 6px 18px -6px #405ba91a;
+}
+[data-theme="light"] .install .terminal {
+  color: var(--accent);
+}
+.art {
+  position: relative;
+  aspect-ratio: 3 / 2;
+  min-width: 0;
+  margin-inline: -6% -5%;
+  isolation: isolate;
+}
+.art canvas,
+#effect {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+#effect {
+  cursor: crosshair;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+#effect:disabled {
+  opacity: 1;
+  cursor: auto;
+}
+.art:not(.ready) button,
+.art.ready svg {
+  visibility: hidden;
+}
+.art:before {
+  content: "";
+  position: absolute;
+  inset: -4% -24%;
+  pointer-events: none;
+  background:
+    radial-gradient(circle, var(--edge) 0.85px, transparent 1px) center / 20px
+    20px;
+  opacity: 0.65;
+  mask-image: radial-gradient(ellipse, #000 16%, transparent 71%);
+}
+[data-theme="light"] .art {
+  background:
+    radial-gradient(ellipse 33% 40% at 33% 62%, #78cdff55, transparent),
+    radial-gradient(ellipse 33% 39% at 70% 43%, #b197ff55, transparent);
+}
+[data-theme="light"] .art:before {
+  --edge: #96a9e0;
+  opacity: 0.62;
+}
+[data-theme="light"] .motion {
+  background: #ffffffbf;
+  border-color: var(--edge);
+}
+.orbits {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform: rotate(-14deg);
+}
+.orbits i {
+  position: absolute;
+  inset: 22% -2%;
+  border: 1px solid color-mix(in srgb, var(--accent) 19%, transparent);
+  border-radius: 50%;
+  transform: rotate(-6deg);
+  mask-image: linear-gradient(65deg, #000 5%, #0001 41%, #0009 80%, #000);
+}
+.orbits i + i {
+  inset: 26% -2%;
+  transform: rotate(19deg);
+  border-color: color-mix(in srgb, var(--blue) 17%, transparent);
+}
+.orbits i:before,
+.orbits i:after {
+  content: "";
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  background: var(--accent);
+  border-radius: 50%;
+  top: calc(50% - 2.5px);
+  box-shadow: 0 0 12px 2px var(--accent);
+}
+.orbits i:before {
+  left: -3px;
+}
+.orbits i:after {
+  right: -3px;
+}
+.orbits i + i:before,
+.orbits i + i:after {
+  background: var(--blue);
+  box-shadow: 0 0 10px 1px var(--blue);
+}
+@media (forced-colors: active) {
+  .name h1 {
+    color: CanvasText;
+  }
+}
+.motion {
+  position: absolute;
+  color: var(--dim);
+  display: grid;
+  place-items: center;
+  bottom: 8%;
+  right: 5%;
+  border: 1px solid var(--line);
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+}
+.motion:before {
+  content: "";
+  width: 5px;
+  height: 11px;
+  border-inline: 2px solid;
+  opacity: 0.65;
+}
+.art:is(:hover, :focus-within) .motion:before {
+  opacity: 1;
+}
+.motion.paused:before {
+  width: 0;
+  height: 0;
+  border: 6px solid transparent;
+  border-left: 9px solid;
+  transform: translateX(4px);
+}
+.motion:hover {
+  color: var(--ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  .motion {
+    display: none;
+  }
+}
+.art svg {
+  display: block;
+  width: 100%;
+}
+[data-theme="light"] .art svg {
+  filter: saturate(2.1) brightness(0.82);
+}

@@ -1,6 +1,7 @@
 import { build } from "esbuild";
 import { resolve } from "node:path";
 
+// Shared by the site build and the VS Code extension.
 export const compiler = async () => {
   const shim = resolve(import.meta.dir, "browser.ts");
   const modules = [

@@ -1,0 +1,350 @@
+@media (max-width: 1220px) {
+  .schema main {
+    grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+  }
+}
+@media (max-width: 1100px) {
+  aside {
+    display: none;
+  }
+  .shell {
+    grid-template-columns: 199px minmax(0, 1fr);
+  }
+  .contents {
+    display: block;
+    margin-bottom: 18px;
+    border-block: 1px solid var(--line);
+  }
+  .hero {
+    grid-template-columns: 1.15fr 1fr;
+  }
+  .art {
+    margin-left: -2%;
+    margin-right: -6%;
+  }
+  .intro p {
+    max-width: 420px;
+  }
+  .panels pre,
+  #editor .cm-scroller {
+    font-size: 13px;
+  }
+  .bar nav {
+    margin-left: 16px;
+    gap: 20px;
+  }
+}
+@media (max-width: 880px) {
+  :root {
+    --header: 60px;
+  }
+  .shell {
+    display: block;
+    padding-top: 34px;
+  }
+  .shell nav {
+    display: none;
+  }
+  .hero {
+    grid-template-columns: 1fr;
+    position: relative;
+    padding-block: 5px 14px;
+  }
+  .intro {
+    max-width: 63%;
+  }
+  .art {
+    position: absolute;
+    right: -3%;
+    width: 43%;
+    margin: 0;
+    top: 28px;
+  }
+  .name {
+    gap: 12px;
+  }
+  .name h1 {
+    font-size: clamp(44px, 7.4vw, 62px);
+  }
+  .intro p {
+    font-size: 16px;
+    margin: 14px 0 24px;
+  }
+  .panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .panels section + section {
+    border-left: none;
+    border-top: 1px solid var(--edge);
+  }
+  .index #editor .cm-scroller {
+    min-height: 0;
+  }
+  .landing {
+    padding-bottom: 42px;
+  }
+  .workspace {
+    padding-top: 30px;
+  }
+  .bar {
+    gap: 6px;
+  }
+  .bar .brand {
+    font-size: 19px;
+  }
+  #focus {
+    display: none;
+  }
+  #menu {
+    display: grid;
+    order: 1;
+  }
+  .bar .mobile {
+    display: block;
+  }
+  .bar nav {
+    display: none;
+    position: absolute;
+    top: 100%;
+    background: var(--bg);
+    border-block: 1px solid var(--edge);
+    margin: 0;
+    left: 0;
+    width: 100%;
+    max-height: calc(100dvh - var(--header));
+    overflow: auto;
+    padding: 14px 5%;
+    box-shadow: 0 20px 40px #0002;
+  }
+  #menu[aria-expanded="true"] + nav {
+    display: block;
+  }
+  .bar nav a {
+    padding: 9px;
+  }
+  .bar nav a:not(.mobile) + .mobile {
+    border-top: 1px solid var(--line);
+    margin-top: 8px;
+    padding-top: 18px;
+  }
+  #search {
+    justify-content: center;
+    padding: 0;
+    width: 34px;
+    background: none;
+    border: 0;
+  }
+  #search .icon {
+    width: 19px;
+    height: 19px;
+  }
+  #search span,
+  #search kbd {
+    display: none;
+  }
+  .github {
+    margin: 0;
+  }
+  .actions {
+    gap: 9px;
+  }
+  .actions .primary {
+    padding-inline: 13px;
+  }
+  .samples button {
+    padding: 14px 8px;
+    font-size: 13px;
+  }
+  .samples .icon {
+    display: none;
+  }
+  .install {
+    font-size: 12px;
+    padding-left: 10px;
+    gap: 5px;
+  }
+  .install .copy-button {
+    margin-left: 0;
+  }
+  .tools a {
+    font-size: 12px;
+  }
+  .snippet pre {
+    font-size: 13px;
+  }
+  .numbered pre {
+    padding-left: 42px;
+  }
+  .numbered .line:before {
+    left: -42px;
+    width: 30px;
+  }
+  .anchor {
+    position: static;
+    padding-left: 6px;
+    opacity: 0.45;
+  }
+}
+@media (max-width: 620px) {
+  .hero {
+    display: flex;
+    flex-direction: column;
+    padding: 20px 0 26px;
+  }
+  .art {
+    width: min(90%, 360px);
+    position: relative;
+    inset: auto;
+    order: -1;
+  }
+  .intro {
+    max-width: 100%;
+    padding: 6px 0 0;
+    text-align: center;
+  }
+  .name,
+  .actions {
+    justify-content: center;
+  }
+  .name h1 {
+    font-size: clamp(43px, 11.5vw, 60px);
+  }
+  .name a {
+    font-size: 10px;
+    margin-top: 6px;
+  }
+  .intro p {
+    text-wrap: balance;
+    font-size: 16px;
+  }
+  .actions {
+    flex-wrap: wrap;
+  }
+  .actions .primary,
+  .install {
+    height: 40px;
+  }
+  .install .terminal {
+    display: none;
+  }
+  .workbench {
+    position: relative;
+  }
+  .index .workbench {
+    margin-bottom: 44px;
+  }
+  .index .tools {
+    padding-inline: 6px;
+  }
+  .tools {
+    margin-bottom: 12px;
+  }
+  .samples {
+    justify-content: space-between;
+    width: 100%;
+    gap: 0;
+  }
+  .samples button {
+    padding: 13px 5px;
+    font-size: clamp(11px, 3.15vw, 13px);
+  }
+  .tools a {
+    position: absolute;
+    bottom: -37px;
+    right: 0;
+    font-size: 14px;
+  }
+  .panel-heading {
+    height: 42px;
+    padding: 0 8px 0 14px;
+  }
+  #editor .cm-lineNumbers .cm-gutterElement {
+    padding: 0 6px 0 4px;
+    min-width: 25px;
+  }
+  #editor .cm-foldGutter {
+    width: 9px;
+  }
+  .panels pre,
+  #editor .cm-scroller {
+    font-size: 12px;
+  }
+  #sql {
+    padding: 14px;
+  }
+  .params {
+    padding: 7px 8px 7px 14px;
+    gap: 6px;
+  }
+  .params pre {
+    font-size: 12px;
+  }
+  .tools select {
+    max-width: 50%;
+    font-size: 13px;
+  }
+  #compile kbd {
+    display: none;
+  }
+  #compile {
+    height: 38px;
+  }
+  .shell main {
+    font-size: 15px;
+  }
+  .schema input {
+    width: 100%;
+  }
+  .schema h1 {
+    font-size: 25px;
+  }
+}
+@media (max-width: 420px) {
+  .actions {
+    flex-direction: column;
+    max-width: 305px;
+    margin-inline: auto;
+  }
+  .install {
+    padding-inline: 13px 6px;
+    font-size: 13px;
+  }
+  .install label {
+    flex: 1;
+  }
+  .install .terminal {
+    display: block;
+  }
+  .install .down {
+    margin-left: auto;
+  }
+  .actions .primary,
+  .install {
+    height: 43px;
+  }
+  .name h1 {
+    font-size: 12.6vw;
+  }
+}
+@media (max-width: 360px) {
+  .bar {
+    gap: 2px;
+  }
+  .bar .brand {
+    font-size: 17px;
+    gap: 6px;
+  }
+  .samples button {
+    padding-inline: 3px;
+  }
+  .name {
+    gap: 8px;
+  }
+  .playground .panel-heading {
+    gap: 4px;
+    padding-inline: 9px 4px;
+  }
+  .playground #status {
+    font-size: 11px;
+  }
+}

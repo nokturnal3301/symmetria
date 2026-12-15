@@ -1,0 +1,77 @@
+/* Code, from the same syntax grammar in the editor and documentation. */
+.kw {
+  color: #c4a2ff;
+}
+.fn {
+  color: #7bbcff;
+}
+.prop {
+  color: #9edbfd;
+}
+.var {
+  color: #e6e6ef;
+}
+.val {
+  color: #ffb880;
+}
+.str {
+  color: #94ddb6;
+}
+.type {
+  color: #63d7d3;
+}
+.op {
+  color: #b1b5c5;
+}
+.comment {
+  color: #8f95a8;
+}
+#sql .kw {
+  color: #bb9dff;
+}
+#sql .str {
+  color: #a6d6ff;
+}
+[data-theme="light"] .kw,
+[data-theme="light"] #sql .kw {
+  color: #7c2ec4;
+}
+[data-theme="light"] .fn {
+  color: #134ddb;
+}
+[data-theme="light"] .prop {
+  color: #0758ae;
+}
+[data-theme="light"] #sql .str {
+  color: #006575;
+}
+[data-theme="light"] .var {
+  color: #1a274d;
+}
+[data-theme="light"] .val {
+  color: #b13556;
+}
+[data-theme="light"] .str,
+[data-theme="light"] .type {
+  color: #047058;
+}
+[data-theme="light"] .op {
+  color: #535f80;
+}
+[data-theme="light"] .comment {
+  color: #5f6e90;
+}
+.shell .language-sh .fn {
+  color: var(--doc-package);
+  font-weight: 590;
+}
+.shell .language-sh .kw {
+  color: var(--doc-api);
+}
+.shell .language-sh .prop,
+.shell .language-sh .var {
+  color: var(--doc-value);
+}
+.shell .language-sh .str {
+  color: var(--doc-file);
+}

@@ -1,0 +1,69 @@
+.schema .workspace header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 15px;
+  align-items: center;
+}
+.schema h1 {
+  font-size: 30px;
+  margin-right: auto;
+}
+.schema output {
+  color: var(--dim);
+  font-size: 14px;
+}
+#show-all {
+  font-size: 14px;
+  color: var(--accent);
+}
+.schema main {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.schema article {
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  padding: 19px;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.schema article:target {
+  border-color: var(--accent);
+}
+.schema h2 {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+  font-size: 23px;
+}
+.schema summary,
+.schema code {
+  color: var(--text);
+  font-size: 14px;
+}
+.schema small {
+  color: var(--mint);
+  font-size: 12px;
+}
+.schema ul {
+  padding: 0;
+}
+.schema li {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.schema code {
+  margin-left: auto;
+}
+.schema article a {
+  display: block;
+  text-decoration: none;
+  font-size: 14px;
+  margin-top: 6px;
+}

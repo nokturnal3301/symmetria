@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun build-site.ts",
-    "dev": "bun run build && bun serve.ts"
+    "build": "bun scripts/build.ts",
+    "dev": "bun run build && bun scripts/serve.ts"
   },
   "devDependencies": {
     "@codemirror/lang-javascript": "^6.2.4",
