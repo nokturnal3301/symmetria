@@ -1,5 +1,6 @@
 import { typescriptLanguage } from "@codemirror/lang-javascript";
 import { snakeCase } from "../../../packages/runtime/src/schema/assembly";
+import type { Step } from "../playground/samples";
 import { escape, highlight } from "../playground/syntax";
 import { copy, icon, ts } from "./icons";
 
@@ -17,12 +18,12 @@ export function schemaSource(id: string, source: string) {
 
 // Read the compact names and types from the actual example declarations.
 // The full source (including defaults and constraints) stays a click away.
-export function schemaTree(source: string, interactive = false) {
+export function schemaTree(source: string, steps?: Step[]) {
   const row = (field: string, label: string, title: string) => {
     const attrs = `data-field="${escape(field)}" title="${escape(title)}"`;
-    return interactive
-      ? `<button ${attrs} aria-label="${escape(field)}" disabled>${label}</button>`
-      : `<span ${attrs}>${label}</span>`;
+    if (!steps) return `<span ${attrs}>${label}</span>`;
+    const step = steps.findIndex((s) => s.includes(field, 3));
+    return `<button ${attrs} aria-label="${escape(field)}"${step < 0 ? " disabled" : step === 0 ? ' class="lit"' : ""}>${label}</button>`;
   };
   const tables = new Map<string, string>();
   const targets = new Map<string, string>();
@@ -54,7 +55,7 @@ export function schemaTree(source: string, interactive = false) {
           <span class="tree-target">${sql} → ${table}.id</span>`;
         foreignKey = `<div class="tree-row">${row(column, label, `${column} in TypeScript · ${name}.${sql} → ${table}.id in PostgreSQL`)}</div>`;
       }
-      const author = interactive && field === "posts.author";
+      const author = steps && field === "posts.author";
       const mode = author
         ? `<label class="author-mode"><span>one</span>${icon("down")}
             <select id="author-mode" aria-label="Post author">
@@ -73,5 +74,5 @@ export function schemaTree(source: string, interactive = false) {
     });
     return `<div class="tree-table">${head}${entries.join("")}</div>`;
   });
-  return `<div class="schema-tree"${interactive ? ' id="schema-source"' : ""}>${groups.join("")}</div>`;
+  return `<div class="schema-tree"${steps ? ' id="schema-source"' : ""}>${groups.join("")}</div>`;
 }

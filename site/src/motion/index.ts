@@ -7,6 +7,11 @@ const effect = art.querySelector<HTMLButtonElement>("#effect")!;
 const motion = art.querySelector<HTMLButtonElement>(".motion")!;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
+function fallback() {
+  art.classList.remove("ready");
+  art.classList.add("fallback");
+}
+
 function mount(gl: WebGL2RenderingContext) {
   let render = drift(gl);
   const { scatter, advance } = impulses(effect);
@@ -55,15 +60,20 @@ function mount(gl: WebGL2RenderingContext) {
     wave = Math.min(1, wave + dt / 1.8);
     if (effect.disabled === animate) effect.disabled = !animate;
     render(clock, x, y, magnet, wave, advance(dt));
-    if (!art.classList.contains("ready")) art.classList.add("ready");
     if (animate) request();
   }
 
   function resize() {
+    if (gl.isContextLost()) return;
     const scale = Math.min(devicePixelRatio, 2);
     canvas.width = Math.round(canvas.clientWidth * scale);
     canvas.height = Math.round(canvas.clientHeight * scale);
     gl.viewport(0, 0, canvas.width, canvas.height);
+    // Resizing clears the canvas. Paint it before the browser presents it,
+    // including on first layout, before the visibility observer starts the loop.
+    render(clock, x, y, magnet, wave);
+    art.classList.remove("fallback");
+    art.classList.add("ready");
     request();
   }
   new ResizeObserver(resize).observe(canvas);
@@ -110,7 +120,7 @@ function mount(gl: WebGL2RenderingContext) {
     event.preventDefault();
     cancelAnimationFrame(frame);
     frame = 0;
-    art.classList.remove("ready");
+    fallback();
   });
   canvas.addEventListener("webglcontextrestored", () => {
     render = drift(gl);
@@ -118,15 +128,15 @@ function mount(gl: WebGL2RenderingContext) {
   });
 }
 
-// The static SVG stays in place until the first successful WebGL frame.
-const gl = canvas.getContext("webgl2", {
-  depth: false,
-  powerPreference: "low-power",
-});
-if (gl) {
-  try {
-    mount(gl);
-  } catch (error) {
-    console.error(error);
-  }
+// The ribbon is a fallback, never a loading frame for Drift.
+try {
+  const gl = canvas.getContext("webgl2", {
+    depth: false,
+    powerPreference: "low-power",
+  });
+  if (gl) mount(gl);
+  else fallback();
+} catch (error) {
+  fallback();
+  console.error(error);
 }

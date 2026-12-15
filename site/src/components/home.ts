@@ -45,7 +45,7 @@ export const home = () => `<div class="landing frame">
       <button class="motion" aria-label="Pause animation" title="Pause animation"></button>
     </div>
   </section>
-  <script type="module" src="sculpture.js"></script>
+  <script type="module" async src="sculpture.js"></script>
   <script type="module" src="benchmarks.js"></script>
   ${editor(true)}
 </div>`;

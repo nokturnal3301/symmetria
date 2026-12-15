@@ -221,8 +221,7 @@
   opacity: 1;
   cursor: auto;
 }
-.art:not(.ready) button,
-.art.ready svg {
+.art:not(.ready) button {
   visibility: hidden;
 }
 .art:before {
@@ -333,8 +332,16 @@
   }
 }
 .art svg {
-  display: block;
+  display: none;
   width: 100%;
+}
+.art.fallback svg {
+  display: block;
+}
+@media (scripting: none) {
+  .art svg {
+    display: block;
+  }
 }
 [data-theme="light"] .art svg {
   filter: saturate(2.1) brightness(0.82);

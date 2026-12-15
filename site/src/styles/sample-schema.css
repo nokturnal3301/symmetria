@@ -39,12 +39,11 @@
   #schema-source {
     border-right: 1px solid var(--line);
   }
+  .index #editor {
+    --numbers: 35px;
+  }
   .index #editor .cm-lineNumbers .cm-gutterElement {
     padding-left: 8px;
-    min-width: 35px;
-  }
-  .index #editor > pre {
-    padding-left: 51px;
   }
   .index #editor .cm-scroller,
   .index .panels pre {
@@ -186,8 +185,8 @@
 @media (max-width: 1120px) {
   .schema-heading,
   .query-label,
-  .workbench:not(.show-tables) #schema-source,
-  .show-tables :is(#editor, #reset, #copy-ts) {
+  :root:not(.show-tables) #schema-source,
+  .show-tables #show-schema :is(#editor, #reset, #copy-ts) {
     display: none;
   }
   .source-tabs {
@@ -200,15 +199,16 @@
     color: var(--dim);
     gap: 6px;
   }
-  .source-tabs [aria-pressed="true"] {
+  :root:not(.show-tables) .source-tabs [aria-controls="editor"],
+  .show-tables .source-tabs [aria-controls="schema-source"] {
     color: var(--ink);
-  }
-  .source-tabs [aria-pressed="true"]:after {
-    content: "";
-    position: absolute;
-    inset: auto 0 -1px;
-    height: 2px;
-    background: var(--accent);
+    &:after {
+      content: "";
+      position: absolute;
+      inset: auto 0 -1px;
+      height: 2px;
+      background: var(--accent);
+    }
   }
   .show-tables .query-heading .view-source {
     display: grid;

@@ -249,10 +249,31 @@ footer .icon {
   tab-size: 2;
 }
 #editor {
+  --numbers: 44px;
+  --fold: 14px;
+  --number-gap: 10px;
   overflow: hidden;
 }
+/* The static query and CodeMirror share gutters and wrapping boundaries. */
 #editor > pre {
-  padding: 18px 15px 18px 60px;
+  padding: 18px 18px 18px calc(var(--numbers) + var(--fold) + 2px);
+  color: var(--text);
+  white-space: break-spaces;
+  counter-reset: line;
+}
+#editor > pre .line {
+  position: relative;
+}
+#editor > pre .line:before {
+  counter-increment: line;
+  content: counter(line);
+  position: absolute;
+  right: calc(100% + 2px + var(--fold) + var(--number-gap));
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  user-select: none;
 }
 #editor .cm-editor {
   outline: 0;
@@ -271,11 +292,11 @@ footer .icon {
   font-size: 12px;
 }
 #editor .cm-lineNumbers .cm-gutterElement {
-  padding: 1px 10px 0 14px;
-  min-width: 44px;
+  padding: 1px var(--number-gap) 0 14px;
+  min-width: var(--numbers);
 }
 #editor .cm-foldGutter {
-  width: 14px;
+  width: var(--fold);
 }
 #editor .cm-line {
   padding: 0 8px 0 2px;
@@ -313,11 +334,11 @@ footer .icon {
   max-width: 100%;
   vertical-align: top;
 }
-.index :is(#sql, #editor .cm-scroller) {
+.index :is(#sql, #editor > pre, #editor .cm-scroller) {
   max-height: 396px;
   overflow: auto;
 }
-.index #editor .cm-scroller {
+.index #editor :is(pre, .cm-scroller) {
   min-height: 300px;
 }
 .params {

@@ -80,7 +80,7 @@
     border-left: none;
     border-top: 1px solid var(--edge);
   }
-  .index #editor .cm-scroller {
+  .index #editor :is(pre, .cm-scroller) {
     min-height: 0;
   }
   .landing {
@@ -276,12 +276,16 @@
     height: 42px;
     padding: 0 8px 0 14px;
   }
-  #editor .cm-lineNumbers .cm-gutterElement {
-    padding: 0 6px 0 4px;
-    min-width: 25px;
+  #editor {
+    --numbers: 25px;
+    --fold: 9px;
+    --number-gap: 6px;
   }
-  #editor .cm-foldGutter {
-    width: 9px;
+  #editor .cm-lineNumbers .cm-gutterElement {
+    padding: 0 var(--number-gap) 0 4px;
+  }
+  #editor > pre .line:before {
+    margin-top: 0;
   }
   .panels pre,
   #editor .cm-scroller {

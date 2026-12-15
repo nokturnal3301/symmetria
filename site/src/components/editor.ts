@@ -6,9 +6,15 @@ import { copy, icon, ts } from "./icons";
 import { schemaSource, schemaTree, sourceButton } from "./sample-schema";
 
 export const editor = (home: boolean) => {
-  const example = samples[0]!.code;
+  const { code: example, steps } = samples[0]!;
   const preview = home ? compileQuery(schema + example) : undefined;
   const output = preview && queryPreview(preview.sql, preview.parameters, true);
+  const source = home
+    ? highlight(example, typescriptLanguage)
+        .split("\n")
+        .map((line) => `<span class="line">${line}</span>`)
+        .join("\n")
+    : "";
   return `
 <div class="workbench"${home ? ' id="show-schema"' : ""}>
   <div class="tools">
@@ -36,11 +42,11 @@ export const editor = (home: boolean) => {
         <button class="icon-button" id="reset" title="Reset example" aria-label="Reset example">${icon("reset")}</button>
         ${copy("TypeScript", "copy-ts")}
       </div>
-      ${home ? schemaTree(schema, true) : ""}
-      <div id="editor">${home ? `<pre>${highlight(example, typescriptLanguage)}</pre>` : ""}</div>
+      ${home ? schemaTree(schema, steps) : ""}
+      <div id="editor">${home ? `<pre>${source}</pre>` : ""}</div>
     </section>
     <section>
-      <div class="panel-heading">${icon("database")}PostgreSQL <span role="status" id="status"></span>${copy("SQL", "copy")}</div>
+      <div class="panel-heading">${icon("database")}PostgreSQL <span role="status" id="status">${home ? "Live" : ""}</span>${copy("SQL", "copy")}</div>
       <pre id="sql"${preview ? ` data-source="${escape(preview.sql)}"` : ""}>${output?.sql ?? ""}</pre>
       <div class="params">Parameters
         <pre id="parameters"${preview ? ` data-source="${escape(preview.parameters)}"` : ""}>${output?.parameters ?? ""}</pre>
@@ -60,11 +66,11 @@ export const editor = (home: boolean) => {
   </div>
   ${
     home
-      ? `<div class="trace-bar" hidden>
+      ? `<div class="trace-bar">
     <button class="trace-toggle" aria-pressed="true" title="Toggle query trace">${icon("trace")}Query trace</button>
-    <span class="explanation" aria-live="polite"></span>
+    <span class="explanation" aria-live="polite">${escape(steps[0]![2])}</span>
     <div class="stepper"><button class="icon-button" aria-label="Previous step">${icon("left")}</button>
-      <span></span><button class="icon-button" aria-label="Next step">${icon("right")}</button></div>
+      <span>1 / ${steps.length}</span><button class="icon-button" aria-label="Next step">${icon("right")}</button></div>
   </div>`
       : ""
   }

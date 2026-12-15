@@ -98,7 +98,7 @@ if (home) {
     ".source-tabs button",
   );
   const showSchema = (schema: boolean) => {
-    el("show-schema").classList.toggle("show-tables", schema);
+    document.documentElement.classList.toggle("show-tables", schema);
     sourceTabs.forEach((button, i) =>
       button.setAttribute("aria-pressed", String(schema === (i === 1))),
     );
@@ -262,12 +262,8 @@ async function compile() {
 }
 // The first query is compiled during the build. No download or second flash
 // of the sculpture just for returning to the home page.
-if (home) {
-  status.textContent = "Live";
-  trace?.show(samples[0]!.steps);
-} else {
-  void compile();
-}
+if (home) trace?.show(samples[0]!.steps);
+else void compile();
 
 // Identical names can still be highlighted after a custom edit, even when
 // there is no longer a guided trace for the query.
