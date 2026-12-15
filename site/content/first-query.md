@@ -5,7 +5,7 @@
 
 # Your first query
 
-Read up to ten published posts with their authors’ names. You can
+Read up to ten published posts with their authors’ IDs and names. You can
 [try the query in the playground](https://nokturnal3301.github.io/symmetria/playground.html)
 before you install anything. It compiles TypeScript into PostgreSQL without
 connecting to a server.
@@ -24,12 +24,20 @@ the `author_id` column on each post points to the `id` of a user.
   <div><small>Many posts</small><span>posts.<b>author_id</b></span></div>
 </div>
 
-In TypeScript, `one(users.posts)` connects the two sides and supplies
-`authorId`. You don’t have to declare the key a second time.
+Declare both directions in TypeScript. `posts: many` names the list of posts
+written by a user. `author: one(users.posts)` connects each post to that list
+and supplies `authorId`. You don’t declare `authorId` separately.
 
 ```ts
 // {{schema}}
 ```
+
+Suppose Ada’s ID is `1`. A post with `author_id = 1` belongs to Ada:
+
+- `post.authorId` reads `1` from the post itself.
+- `post.author.name` follows the link to `users` and reads `"Ada"`.
+- `user.posts(...)` follows the same link in reverse. For Ada, it selects posts
+  whose `author_id` is `1`. There is no `posts` column on `users`.
 
 In the
 [interactive schema](https://nokturnal3301.github.io/symmetria/index.html#show-schema),
@@ -51,9 +59,9 @@ rows qualify, how PostgreSQL sorts them and when it stops.
 // {{query}}
 ```
 
-`author: author.name` returns a string under the key `author`. Selecting a
-single related field keeps the result flat. `published` and `id` are used to
-find the rows but aren’t part of the result.
+The result is flat: `title` and `authorId` come from `posts`, while `authorName`
+comes from `users`. Try removing just the `authorName` line. You still get the
+author’s ID, and PostgreSQL no longer needs a join.
 
 ## Read the SQL
 
@@ -74,7 +82,8 @@ alias `__symmetria_path_0` refers to the author’s row in `users`.
 
 | TypeScript                | What PostgreSQL does                                                                    |
 | ------------------------- | --------------------------------------------------------------------------------------- |
-| `author.name`             | Joins the post to its author by ID. The required relation uses `INNER JOIN`.            |
+| `post.authorId`           | Reads `posts.author_id` and returns it as `authorId`.                                   |
+| `post.author.name`        | Joins the post to its author by ID. The required relation uses `INNER JOIN`.            |
 | `published: true`         | Compares the column to `$1`. The driver sends `true` separately as the first parameter. |
 | `orderBy: { id: "desc" }` | Starts with the highest post ID.                                                        |
 | `limit: 10`               | Returns at most ten matching posts, even if more qualify.                               |
@@ -129,14 +138,37 @@ try {
 
 From the project root, run `bun src/database/feed.ts` or
 `node --env-file-if-exists=.env src/database/feed.ts`. The result contains just
-the published post:
+the published post. If Ada’s ID is `1`, you get:
 
 ```json
-[{ "title": "Typed SQL", "author": "Ada" }]
+[{ "title": "Typed SQL", "authorId": 1, "authorName": "Ada" }]
 ```
 
 Close the pool at the end of a script. In a web server, share it across requests
 and close it when the server shuts down.
+
+## Follow the link in reverse
+
+Start from `users` to get one row per user, including those who haven’t written
+any posts. Try this in the
+[playground](https://nokturnal3301.github.io/symmetria/playground.html?example=1)
+by replacing the query below the table declarations:
+
+```ts
+const query = db.users((user) => ({
+  name: user.name,
+  posts: user.posts(
+    (post) => ({
+      title: post.title,
+    }),
+    { where: { published: true } },
+  ),
+}));
+```
+
+The SQL matches `users.id` to `posts.author_id` again. Ada’s list contains
+`"Typed SQL"` but not her draft. A user without published posts gets an empty
+list.
 
 ## Check the result
 

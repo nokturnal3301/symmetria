@@ -27,7 +27,7 @@
 }
 @media (min-width: 1121px) {
   .index .panels {
-    --rail: clamp(196px, 16vw, 222px);
+    --rail: clamp(206px, 16vw, 222px);
     grid-template-columns: auto calc((100% - var(--rail)) * 0.51);
   }
   .index .panels .source-pane {
@@ -54,9 +54,9 @@
 
 /* The schema is a field index, with type names in a quiet second column. */
 .schema-tree {
-  --row: 27px;
-  --gap: 13px;
-  padding: 14px 24px 14px 12px;
+  --row: 24px;
+  --gap: 10px;
+  padding: 12px;
   font: 12.5px / 1.4 var(--mono);
   color: var(--text);
 }
@@ -92,6 +92,25 @@
 .tree-row {
   position: relative;
   margin-left: 23px;
+}
+.tree-row [data-field] {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-rows: var(--row);
+  gap: 0 6px;
+  height: auto;
+  text-align: left;
+}
+.tree-target {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 16px;
+  padding-bottom: 3px;
+}
+.tree-row .lit .tree-target,
+.tree-row [data-field]:hover .tree-target {
+  color: var(--tone);
 }
 .tree-row:before {
   content: "";
@@ -130,27 +149,12 @@
   color: inherit;
 }
 
-/* The reverse collection and its author are two ends of one relation. */
-#schema-source .collection-row:after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  right: -12px;
-  height: calc(var(--row) * 3 + var(--gap));
-  width: 11px;
-  border: 1px solid var(--edge);
-  border-left: 0;
-  border-radius: 0 7px 7px 0;
-}
-#schema-source:has(.author-row .lit) .collection-row:after {
-  border-color: color-mix(in srgb, var(--accent) 65%, var(--blue));
-}
 .author-row:has(.author-mode:not([hidden])) small {
   display: none;
 }
 .author-mode:not([hidden]) {
   position: absolute;
-  top: 50%;
+  top: calc(var(--row) / 2);
   right: 4px;
   transform: translateY(-50%);
   display: flex;
@@ -210,8 +214,8 @@
     display: grid;
   }
   #schema-source {
-    --row: 32px;
-    padding: 14px 32px 14px 14px;
+    --row: 30px;
+    padding: 14px;
   }
 }
 @media (min-width: 540px) and (max-width: 880px) {
@@ -223,9 +227,6 @@
   }
   #schema-source .tree-table {
     margin: 0;
-  }
-  #schema-source .collection-row:after {
-    display: none;
   }
 }
 
@@ -269,7 +270,7 @@
   font-size: 13px;
   margin: 12px var(--inset) 15px;
 }
-@container (max-width: 420px) {
+@container (max-width: 480px) {
   .lab-schema .schema-tree {
     grid-template-columns: 1fr;
     gap: 10px;

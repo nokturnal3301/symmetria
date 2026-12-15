@@ -118,9 +118,9 @@ const labs: Record<string, Lab> = {
   joins: {
     title: "Follow the editor",
     focus: [
-      "posts.editor users.name",
-      "posts.editor users.id users.name",
-      "posts.editor",
+      "posts.editor posts.editorId users.name",
+      "posts.editor posts.editorId users.id users.name",
+      "posts.editorId",
     ],
     values: editors,
     examples: [
@@ -147,7 +147,7 @@ const labs: Record<string, Lab> = {
         name: "Unassigned",
         expression: "where: (post) => post.editorId.is(null)",
         explanation:
-          "The left join keeps unassigned posts. The additional filter selects just those posts.",
+          "editorId reads posts.editor_id directly. A null ID means nobody is assigned to the post.",
         matches: [2, 4],
         query: withEditor({ where: (post) => post.editorId.is(null) }),
       },

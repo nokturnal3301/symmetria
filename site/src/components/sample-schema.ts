@@ -1,4 +1,5 @@
 import { typescriptLanguage } from "@codemirror/lang-javascript";
+import { snakeCase } from "../../../packages/runtime/src/schema/assembly";
 import { escape, highlight } from "../playground/syntax";
 import { copy, icon, ts } from "./icons";
 
@@ -23,12 +24,36 @@ export function schemaTree(source: string, interactive = false) {
       ? `<button ${attrs} aria-label="${escape(field)}" disabled>${label}</button>`
       : `<span ${attrs}>${label}</span>`;
   };
-  const tables = source.matchAll(/const (\w+) = table\(\{\n([^]*?)\n\}\);/g);
-  const groups = Array.from(tables, ([, name, fields]) => {
-    const head = row(name!, `${icon("table")}<b>${escape(name!)}</b>`, name!);
-    const entries = fields!.split("\n").map((line) => {
+  const tables = new Map<string, string>();
+  const targets = new Map<string, string>();
+  for (const [, name, fields] of source.matchAll(
+    /const (\w+) = table\(\{\n([^]*?)\n\}\);/g,
+  )) {
+    tables.set(name!, fields!);
+    for (const [, key, inverse] of fields!.matchAll(
+      /^  (\w+): (?:one|maybe)\((\w+\.\w+)\)/gm,
+    )) {
+      targets.set(`${name}.${key}`, inverse!);
+      targets.set(inverse!, `${name}.${key}`);
+    }
+  }
+  const groups = Array.from(tables, ([name, fields]) => {
+    const head = row(name, `${icon("table")}<b>${escape(name)}</b>`, name);
+    const entries = fields.split("\n").map((line) => {
       const [, key, type] = line.match(/^  (\w+): (\w+)/)!;
       const field = `${name}.${key}`;
+      const target = targets.get(field);
+      // Both demos use a single id column. Only the forward end stores a key.
+      let foreignKey = "";
+      if (target && type !== "many") {
+        const table = target.split(".")[0]!;
+        const idType = tables.get(table)!.match(/^  id: (\w+)/m)![1]!;
+        const sql = snakeCase(`${key}Id`);
+        const column = `${field}Id`;
+        const label = `<span class="field-name">${key}Id</span><small>${idType}${type === "maybe" ? " | null" : ""}</small>
+          <span class="tree-target">${sql} → ${table}.id</span>`;
+        foreignKey = `<div class="tree-row">${row(column, label, `${column} in TypeScript · ${name}.${sql} → ${table}.id in PostgreSQL`)}</div>`;
+      }
       const author = interactive && field === "posts.author";
       const mode = author
         ? `<label class="author-mode"><span>one</span>${icon("down")}
@@ -38,8 +63,11 @@ export function schemaTree(source: string, interactive = false) {
             </select>
           </label>`
         : "";
-      return `<div class="tree-row${author ? " author-row" : ""}${type === "many" ? " collection-row" : ""}">
-        ${row(field, `<span class="field-name">${escape(key!)}</span><small>${escape(type!)}</small>`, line.trim().slice(0, -1))}
+      const link = target
+        ? `<span class="tree-target">→ ${escape(target)}</span>`
+        : "";
+      return `${foreignKey}<div class="tree-row${author ? " author-row" : ""}">
+        ${row(field, `<span class="field-name">${escape(key!)}</span><small>${escape(type!)}</small>${link}`, line.trim().replace(/,(\s*\/\/.*)?$/, ""))}
         ${mode}
       </div>`;
     });

@@ -58,13 +58,18 @@ const posts = table({
 export const appSchema = schema({ users, posts });
 ```
 
-`author: one(users.posts)` declares a required foreign key. It gives a post an
-`authorId` column and an `author` relationship, and a user the `posts` it names
-on the other side.
+`posts: many` and `edited: many` name two different lists on a user. The
+declarations on `posts` say which foreign key fills each list:
 
-`editor` is optional, so `editorId` can be `null`, and its slot distinguishes a
-user's edited posts from authored posts. Both `one()` and `maybe()` create an
-index by default. Use `.noIndex` to skip it. See
+| Stored on the post | TypeScript key  | From post to user | From user to posts |
+| ------------------ | --------------- | ----------------- | ------------------ |
+| `author_id`        | `post.authorId` | `post.author`     | `user.posts(...)`  |
+| `editor_id`        | `post.editorId` | `post.editor`     | `user.edited(...)` |
+
+If Ada wrote a post and Lin edited it, that post appears in Ada's `posts` and
+Lin's `edited`. Both directions use the same stored IDs. `one(users.posts)`
+requires an author. `maybe(users.edited)` allows `editorId` to be `null`. Both
+create an index by default. Use `.noIndex` to skip it. See
 [relations](reference.md#relations-one-maybe-many) for the available modifiers.
 
 ### Connect the schema
@@ -177,19 +182,27 @@ Most relationship queries start with one of these two forms.
 ### A related field in the current row
 
 ```ts
-const cards = await db.posts(({ title, author, editor }) => ({
-  title,
-  authorName: author.name,
-  editorName: editor.name,
+const cards = await db.posts((post) => ({
+  title: post.title,
+  authorId: post.authorId,
+  authorName: post.author.name,
+  editorName: post.editor.name,
 }));
-// { title: string; authorName: string; editorName: string | null }[]
 ```
 
-The paths add SQL JOINs. The required author uses INNER JOIN; the optional
-editor uses LEFT JOIN. For the post created by the transaction example you get:
+`post.authorId` reads the ID without a JOIN. The names need JOINs: INNER JOIN
+for the required author and LEFT JOIN for the optional editor. If the
+transaction example gives Ada ID `1`, you get:
 
 ```json
-[{ "title": "A first post", "authorName": "Ada", "editorName": null }]
+[
+  {
+    "title": "A first post",
+    "authorId": 1,
+    "authorName": "Ada",
+    "editorName": null
+  }
+]
 ```
 
 INNER JOIN only returns matching rows. If PostgreSQL row-level security hides
@@ -268,9 +281,9 @@ const articles = await db.posts(({ title, author }) => ({
 }));
 // { title: string; author: { name: string } | null }[]
 
-const authors = await db.users(({ name, posts }) => ({
-  name,
-  posts: posts(({ title }) => ({ title }), {
+const authors = await db.users((user) => ({
+  name: user.name,
+  posts: user.posts((post) => ({ title: post.title }), {
     orderBy: ({ id }) => id.descending,
     limit: 3,
   }),
@@ -278,9 +291,10 @@ const authors = await db.users(({ name, posts }) => ({
 // { name: string; posts: { title: string }[] }[]
 ```
 
-Each query executes one SQL statement. The nested limit is **three posts per
-user**. Users without posts get `[]`, and nested collections do not multiply the
-outer rows. Each nested callback has its own filters, ordering and limit.
+`user.posts(...)` looks up posts by `author_id`. Use `user.edited(...)` in its
+place to look them up by `editor_id`. Each query executes one SQL statement. The
+nested limit is **three posts per user**. Users without posts get `[]`, and
+nested collections do not multiply the outer rows.
 
 To return the active editor as a **single object**, put the fields inside the
 relation callback. This keeps the ID and name together, even when you add more

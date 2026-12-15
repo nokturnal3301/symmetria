@@ -84,6 +84,9 @@ function showModel() {
   el("schema-source")
     .querySelector('[data-field="posts.author"]')!
     .setAttribute("title", `author: ${mode}(users.posts)`);
+  el("schema-source").querySelector(
+    '[data-field="posts.authorId"] small',
+  )!.textContent = maybe ? "int | null" : "int";
   el("schema-file").querySelector("code")!.innerHTML = highlight(
     currentSchema().trim(),
     typescriptLanguage,

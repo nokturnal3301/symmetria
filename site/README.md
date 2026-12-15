@@ -43,10 +43,12 @@ aliases for methods in [`keywords.ts`](src/client/keywords.ts).
 
 ## Check the preview
 
-On the home page, select `published` in **Schema** to highlight the filter and
-its SQL. On narrow screens, switch between **Query** and **Schema**. Use `</>`
-to view and copy the full schema. In **Join & filter**, choose `maybe` next to
-`author`. `one(users.posts)` changes to `maybe(users.posts)` and the same query
+On the home page, select `authorId` in **Schema** to trace `post.authorId` to
+`posts.author_id`. Selecting `author` highlights the JOIN and the reverse
+`users.posts` relation. **Nested read** follows that link back to the posts, and
+**Insert** writes the key. On narrow screens, switch between **Query** and
+**Schema**. Use `</>` to view and copy the full schema. In **Join & filter**,
+choose `maybe` next to `author`. `authorId` becomes nullable and the same query
 now produces a `LEFT JOIN`. **Open in Playground** brings both the selected
 schema and your edited query into the
 [full editor](http://127.0.0.1:4390/playground.html) where you can also edit the

@@ -54,20 +54,28 @@ const posts = table({
 const db = schema({ users, posts });
 ```
 
-`one(users.posts)` connects `posts.author_id` to `users.id`. Follow `author`
-from a post to its writer, or `posts` from a user to their articles.
+`posts: many` names the reverse relationship. `author: one(users.posts)`
+connects the two directions with one foreign key: `posts.author_id` points to
+`users.id`. Read that key as `post.authorId` in TypeScript. Follow `post.author`
+to the writer, or `user.posts` back to the posts they wrote.
 
 Read up to twenty users and up to three published posts **per user**:
 
 ```ts
 const authors = db.users(
-  ({ name, posts }) => ({
-    name,
-    posts: posts(({ title, views }) => ({ title, views }), {
-      where: { published: true },
-      orderBy: { id: "desc" },
-      limit: 3,
-    }),
+  (user) => ({
+    name: user.name,
+    posts: user.posts(
+      (post) => ({
+        title: post.title,
+        views: post.views,
+      }),
+      {
+        where: { published: true },
+        orderBy: { id: "desc" },
+        limit: 3,
+      },
+    ),
   }),
   { orderBy: { id: "asc" }, limit: 20 },
 );
@@ -87,8 +95,9 @@ posts, you get:
 ];
 ```
 
-The filter belongs to `posts`. It removes Ada's draft and keeps Grace in the
-result. TypeScript infers the nested array, including `views: bigint`.
+`user.posts(...)` finds posts whose `author_id` matches the current user's `id`.
+The filter removes Ada's draft and keeps Grace in the result. TypeScript infers
+the nested array, including `views: bigint`.
 
 ## Why Symmetria
 
@@ -253,15 +262,16 @@ npx --package symmetria-kit symmetria adopt
 
 ## Relationships become SQL
 
-For a feed, start from posts and select just the author's name. This example and
-the ones below use `db` from the new database. Run them before closing the
+For a feed, select the author's ID and name side by side. This example and the
+ones below use `db` from the new database. Run them before closing the
 connection.
 
 ```ts
 const feed = db.posts(
-  ({ title, author }) => ({
-    title,
-    author: author.name,
+  (post) => ({
+    title: post.title,
+    authorId: post.authorId,
+    authorName: post.author.name,
   }),
   {
     where: { published: true },
@@ -273,9 +283,9 @@ const feed = db.posts(
 console.log(feed.toSQL());
 ```
 
-`author.name` adds an `INNER JOIN` on `posts.author_id = users.id`. PostgreSQL
-receives `true` as the value of `$1`. The result contains only `title` and
-`author`.
+`post.authorId` reads `posts.author_id` directly. Only `post.author.name` needs
+the `INNER JOIN` on `posts.author_id = users.id`. Remove the `authorName` line
+and compare the SQL. The join disappears, but you still get `authorId`.
 
 Put a filter on the relation when you want to hide a field but keep the post.
 For example, show a byline only for authors with a published post:

@@ -6,6 +6,12 @@ marked for Node.js.
 
 ## Compare queries in the browser
 
+In the
+[interactive schema](https://nokturnal3301.github.io/symmetria/index.html#show-schema),
+select `authorId` to see where PostgreSQL reads `author_id`. Select `author` to
+see the join to `users`. Switch to **Nested read** to follow the same link in
+reverse, from a user to their posts.
+
 Switch between three versions of a query and watch which of four sample posts
 match. Open **Inspect SQL and parameters** to see what changed.
 
@@ -38,13 +44,28 @@ bun examples/queries.ts
 bun examples/shapes.ts
 ```
 
-`queries.ts` prints two SQL statements and their parameters. Look at the
-projection to see which fields come back. In `authorFeed`, the outer
-`posts.some(...)` excludes users with no published posts.
+### One key, two directions
 
-The inner `where` keeps drafts out of each author's list, and `limit: 3` caps
-that list. Remove only the outer `where` to keep users who have an empty list,
-as in the [opening README example](../README.md).
+[`queries.ts`](queries.ts) prints three statements. Compare how each uses
+`posts.author_id`:
+
+1. **Read the ID.** `postKeys` selects `post.authorId` from `posts`. It doesn't
+   need `users` at all.
+2. **Read a name.** `recentPosts` selects both `post.authorId` and
+   `post.author.name`. PostgreSQL joins `posts.author_id` to `users.id` for the
+   name. The optional editor uses a separate `editor_id` and a LEFT JOIN.
+3. **Read a list.** `authorFeed` starts at `users`. `user.posts(...)` returns
+   the posts whose `author_id` matches that user's `id`.
+
+[`users.ts`](schema/users.ts) declares `posts: many`. The declaration
+`author: one(users.posts)` in [`posts.ts`](schema/posts.ts) connects that list
+to the author. The reverse list lives in the query result, not in a second
+database column.
+
+In `authorFeed`, the outer `posts.some(...)` excludes users with no published
+posts. The inner `where` keeps drafts out of each author's list, and `limit: 3`
+caps that list. Remove only the outer `where` to keep users who have an empty
+list, as in the [opening README example](../README.md).
 
 The shared schema lives in [`users.ts`](schema/users.ts),
 [`posts.ts`](schema/posts.ts) and [`tags.ts`](schema/tags.ts).
