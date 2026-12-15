@@ -1,6 +1,7 @@
 const paths = {
   arrow: "M4 12h16m-6-6 6 6-6 6",
   external: "M5 19 19 5M6 5h13v13",
+  link: "m9 15 6-6m-4-3 2-2a5 5 0 0 1 7 7l-3 3m-10-4-3 3a5 5 0 0 0 7 7l2-2",
   down: "m6 9 6 6 6-6",
   left: "m15 6-6 6 6 6",
   right: "m9 6 6 6-6 6",
@@ -14,6 +15,7 @@ const paths = {
   index:
     "M12 5C9 3 5 3 2 4v15c3-1 7-1 10 1 3-2 7-2 10-1V4c-3-1-7-1-10 1Zm0 0v15",
   start: "m6 3 14 9-14 9z",
+  "first-query": "m4 5 7 7-7 7m10 0h6",
   guide: "m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
   reference:
     "M9 3H7q-2 0-2 2v5l-2 2 2 2v5q0 2 2 2h2m6-18h2q2 0 2 2v5l2 2-2 2v5q0 2-2 2h-2",

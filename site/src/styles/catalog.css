@@ -1,0 +1,133 @@
+.reference .shell main {
+  grid-column: 2 / -1;
+}
+.reference .shell h1 + p {
+  max-width: none;
+}
+.topic-tools,
+.topic-tools label,
+.topic-tools button,
+.topic > a,
+.topic summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.topic-tools {
+  justify-content: space-between;
+  margin: 26px 0 30px;
+}
+.topic-tools label {
+  position: relative;
+  width: min(445px, 100%);
+  color: var(--dim);
+}
+.topic-tools label .icon {
+  position: absolute;
+  left: 13px;
+}
+.topic-tools input {
+  width: 100%;
+  padding-left: 40px;
+  min-width: 0;
+}
+.topic-tools button,
+#no-topics button {
+  color: var(--accent);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.catalog {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 28px 40px;
+}
+.topic {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  --tone: var(--doc-api);
+}
+.topic:nth-child(4n + 2),
+.topic:nth-child(4n + 3) {
+  --tone: var(--doc-package);
+}
+.topic:nth-child(5n) {
+  --tone: var(--doc-file);
+}
+.topic > a {
+  color: var(--ink);
+  font-size: 19px;
+  line-height: 1.35;
+  font-weight: 580;
+  letter-spacing: -0.026em;
+  text-decoration: none;
+}
+.topic > a .icon {
+  color: var(--tone);
+  width: 20px;
+  height: 20px;
+}
+.topic > a .arrow {
+  margin-left: auto;
+  width: 17px;
+  color: var(--dim);
+}
+.topic > a:hover,
+.topic > a:hover .arrow,
+.topic summary:hover {
+  color: var(--tone);
+}
+.shell .topic p {
+  margin: 10px 0 12px 30px;
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+.topic summary {
+  list-style: none;
+  width: fit-content;
+  font: 475 12px / 1.7 var(--mono);
+  color: var(--dim);
+  gap: 6px;
+}
+.topic summary::-webkit-details-marker {
+  display: none;
+}
+.topic .down {
+  width: 14px;
+}
+.topic-tools [aria-expanded="true"] .down,
+.topic details[open] .down {
+  transform: rotate(180deg);
+}
+.topic details {
+  margin-left: 30px;
+}
+.topic details a:not([hidden]) {
+  display: block;
+  font-size: 14px;
+  text-decoration: none;
+  padding: 4px 0;
+}
+.topic details[open] summary {
+  margin-bottom: 9px;
+}
+@media (max-width: 880px) {
+  .reference .shell {
+    display: block;
+  }
+}
+@media (max-width: 720px) {
+  .catalog {
+    grid-template-columns: 1fr;
+  }
+  .topic-tools {
+    flex-wrap: wrap;
+  }
+  .topic-tools label {
+    width: 100%;
+  }
+  .topic-tools button {
+    margin-left: auto;
+  }
+}

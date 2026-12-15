@@ -181,8 +181,9 @@
   }
   .anchor {
     position: static;
-    padding-left: 6px;
+    padding: 4px 6px;
     opacity: 0.45;
+    line-height: 1;
   }
 }
 @media (max-width: 620px) {
@@ -292,11 +293,80 @@
   .shell main {
     font-size: 15px;
   }
+  .shell h1 + p {
+    font-size: 16px;
+  }
+  .shell h2 {
+    padding-top: 22px;
+    margin-top: 32px;
+  }
+  .neighbors a,
+  .neighbors a[rel="next"] {
+    font-size: 13px;
+    padding: 10px;
+  }
+  .neighbors .icon {
+    display: none;
+  }
+  .start-here {
+    flex-direction: column;
+  }
+  .relation-map {
+    padding: 18px 3%;
+    grid-template-columns: 1fr 14% 1.3fr;
+  }
+  .relation-map div {
+    font-size: clamp(10px, 3.1vw, 14px);
+    padding: 9px 7px;
+    text-align: center;
+  }
+  .relation-map small {
+    font-size: 12px;
+  }
+  .metrics :is(td, th) {
+    padding: 10px;
+    min-width: 6em;
+  }
+  .shortcuts {
+    flex-wrap: wrap;
+  }
   .schema input {
     width: 100%;
   }
   .schema h1 {
     font-size: 25px;
+  }
+}
+/* The reading column can also be narrow when both sidebars are visible. */
+@container (max-width: 615px) {
+  .fields thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .fields :is(tbody, tr, td) {
+    display: block;
+  }
+  .fields tr {
+    padding: 12px 14px;
+  }
+  .fields tr + tr {
+    border-top: 1px solid var(--edge);
+  }
+  .fields tr td {
+    overflow-wrap: anywhere;
+    border: none;
+    padding: 2px 0;
+  }
+  .fields tr[id] td:first-child {
+    width: auto;
+  }
+  .fields:has(th:nth-child(3)) td:not(:first-child):before {
+    content: attr(data-label) ": ";
+    color: var(--dim);
+    font-size: 13px;
   }
 }
 @media (max-width: 420px) {

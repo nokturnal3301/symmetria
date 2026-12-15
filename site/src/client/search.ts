@@ -1,3 +1,5 @@
+import { methods, normalizeQuery } from "./keywords";
+
 const dialog = document.querySelector("dialog")!;
 const field = dialog.querySelector("input")!;
 dialog.querySelector("button")!.onclick = () => dialog.close();
@@ -8,7 +10,7 @@ const shortcuts = [
   "index.html#get-started",
   "guide.html#core-concepts",
   "reference.html#api-reference",
-  "index.html#performance",
+  "first-query.html#your-first-query",
 ];
 
 function emphasize(parent: HTMLElement, text: string, term: string) {
@@ -22,8 +24,19 @@ function emphasize(parent: HTMLElement, text: string, term: string) {
   parent.append(text.slice(0, at), mark, text.slice(at + term.length));
 }
 
+function rank(section: Section, query: string) {
+  const title = section.title.toLowerCase();
+  const leaf = title.split(" · ").at(-1)!;
+  const slug = section.url.split("#")[1]!;
+  if (leaf === query || methods[slug]?.split(" ").includes(query)) return 5;
+  if (leaf.startsWith(query)) return 4;
+  if (leaf.includes(query)) return 3;
+  if (title.includes(query)) return 2;
+  return 1;
+}
+
 const render = () => {
-  const query = field.value.trim().toLowerCase();
+  const query = normalizeQuery(field.value);
   const terms = query.split(/\s+/);
   results.replaceChildren();
   const hits = query
@@ -31,11 +44,7 @@ const render = () => {
         terms.every((t) => `${s.title} ${s.body}`.toLowerCase().includes(t)),
       )
     : shortcuts.flatMap((url) => sections.filter((s) => s.url === url));
-  hits.sort(
-    (a, b) =>
-      Number(b.title.toLowerCase().includes(query)) -
-      Number(a.title.toLowerCase().includes(query)),
-  );
+  if (query) hits.sort((a, b) => rank(b, query) - rank(a, query));
   for (const hit of hits.slice(0, 20)) {
     const link = document.createElement("a");
     const here = `${document.body.className}.html`;

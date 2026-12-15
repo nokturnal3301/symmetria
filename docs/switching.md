@@ -3,7 +3,11 @@
 Start with one read against the **same PostgreSQL database**. Your current
 migration tool can continue deploying while you compare results.
 
-In a fresh directory with `DATABASE_URL` set:
+## Inspect the existing database
+
+Use a fresh directory with `DATABASE_URL` pointing to the database you already
+use. Run `pull` **before** `init` so the generated connection uses your tables
+rather than a starter schema.
 
 ```sh
 npm install symmetria pg
@@ -17,7 +21,13 @@ Review the names and warnings in `src/database/schema.ts`. The examples below
 use a `users` table with `id`, `name` and `email`. If your keys differ, use the
 keys in that module. SQL names can stay unchanged via `.named("User")`.
 
+Use the same inputs and data for both versions of a query. Start with a known
+row, a missing row and an empty page. Compare the returned fields, ordering and
+how your caller handles a missing result.
+
 ## Prisma: a unique lookup
+
+Prisma selects fields by name and returns `null` for a missing record:
 
 ```ts
 const before = await prisma.user.findUnique({
@@ -26,21 +36,26 @@ const before = await prisma.user.findUnique({
 });
 ```
 
+With a unique `email` column, `find()` accepts the key and a projection. It also
+returns `null` when there is no match:
+
 ```ts
 import { db } from "./src/database/index.ts";
 
-const after = await db
-  .users(({ id, name }) => ({ id, name }), { where: { email }, limit: 1 })
-  .first();
+const after = await db.users.find({ email }, ({ id, name }) => ({ id, name }));
 ```
 
-Compare both a known address and a missing one. Normalize a missing result with
-`after ?? null` if your caller expects Prisma's `null`. For writes, set Prisma's
-`@updatedAt` explicitly when it was maintained by the client. See
+If the imported schema doesn't declare `email` as unique, a lookup by this key
+is not available. Check the unique constraint in the database and the warnings
+from `pull`. For writes, set Prisma's `updatedAt` field explicitly when Prisma's
+`@updatedAt` attribute previously handled it for you. See
 [Prisma conventions](reference.md#moving-from-prisma) for implicit junction
 tables, named indexes, `SERIAL` and `_prisma_migrations`.
 
 ## Drizzle: a filtered page
+
+Assume `lastId` is the last ID from the previous page. Drizzle uses `gt` to
+exclude that row from the next page:
 
 ```ts
 const before = await drizzleDb
@@ -50,6 +65,9 @@ const before = await drizzleDb
   .orderBy(asc(users.id))
   .limit(20);
 ```
+
+Keep the same comparison, ordering and limit. Call `toSQL()` to check the
+statement and bound value before you run it:
 
 ```ts
 import { db } from "./src/database/index.ts";
@@ -72,17 +90,30 @@ schema, add `--ignore-table __drizzle_migrations` to `pull`, `drift` and
 ## Transfer migrations when ready
 
 Decide on one migration writer. Stop schema deployments with the previous tool,
-pull the final schema into a separate file for comparison, reconcile warnings
-and review the generated SQL:
+pull the final schema into a separate file for comparison and reconcile
+warnings. Check the schema before generating the baseline:
 
 ```sh
 npx --package symmetria-kit symmetria drift --strict
+```
+
+If `drift --strict` reports a difference, compare the reported object with the
+database, correct the declaration or your ignore rules, then run the check
+again. Once the two match, generate the baseline:
+
+```sh
 npx --package symmetria-kit symmetria generate initial
+```
+
+Review `migrations/000001_initial/up.sql` against the existing tables. Use
+`adopt` to record that they already exist, then verify the recorded history:
+
+```sh
 npx --package symmetria-kit symmetria adopt
 npx --package symmetria-kit symmetria status
 ```
 
-Run `adopt` on each matching existing database. It records the baseline without
-running its `CREATE TABLE` statements. Use `migrate` for empty databases and
-future changes. Keep the previous migration history until all deployments have
-switched. See [adoption](reference.md#adopting-an-existing-database).
+Repeat `adopt` on each matching existing database. It records the baseline
+without running its `CREATE TABLE` statements. Use `migrate` for empty databases
+and future changes. Keep the previous migration history until all deployments
+have switched. See [adoption](reference.md#adopting-an-existing-database).

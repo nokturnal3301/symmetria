@@ -7,17 +7,21 @@ Three complete programs combine query composition, exact values and transaction
 boundaries. Each uses public `symmetria` / `symmetria-kit` imports. Run from the
 repository root after `bun install --frozen-lockfile` and `bun run build`.
 
-| Recipe                 | Source                                                    | Setup                                              |
-| ---------------------- | --------------------------------------------------------- | -------------------------------------------------- |
-| Author report          | [author-report.ts](../examples/advanced/author-report.ts) | Offline SQL, or migrated + seeded example database |
-| Repeatable bulk import | [bulk-import.ts](../examples/advanced/bulk-import.ts)     | PostgreSQL URL; creates and removes its own schema |
-| Concurrent work queue  | [work-queue.ts](../examples/advanced/work-queue.ts)       | PostgreSQL URL; creates and removes its own schema |
+| Recipe                                                                       | Source                                                    | Setup                                                                             |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [Author report](#1-author-analytics-three-ctes-windows-and-nested-results)   | [author-report.ts](../examples/advanced/author-report.ts) | Offline SQL, or a [seeded database](../examples/README.md#set-up-a-test-database) |
+| [Repeatable bulk import](#2-bulk-import-resolve-keys-batch-upsert-commit)    | [bulk-import.ts](../examples/advanced/bulk-import.ts)     | PostgreSQL URL; creates and removes its own schema                                |
+| [Concurrent work queue](#3-work-queue-concurrent-claims-and-expiring-leases) | [work-queue.ts](../examples/advanced/work-queue.ts)       | PostgreSQL URL; creates and removes its own schema                                |
 
 ## 1. Author analytics: three CTEs, windows and nested results
 
 **Goal:** find authors with enough publications since a date, calculate totals
 over all qualifying publications and include only each author's best N posts,
 with optional editor and many-to-many tags.
+
+The query uses three common table expressions (CTEs). Each gives a name to a
+step inside the SQL statement. The important choice is where to filter: count
+all qualifying posts first, then limit the list shown for each author.
 
 ```sh
 # No DATABASE_URL: print SQL and parameters.

@@ -3,10 +3,15 @@
 [← Symmetria](../README.md) · [API reference](reference.md) ·
 [Advanced recipes](advanced.md) · [Runnable examples](../examples/README.md)
 
-Start here after [getting started](../README.md#get-started). This guide
-explains the everyday choices: defining data, connecting, choosing a result
-shape and following relationships. Apply your migrations before running
-database-backed examples.
+A post has one author and may have an editor. Use those two relationships to
+learn when to select a field, when to return a nested object and when to join
+tables explicitly.
+
+The examples use the schema below. In a new project, follow
+[Get started](../README.md#get-started), replacing its schema with this one
+before generating the first migration. You can also call `appSchema.posts(...)`
+instead of `db.posts(...)` and inspect the result with `toSQL()` without a
+database.
 
 ## 1. Describe data once, connect where needed
 
@@ -14,12 +19,13 @@ A schema describes tables and relationships. It can generate SQL without opening
 a connection, so migrations can import it independently of your application.
 
 ```ts
-// schema.ts
+// src/database/schema.ts
 import { schema, table, one, maybe, many, int, text, bigint } from "symmetria";
 
 const users = table({
   id: int.auto,
   name: text,
+  email: text.unique,
   posts: many,
   edited: many,
 });
@@ -32,32 +38,30 @@ const posts = table({
   views: bigint.default(0n),
 });
 
-export const model = schema({ users, posts });
+export const appSchema = schema({ users, posts });
 ```
 
 `author: one(users.posts)` declares a required foreign key. It gives a post an
 `authorId` column and an `author` relationship, and a user the `posts` it names
 on the other side. `editor` is optional, so `editorId` can be `null`, and its
-slot distinguishes a user's edited posts from authored posts. The older spelling
-is still accepted: `author: users.index` and
-`editor: users.nullable.index.inverse("edited")` declare the same tables.
-Without `.index` (`author: users`) the key column gets no index, which `one()`
-and `maybe()` always create
-([relations](reference.md#relations-one-maybe-many)). Existing databases rarely
-follow one convention: `users.by("email")` references a unique column instead of
-the primary key, `users.column("created_by")` keeps a legacy column name,
-`.named("User")` sets any table or column name, and
-`schema(…, { casing: "preserve" })` keeps camelCase keys as SQL names, as
-databases created by Prisma use them.
+slot distinguishes a user's edited posts from authored posts. Both `one()` and
+`maybe()` create an index by default. Use `.noIndex` to skip it. See
+[relations](reference.md#relations-one-maybe-many) for the available modifiers.
+
+### Connect the schema
+
+The generated connection imports `appSchema`. Here is the equivalent setup with
+a pool of up to ten connections. Import `db` from this module in the following
+examples.
 
 ```ts
-// database.ts
+// src/database/index.ts
 import { createDatabase } from "symmetria";
 import { postgres } from "symmetria/pg";
-import { model } from "./schema.ts";
+import { appSchema } from "./schema.ts";
 
 export const db = createDatabase({
-  schema: model,
+  schema: appSchema,
   driver: postgres({ url: process.env.DATABASE_URL!, max: 10 }),
 });
 ```
@@ -100,21 +104,24 @@ the type of a field they return depends on the filter they add: an explicit
 and `whereNotNull(column)`, which adds `IS NOT NULL` and returns the column
 without `null` in its type.
 
-Queries are immutable. Building a query or calling `toSQL()` does not execute
-it. `await query` runs it (`query.execute()` is the same as a method, for where
-a promise is needed). Choose a terminal method to express cardinality:
+### How many rows do you expect?
+
+Building a query or calling `toSQL()` does not execute it. Use `await query` to
+run the query, or `query.execute()` when a function expects a promise. Choose a
+method based on what your application should do if the query returns zero rows
+or more than one:
 
 | Method             | Result                | What it checks                |
 | ------------------ | --------------------- | ----------------------------- |
-| `await query`      | Array, possibly empty | No cardinality restriction    |
+| `await query`      | Array, possibly empty | Accepts any number of rows    |
 | `query.first()`    | First row or `null`   | Requests at most one row      |
 | `query.maybeOne()` | One row or `null`     | Rejects multiple rows         |
 | `query.one()`      | One row               | Rejects zero or multiple rows |
 
-Use an ordering when "first" must be predictable. A row is read by its key with
-`await db.posts.get(1)`, which rejects when there is none, or
-`await db.posts.find(1)`, which resolves to `null`; a unique key is given by its
-columns, `db.users.find({ email })`.
+Use `orderBy` when the first row must be predictable. If you already know the
+key, `await db.posts.get(1)` rejects when the post is missing, while
+`await db.posts.find(1)` returns `null`. For a unique column, pass an object:
+`await db.users.find({ email: "ada@example.com" })`.
 
 ## 3. Choose a flat field or a nested result
 
@@ -230,7 +237,7 @@ columns, or takes a shape callback:
 ```ts
 await db.$transaction(async (transaction) => {
   const author = await transaction.users
-    .insert({ name: "Ada" })
+    .insert({ name: "Ada", email: "ada@example.com" })
     .returning("id");
 
   await transaction.posts.insert({
@@ -241,6 +248,11 @@ await db.$transaction(async (transaction) => {
   });
 });
 ```
+
+The first run creates Ada and her post. If the email already exists, PostgreSQL
+rejects the insert and the transaction does not add a post. To attach a post to
+an existing user, replace the insert with
+`await transaction.users.get({ email: "ada@example.com" })`.
 
 A single-row insert with `returning` returns an object; a bulk insert returns an
 array. Await every operation inside a transaction and use the supplied
@@ -307,15 +319,28 @@ creates the indexes and a hidden embedding column, `insert()` fills it, and
 in one statement. See
 [search by words and meaning](reference.md#search-by-words-and-meaning).
 
-Tables that relate through plain columns, without a foreign key, declare the
-join predicate once:
+### Relate tables without a foreign key
+
+In a separate legacy schema, a post might store an author's name instead of an
+ID. Define how the two columns match once:
 
 ```ts
-const posts = table({ id: int.auto, title: text, authorName: text }).relations(
-  (post, { to }) => ({
-    author: to(users).one((user) => post.authorName.is(user.name)),
-  }),
-);
+const users = table({
+  id: int.auto,
+  name: text,
+});
+const posts = table({
+  id: int.auto,
+  title: text,
+  authorName: text,
+}).relations((post, { to }) => ({
+  author: to(users).one((user) => post.authorName.is(user.name)),
+}));
+const legacy = schema({ users, posts });
+const byAuthor = legacy.posts((post) => ({
+  title: post.title,
+  author: post.author.name,
+}));
 ```
 
 `post.author.name`, nested `post.author(...)` and `innerJoin(post.author)` then
@@ -324,17 +349,31 @@ guarantees a match. When several users share the name, `one()` takes the first
 match by the target's primary key, so a post never appears twice. Nothing is
 added to the database or to migrations.
 
-Large results do not have to fit in memory:
-`for await (const row of query.stream({ size: 1000 }))` reads through a
-server-side cursor inside one transaction. The loop holds one of the pool's
-connections: when it asks for no row for a minute while other queries wait for a
-connection, the stream ends, gives its connection back and fails when read on
-(`idleTimeoutMs` changes the minute; see
-[streaming rows](reference.md#streaming-rows)).
-`$transaction(fn, { retries: 3 })` repeats the callback after serialization
-failures and deadlocks. `Infer<typeof db.users>`, `InferInsert<typeof db.users>`
-and `InferUpdate<typeof db.users>` name the row, insert and update types when a
-function signature needs them.
+## 8. Read large results in batches
+
+To export many rows, build a query without a total limit. Using `limit: 20`
+would stop the export after twenty rows, even with a larger batch size.
+
+```ts
+const exportPosts = db.posts(({ id, title }) => ({ id, title }), {
+  orderBy: { id: "asc" },
+});
+
+for await (const row of exportPosts.stream({ size: 1000 })) {
+  console.log(row.id, row.title);
+}
+```
+
+The loop receives one row at a time. The driver fetches up to 1,000 rows at a
+time through a PostgreSQL cursor and keeps one pool connection for the
+transaction. If another query is waiting for a connection and the consumer stops
+asking for rows for a minute, the stream releases the connection and the next
+read fails. See [streaming rows](reference.md#streaming-rows) for
+`idleTimeoutMs`.
+
+For a web page where the user might come back later, use
+[cursor pages](reference.md#cursor-pages) instead. Save the next cursor with the
+filters and ordering and request another page only when the user asks.
 
 ## Where to go next
 
@@ -342,6 +381,10 @@ function signature needs them.
 - [Reusable shapes](reference.md#reusable-projections) for shared projections.
 - [Scopes](reference.md#scoped-databases) for tenant and visibility filters that
   also check every row a scoped write leaves behind.
+- [SQL names](reference.md#sql-names) for existing tables with different naming
+  conventions, and
+  [reference modifiers](reference.md#reference-modifiers-and-the-earlier-spelling)
+  for keys that point at a unique column instead of the primary key.
 - [Full-text search](reference.md#full-text-search),
   [vectors](reference.md#vectors-pgvector) and
   [relations without a foreign key](reference.md#relations-without-a-foreign-key).
@@ -349,6 +392,12 @@ function signature needs them.
   [transactions](reference.md#transactions) with retries.
 - [API reference](reference.md) for precise rules and advanced SQL.
 - [Kit](../packages/kit/README.md) for migrations and interactive tools.
+
+Use `Infer<typeof db.users>`, `InferInsert<typeof db.users>` and
+`InferUpdate<typeof db.users>` to name the row, insert and update types in a
+function signature. For transactions that may need to run again after a
+serialization failure or deadlock, see the `retries` option in
+[transactions](reference.md#transactions).
 
 Application imports come from `symmetria`, a driver (`symmetria/bun` or
 `symmetria/pg`), the feature entries used above (`symmetria/vector`,

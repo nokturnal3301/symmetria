@@ -1,67 +1,72 @@
 # Runnable examples
 
-Bun programs using the public `symmetria` and `symmetria-kit` imports, from
-focused API examples to complete multi-step recipes. The shared schema is split
-across `schema/users.ts`, `schema/posts.ts` and `schema/tags.ts`; it can also
-compile queries without a connection. Every read uses a shape callback: field
-keys describe results and `$` keys control SQL. For a guided introduction, start
-with [Core concepts](../docs/guide.md). For the larger programs, read
-[Advanced recipes](../docs/advanced.md).
+Start with a query that prints SQL without a database, or
+[choose an example by task](#find-an-example). Each file is a Bun program unless
+marked for Node.js.
 
-For a new web project, see the
-[Next.js, Hono and Elysia starters](../starters/README.md).
+## Print SQL offline
 
-From the repository root:
+From the repository root, install the dependencies and build the packages. Leave
+`DATABASE_URL` unset for this step.
 
 ```sh
 bun install --frozen-lockfile
 bun run build
-
-# Print SQL and parameters without PostgreSQL.
 bun examples/queries.ts
 bun examples/shapes.ts
+```
 
-# Generate the example migration offline into .symmetria-examples/migrations/.
+`queries.ts` prints two SQL statements and their parameters. Look at the
+projection to see which fields come back. The options object controls `where`,
+`orderBy` and `limit`. In the nested query, the limit applies to each author's
+posts, not to the entire result.
+
+The shared schema lives in [`users.ts`](schema/users.ts),
+[`posts.ts`](schema/posts.ts) and [`tags.ts`](schema/tags.ts). In these examples
+`state` is either `"draft"` or `"published"`; the smaller
+[Get started](../README.md#get-started) schema uses a boolean instead. For a
+walkthrough, read [Core concepts](../docs/guide.md). For a new web project, use
+the [Next.js, Hono and Elysia starters](../starters/README.md).
+
+## Set up a test database
+
+Create an empty PostgreSQL database. Generate the migration offline, review the
+SQL in `.symmetria-examples/migrations/`, then set your connection URL, apply
+the migration and seed the tables.
+
+```sh
 bun packages/kit/src/cli/index.ts generate initial --config examples/symmetria.config.ts
-
-# Use an empty example database, then apply the migration and seed.
 export DATABASE_URL=postgres://user:password@localhost/symmetria_examples
 bun packages/kit/src/cli/index.ts migrate --config examples/symmetria.config.ts
 bun examples/seed.ts
-
-bun examples/read.ts
-bun examples/write.ts
-bun examples/transactions.ts
-bun examples/analytics.ts
-bun examples/shapes.ts
-bun examples/inspect.ts
-bun examples/profile.ts
-bun examples/advanced/author-report.ts
-
-# Standalone demos with their own isolated schema (only DATABASE_URL is needed).
-bun examples/search.ts
-bun examples/vectors.ts
-bun examples/legacy.ts
 ```
 
-| File                        | Demonstrates                                                                                                                          |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `queries.ts`                | Automatic joins, nested collections, per-parent limits and relation filters                                                           |
-| `read.ts`                   | Cursor pages on root columns and a prepared unique-key lookup                                                                         |
-| `write.ts`                  | Atomic nested insert, unique-key connect, connect-or-create tags, bigint increment and deletion                                       |
-| `transactions.ts`           | Row lock and savepoint rollback while retaining the outer transaction                                                                 |
-| `analytics.ts`              | Window ranking through a typed CTE                                                                                                    |
-| `shapes.ts`                 | Reusable projections, enum CASE, relation aggregates, FK JOINs, CTEs and window top-N                                                 |
-| `inspect.ts`                | Query inspector with estimated EXPLAIN; interactive in a TTY                                                                          |
-| `profile.ts`                | A named trace with SQL/build/driver/decode timings                                                                                    |
-| `profile-live.ts`           | Live HTTP traffic, nested reads versus N+1, a slow query and an intentional error                                                     |
-| `node/read.ts`              | The same query API on Node.js with the `symmetria/pg` adapter: `node examples/node/read.ts`                                           |
-| `search.ts`                 | Full-text search: weighted document, GIN index, ranking, headlines, `count()` and `exists()`                                          |
-| `vectors.ts`                | pgvector `vector(3)` column, HNSW index with operator class, cosine nearest neighbours                                                |
-| `legacy.ts`                 | Keys by unique column with legacy names, relations without a foreign key, `date`/`inet`/`bytea`, conditional upsert, paging both ways |
-| `advanced/author-report.ts` | Three CTEs, per-author window top-N, prepared filters, exact totals, optional editor and nested tags                                  |
-| `advanced/bulk-import.ts`   | 500-post transactional import, deduplication, batched upserts, junction keys, replay and rollback                                     |
-| `advanced/work-queue.ts`    | Concurrent SKIP LOCKED claims, leases, recovery, atomic attempts and stale-acknowledgement rejection                                  |
+The seed creates Ada, four posts and two tags. Run the first read:
+
+```sh
+bun examples/read.ts
+```
+
+Three posts are published; one is a draft. The first page contains two posts and
+a cursor. The second contains the third post and `nextCursor: null`. The draft
+appears on neither page.
+
+## Find an example
+
+Open a file to read its source. Run it from the repository root with
+`bun examples/<file>`, for example `bun examples/transactions.ts`.
+
+### Read and write data
+
+| Source                               | What to look for                                                                      |
+| ------------------------------------ | ------------------------------------------------------------------------------------- |
+| [`queries.ts`](queries.ts)           | Join the author and editor, then limit posts separately for each author.              |
+| [`read.ts`](read.ts)                 | Follow a cursor to the next page and look up a post by its unique slug.               |
+| [`write.ts`](write.ts)               | Connect an existing author, find or create tags, increment views and delete the post. |
+| [`transactions.ts`](transactions.ts) | Lock a row and undo just the changes made inside a savepoint.                         |
+| [`analytics.ts`](analytics.ts)       | Rank rows with a window function in a common table expression (CTE).                  |
+| [`shapes.ts`](shapes.ts)             | Reuse fields, map enum labels, compute totals and return the top posts per author.    |
+| [`node/read.ts`](node/read.ts)       | Read the feed using `symmetria/pg`. Run `node examples/node/read.ts`.                 |
 
 Generation, migration and seeding can be repeated safely. Generated files live
 in the ignored `.symmetria-examples/` directory at the repository root, keeping
@@ -86,6 +91,26 @@ timestamp returns `Date | null`. Empty collections remain `[]`, and counts
 return `0`. See the [API reference](../docs/reference.md) for the full
 contracts.
 
+### Inspect and profile
+
+| Source                               | What to look for                                                                          |
+| ------------------------------------ | ----------------------------------------------------------------------------------------- |
+| [`inspect.ts`](inspect.ts)           | Open the SQL, its parameters and the PostgreSQL plan in a terminal.                       |
+| [`profile.ts`](profile.ts)           | Separate time spent building SQL, waiting for the driver and decoding rows.               |
+| [`profile-live.ts`](profile-live.ts) | Compare one nested query with six separate reads in the [live demo](#live-profiler-demo). |
+
+### Search and advanced workflows
+
+| Source                                                   | What to look for                                                                 |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| [`search.ts`](search.ts)                                 | Rank full-text matches, highlight words and index the search document with GIN.  |
+| [`vectors.ts`](vectors.ts)                               | Find nearby vectors by cosine distance with pgvector and an HNSW index.          |
+| [`legacy.ts`](legacy.ts)                                 | Map legacy column names, join without a foreign key and page in both directions. |
+| [`advanced/author-report.ts`](advanced/author-report.ts) | Count all qualifying posts while showing only the best two per author.           |
+| [`advanced/bulk-import.ts`](advanced/bulk-import.ts)     | Import 500 posts in batches, replay the import and check rollback.               |
+| [`advanced/work-queue.ts`](advanced/work-queue.ts)       | Claim jobs concurrently with `SKIP LOCKED` and recover expired leases.           |
+| [`advanced/index-advice.ts`](advanced/index-advice.ts)   | Add a composite index and check that the same posts come back.                   |
+
 ## Advanced standalone demos
 
 The author report prints SQL offline, or runs against the regular
@@ -97,9 +122,13 @@ server does not ship pgvector.
 
 ```sh
 env -u DATABASE_URL bun examples/advanced/author-report.ts
-DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/bulk-import.ts
-DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/work-queue.ts
-DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/index-advice.ts
+export DATABASE_URL=postgres://user:password@localhost/testdb
+bun examples/search.ts
+bun examples/vectors.ts
+bun examples/legacy.ts
+bun examples/advanced/bulk-import.ts
+bun examples/advanced/work-queue.ts
+bun examples/advanced/index-advice.ts
 ```
 
 These demos contain executable assertions. See
@@ -137,7 +166,11 @@ Use **↑/↓** to select, **Enter** to open a request and then its SQL/paramete
 `curl -X POST http://127.0.0.1:7332/stop`. `PROFILE_PORT` and `DEMO_PORT`
 override the default profiler/application ports 7331/7332.
 
-To change the schema:
+## Change the example schema
+
+Point `DATABASE_URL` back at the seeded database. After editing one of the
+schema files, inspect the model, review the diff and generate the migration.
+Check the SQL before applying it.
 
 ```sh
 bun packages/kit/src/cli/index.ts inspect --config examples/symmetria.config.ts

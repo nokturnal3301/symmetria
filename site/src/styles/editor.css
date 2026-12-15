@@ -349,10 +349,11 @@ footer .icon {
 .params:not(:has([data-bind])) .copy-button {
   display: none;
 }
-.panels {
+.panels,
+.bound-query {
   --bind: #ffa4c6;
 }
-[data-theme="light"] .panels {
+[data-theme="light"] :is(.panels, .bound-query) {
   --bind: #ab2459;
 }
 [data-bind] {

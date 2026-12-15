@@ -1,3 +1,9 @@
+import { linkParameters } from "../playground/bindings";
+import { methods, normalizeQuery } from "./keywords";
+
+const example = document.querySelector<HTMLElement>(".bound-query");
+if (example) linkParameters(example);
+
 const focusButton = document.querySelector<HTMLButtonElement>("#focus");
 if (focusButton) {
   const shell = document.querySelector<HTMLElement>(".shell")!;
@@ -10,7 +16,7 @@ if (focusButton) {
     if (event.key === "Escape" && !document.querySelector("dialog[open]"))
       setFocus(false);
   });
-  const contents = shell.querySelector("details");
+  const contents = shell.querySelector<HTMLDetailsElement>(".contents");
   contents?.addEventListener("click", (event) => {
     if ((event.target as Element).closest("a")) contents.open = false;
   });
@@ -35,15 +41,20 @@ if (toc.length) {
     const distance = Math.max(1, box.height - window.innerHeight + 100);
     const read = Math.min(1, Math.max(0, (100 - box.top) / distance));
     progress.style.transform = `scaleX(${read})`;
-    const index = headings.findLastIndex(
-      (h) => h.getBoundingClientRect().top <= 125,
-    );
+    const index =
+      read === 1
+        ? headings.length - 1
+        : headings.findLastIndex((h) => h.getBoundingClientRect().top <= 125);
     if (index === current) return;
     toc[current]?.removeAttribute("aria-current");
     current = index;
     const link = toc[index];
     if (overview && start) {
-      const gettingStarted = link?.hash === "#get-started";
+      const gettingStarted = [
+        "#get-started",
+        "#new-database",
+        "#existing-database",
+      ].includes(link?.hash ?? "");
       (gettingStarted ? overview : start).removeAttribute("aria-current");
       (gettingStarted ? start : overview).setAttribute("aria-current", "page");
     }
@@ -59,4 +70,65 @@ if (toc.length) {
   window.addEventListener("scroll", update, { passive: true });
   new ResizeObserver(update).observe(article);
   update();
+}
+
+const directory = document.querySelector<HTMLElement>(".catalog");
+if (directory) {
+  // A bookmarked reference.html#... opens the same heading in its chapter.
+  function followBookmark() {
+    const target = document.getElementById(location.hash.slice(1));
+    if (target instanceof HTMLAnchorElement && directory?.contains(target))
+      location.replace(target.href);
+  }
+  followBookmark();
+  window.addEventListener("hashchange", followBookmark);
+  const field = document.querySelector<HTMLInputElement>("#filter-topics")!;
+  const expand = document.querySelector<HTMLButtonElement>("#expand-topics")!;
+  const empty = document.querySelector<HTMLElement>("#no-topics")!;
+  const topics = [...directory.querySelectorAll<HTMLElement>(".topic")];
+  const visible = () =>
+    topics
+      .filter((topic) => !topic.hidden)
+      .map((topic) => topic.querySelector("details")!);
+  function describe() {
+    const items = visible();
+    const open = items.length > 0 && items.every((item) => item.open);
+    expand.firstChild!.textContent = open ? "Collapse all " : "Expand all ";
+    expand.setAttribute("aria-expanded", String(open));
+    expand.disabled = items.length === 0;
+    empty.hidden = items.length > 0;
+  }
+  expand.onclick = () => {
+    const open = expand.getAttribute("aria-expanded") !== "true";
+    for (const item of visible()) item.open = open;
+    describe();
+  };
+  directory.addEventListener("toggle", describe, true);
+  field.oninput = () => {
+    const query = normalizeQuery(field.value);
+    const terms = query.split(/\s+/);
+    for (const topic of topics) {
+      const details = topic.querySelector("details")!;
+      const links = [...details.querySelectorAll("a")];
+      const matches = links.filter((link) => {
+        const text = `${link.textContent.toLowerCase()} ${methods[link.id] ?? ""}`;
+        return terms.every((word) => text.includes(word));
+      });
+      const text = topic.textContent.toLowerCase();
+      topic.hidden =
+        !matches.length && !terms.every((word) => text.includes(word));
+      for (const link of links)
+        link.hidden = !!matches.length && !matches.includes(link);
+      details.open = !topic.hidden && !!query;
+      const count = matches.length || links.length;
+      details.querySelector("summary")!.firstChild!.textContent =
+        `${count} ${count === 1 ? "section" : "sections"} `;
+    }
+    describe();
+  };
+  empty.querySelector("button")!.onclick = () => {
+    document.querySelector<HTMLInputElement>("dialog input")!.value =
+      field.value;
+    document.getElementById("search")!.click();
+  };
 }

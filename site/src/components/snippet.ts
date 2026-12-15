@@ -2,7 +2,7 @@ import { StreamLanguage } from "@codemirror/language";
 import { shell } from "@codemirror/legacy-modes/mode/shell";
 import { typescriptLanguage } from "@codemirror/lang-javascript";
 import { PostgreSQL } from "@codemirror/lang-sql";
-import { escape, highlight } from "../playground/syntax";
+import { escape, highlight, queryPreview } from "../playground/syntax";
 import { copy, icon, ts } from "./icons";
 
 // Extend the shell grammar for the tools and file names used in the guides.
@@ -89,7 +89,7 @@ function expandTables(code: string) {
   return code;
 }
 
-export const snippet = (code: string, lang = "") => {
+export const snippet = (code: string, lang = "", parameters?: string) => {
   const [label, badge, language] =
     lang === "ts"
       ? (["TypeScript", ts, typescriptLanguage] as const)
@@ -97,13 +97,20 @@ export const snippet = (code: string, lang = "") => {
         ? (["Terminal", icon("terminal"), bash] as const)
         : lang === "sql"
           ? (["PostgreSQL", icon("database"), PostgreSQL.language] as const)
-          : (["Text", "", undefined] as const);
-  const lines = highlight(
-    lang === "ts" ? expandTables(code) : code,
-    language,
+          : lang === "json"
+            ? (["JSON", icon("reference"), typescriptLanguage] as const)
+            : (["Text", "", undefined] as const);
+  const file = lang === "ts" && code.match(/^\/\/ ([\w./-]+\.ts)\n/)?.[1];
+  const preview = parameters && queryPreview(code, parameters);
+  const lines = (
+    preview
+      ? preview.sql
+      : highlight(lang === "ts" ? expandTables(code) : code, language)
   ).split("\n");
-  return `<figure class="snippet ${lang === "ts" && lines.length > 3 ? "numbered" : ""}">
-    <figcaption>${badge}${label}<button class="icon-button wrap-button" title="Wrap lines" aria-label="Wrap lines" aria-pressed="${lang === "sh"}">${icon("wrap")}</button>${copy("code")}</figcaption>
-    <pre><code class="language-${escape(lang)}">${lines.map((line) => `<span class="line">${line}</span>`).join("\n")}</code></pre>
+  const source = preview ? `id="sql" data-source="${escape(code)}"` : "";
+  return `<figure class="snippet${lang === "ts" && lines.length > 3 ? " numbered" : ""}${preview ? " bound-query" : ""}">
+    <figcaption>${badge}${file ? escape(file) : label}<button class="icon-button wrap-button" title="Wrap lines" aria-label="Wrap lines" aria-pressed="true">${icon("wrap")}</button>${copy("code")}</figcaption>
+    <pre><code ${source} class="language-${escape(lang)}">${lines.map((line) => `<span class="line">${line}</span>`).join("\n")}</code></pre>
+    ${preview ? `<div class="params">Parameters<pre id="parameters" data-source="${escape(parameters!)}">${preview.parameters}</pre>${copy("parameters")}</div>` : ""}
   </figure>\n`;
 };

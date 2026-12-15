@@ -1,0 +1,133 @@
+# Your first query
+
+Read up to ten published posts with their authors’ names. You can
+[try the query in the playground](https://nokturnal3301.github.io/symmetria/playground.html)
+before you install anything. It compiles TypeScript into PostgreSQL without
+connecting to a server.
+
+## Describe the tables
+
+One user can write many posts. Each post must have one author. In PostgreSQL,
+the `author_id` column on each post points to the `id` of a user.
+
+<div class="relation-map" role="img" aria-label="One user can have many posts. Each posts.author_id points to users.id.">
+  <div><small>One user</small><span>users.<b>id</b></span></div>
+  <svg viewBox="0 0 160 60" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id="relation"><stop stop-color="var(--doc-api)"/><stop offset="1" stop-color="var(--doc-package)"/></linearGradient></defs>
+    <path d="M0 30H160 M40 30C90 30 78 6 125 6H160 M40 30C90 30 78 54 125 54H160"/>
+  </svg>
+  <div><small>Many posts</small><span>posts.<b>author_id</b></span></div>
+</div>
+
+In TypeScript, `one(users.posts)` connects the two sides and supplies
+`authorId`. You don’t have to declare the key a second time.
+
+```ts
+// {{schema}}
+```
+
+`schema()` gives you a typed way to build queries. It doesn’t create tables in
+PostgreSQL. To follow along locally, run `npm install symmetria` or
+`bun add symmetria` in a TypeScript project. Save this block and the next two in
+`preview.ts`.
+
+## Choose the result
+
+The first argument describes the fields you want back. The second controls which
+rows qualify, how PostgreSQL sorts them and when it stops.
+
+```ts
+// {{query}}
+```
+
+`author: author.name` returns a string under the key `author`. Selecting a
+single related field keeps the result flat. `published` and `id` are used to
+find the rows but aren’t part of the result.
+
+## Read the SQL
+
+Print the statement and its parameters without running it:
+
+```ts
+console.log(query.toSQL());
+```
+
+Run `bun preview.ts` or `node preview.ts` with Node.js 24.11 or later. Select
+`$1` below to see which value the driver sends to PostgreSQL. The generated
+alias `__symmetria_path_0` refers to the author’s row in `users`.
+
+```sql
+{{sql}}
+```
+
+| TypeScript                | What PostgreSQL does                                                                    |
+| ------------------------- | --------------------------------------------------------------------------------------- |
+| `author.name`             | Joins the post to its author by ID. The required relation uses `INNER JOIN`.            |
+| `published: true`         | Compares the column to `$1`. The driver sends `true` separately as the first parameter. |
+| `orderBy: { id: "desc" }` | Starts with the highest post ID.                                                        |
+| `limit: 10`               | Returns at most ten matching posts, even if more qualify.                               |
+
+> **Try it:** change `published: true` to `published: false` in the
+> [playground](https://nokturnal3301.github.io/symmetria/playground.html) and
+> press **Compile SQL**. The parameter changes, but the SQL still says `$1`. Now
+> change `10` to `3` and compile again: this time the SQL itself changes to
+> `LIMIT 3`.
+
+## Run it against PostgreSQL
+
+Follow [Get started](../../README.md#get-started) to create and migrate the
+tables in a new database. To give the query something to read, run this SQL once
+in that empty database. It creates Ada and two posts. Only one is published.
+
+```sql
+WITH author AS (
+  INSERT INTO users (name, email)
+  VALUES ('Ada', 'ada@example.org')
+  RETURNING id
+)
+INSERT INTO posts (author_id, title, published)
+SELECT author.id, post.title, post.published
+FROM author
+CROSS JOIN (VALUES
+  ('Typed SQL', true),
+  ('Unfinished draft', false)
+) AS post(title, published);
+```
+
+The generated connection replaces the offline schema. Save this complete script
+in your project root:
+
+```ts
+// read.ts
+import { db } from "./src/database/index.ts";
+
+// {{query}}
+
+try {
+  const posts = await query;
+  console.log(posts);
+} finally {
+  await db.$close();
+}
+```
+
+Run `bun read.ts` or `node --env-file-if-exists=.env read.ts`. The result
+contains just the published post:
+
+```json
+[{ "title": "Typed SQL", "author": "Ada" }]
+```
+
+Close the pool at the end of a script. In a web server, share it across requests
+and close it when the server shuts down.
+
+## Check the result
+
+- **Got `[]`?** Check that the database has posts with `published` set to
+  `true`. New posts default to `false` in this schema.
+- **Missing table?** Check that the migration ran against the same
+  `DATABASE_URL` your script uses.
+- **Need an array of posts per author?** Start from `db.users` and select
+  `posts` inside the projection. The
+  [nested result example](../../docs/guide.md#an-object-or-collection-inside-the-current-row)
+  shows where to put a limit that applies to each author separately.
