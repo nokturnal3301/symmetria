@@ -96,7 +96,7 @@ async function readPage(id: string, path: string) {
 
 Symmetria turns a TypeScript result shape into a PostgreSQL query. Ask for a list of users and up to three published posts per user, and PostgreSQL returns both in one statement.
 
-${md.slice(md.indexOf("```ts"))}`);
+${md.slice(md.indexOf("## "))}`);
   if (id === "first-query") {
     return sections(
       md

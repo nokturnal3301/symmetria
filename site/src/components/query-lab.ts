@@ -1,33 +1,19 @@
-import {
-  bigint,
-  int,
-  jsonb,
-  many,
-  maybe,
-  schema,
-  table,
-  text,
-  when,
-} from "../../../packages/runtime/src";
+import { readFileSync } from "node:fs";
+import { when } from "../../../packages/runtime/src";
 import { typescriptLanguage } from "@codemirror/lang-javascript";
 import { escape, highlight } from "../playground/syntax";
 import { icon } from "./icons";
+import { db } from "./lab-schema";
+import { schemaSource, schemaTree } from "./sample-schema";
 import { snippet } from "./snippet";
 
 // Compile at build time. Only the switch controls run in the browser.
-const users = table({
-  id: int,
-  name: text,
-  edited: many,
-});
-const posts = table({
-  id: int,
-  title: text,
-  views: bigint,
-  editor: maybe(users.edited),
-  metadata: jsonb<{ theme?: string | null }>(),
-});
-const db = schema({ users, posts });
+const labSchema = readFileSync(
+  new URL("./lab-schema.ts", import.meta.url),
+  "utf8",
+).replace(/^import \{[^}]+\}/, (list) =>
+  list.replace(/\s+/g, " ").replace(", }", " }"),
+);
 const searchPosts = (title?: string, minViews?: number) =>
   db.posts(({ title, views }) => ({ title, views }), {
     where: (post) => [
@@ -53,11 +39,13 @@ type Example = {
 type Lab = {
   title: string;
   values: [string, string, string, string];
+  focus: string | [string, string, string];
   examples: [Example, Example, Example];
 };
 const labs: Record<string, Lab> = {
   filters: {
     title: "Try optional filters",
+    focus: ["posts.title posts.views", "posts.views", "posts"],
     values: ["42 views", "16 views", "35 views", "0 views"],
     examples: [
       {
@@ -88,6 +76,11 @@ const labs: Record<string, Lab> = {
   },
   joins: {
     title: "Follow the editor",
+    focus: [
+      "posts.editor users.name",
+      "posts.editor users.id users.name",
+      "posts.editor",
+    ],
     values: ["Ada", "null", "Lin", "null"],
     examples: [
       {
@@ -121,6 +114,7 @@ const labs: Record<string, Lab> = {
   },
   search: {
     title: "Compare search modes",
+    focus: "posts.title",
     values: ["In order", "SQL only", "Typed only", "Reversed"],
     examples: [
       {
@@ -155,6 +149,7 @@ const labs: Record<string, Lab> = {
   },
   json: {
     title: "Compare JSON values",
+    focus: "posts.metadata",
     values: ['"dark"', "Missing key", '"light"', "JSON null"],
     examples: [
       {
@@ -201,11 +196,12 @@ export function queryLab(id: string) {
   );
   const cases = examples.map((example, i) => {
     const { sql, parameters } = example.query.toSQL();
-    return `<div ${i ? "hidden" : ""} data-matches="${example.matches.join(" ")}">
+    const fields = typeof lab.focus === "string" ? lab.focus : lab.focus[i]!;
+    return `<div ${i ? "hidden" : ""} data-matches="${example.matches.join(" ")}" data-fields="${escape(fields)}">
       ${snippet(sql, "sql", JSON.stringify(parameters, null, 2), `${id}-${i}-`)}
     </div>`;
   });
-  const html = `<div class="lab" id="try-${id}" hidden>
+  const html = `${schemaSource(`${id}-schema`, labSchema)}<div class="lab" id="try-${id}" hidden>
     <div class="lab-head">${icon("trace")}${title}<span>Sample data</span></div>
     <div class="lab-choices" role="group" aria-label="${title}">${choices.join("")}</div>
     <div class="lab-code">${examples.map((v, i) => `<pre ${i ? "hidden" : ""}>${highlight(v.expression, typescriptLanguage)}</pre>`).join("")}</div>
@@ -220,6 +216,10 @@ export function queryLab(id: string) {
         .join("")}
     </div>
     <div class="lab-result" role="status" aria-atomic="true">${examples.map((v, i) => `<div ${i ? "hidden" : ""}><strong>${v.matches.length} of ${rows.length} ${v.matches.length === 1 ? "matches" : "match"}.</strong> ${escape(v.explanation)}</div>`).join("")}</div>
+    <details class="lab-schema"><summary>${icon("nested")}Schema <span></span>${icon("down")}</summary>
+      ${schemaTree(labSchema)}
+      <button class="lab-source" popovertarget="${id}-schema">${icon("examples")}View schema.ts</button>
+    </details>
     <details><summary>${icon("database")}Inspect SQL and parameters ${icon("down")}</summary>${cases.join("")}</details>
   </div>`;
   return {

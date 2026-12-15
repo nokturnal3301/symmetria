@@ -3,13 +3,14 @@ import { compileQuery } from "../../bundle/compile-query";
 import { samples, schema } from "../playground/samples";
 import { escape, highlight, queryPreview } from "../playground/syntax";
 import { copy, icon, ts } from "./icons";
+import { schemaSource, schemaTree, sourceButton } from "./sample-schema";
 
 export const editor = (home: boolean) => {
   const example = samples[0]!.code;
   const preview = home ? compileQuery(schema + example) : undefined;
   const output = preview && queryPreview(preview.sql, preview.parameters, true);
   return `
-<div class="workbench">
+<div class="workbench"${home ? ' id="show-schema"' : ""}>
   <div class="tools">
     ${
       home
@@ -20,11 +21,22 @@ export const editor = (home: boolean) => {
     }
   </div>
   <div class="panels">
-    <section>
-      <div class="panel-heading">${ts}TypeScript ${home ? '<span class="hint">Editable</span>' : ""}
+    <section class="source-pane">
+      ${home ? `<div class="panel-heading schema-heading">${icon("nested")}Schema ${sourceButton("schema-file")}</div>` : ""}
+      <div class="panel-heading query-heading">
+        ${
+          home
+            ? `<span class="query-label">${ts}TypeScript</span>
+        <div class="source-tabs" role="group" aria-label="Source">
+          <button aria-pressed="true" aria-controls="editor">${ts}Query</button>
+          <button aria-pressed="false" aria-controls="schema-source">${icon("nested")}Schema</button>
+        </div>${sourceButton("schema-file")}`
+            : `${ts}TypeScript`
+        }
         <button class="icon-button" id="reset" title="Reset example" aria-label="Reset example">${icon("reset")}</button>
         ${copy("TypeScript", "copy-ts")}
       </div>
+      ${home ? schemaTree(schema, true) : ""}
       <div id="editor">${home ? `<pre>${highlight(example, typescriptLanguage)}</pre>` : ""}</div>
     </section>
     <section>
@@ -57,6 +69,7 @@ export const editor = (home: boolean) => {
       : ""
   }
 </div>
+${home ? schemaSource("schema-file", schema) : ""}
 <script type="module" src="playground.js"></script>`;
 };
 

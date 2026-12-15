@@ -7,7 +7,7 @@ have a PostgreSQL plan, [review it offline](#review-a-saved-plan).
 ## Measure the whole request
 
 Use the `users` table from [Get started](../README.md#get-started). Save this as
-`profile.ts` beside `read.ts`. Run `bun profile.ts` or
+`profile.ts` in your project root. Run `bun profile.ts` or
 `node --env-file-if-exists=.env profile.ts` and leave the process running.
 
 ```ts

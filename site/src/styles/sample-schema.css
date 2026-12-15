@@ -1,0 +1,277 @@
+/* All three panes share a header baseline and a single work surface. */
+.schema-heading .nested,
+.source-tabs .nested {
+  color: var(--accent);
+}
+.view-source,
+.schema-file .copy-button {
+  margin-left: auto;
+}
+.source-tabs,
+.query-heading .view-source {
+  display: none;
+}
+.query-label,
+.source-tabs button,
+.lab-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+@media (min-width: 881px) {
+  /* Long nested SQL scrolls inside the pane rather than moving the footer. */
+  .index #sql {
+    flex: 1 1 0;
+    min-height: 0;
+  }
+}
+@media (min-width: 1121px) {
+  .index .panels {
+    --rail: clamp(196px, 16vw, 222px);
+    grid-template-columns: auto calc((100% - var(--rail)) * 0.51);
+  }
+  .index .panels .source-pane {
+    display: grid;
+    grid-template-columns: var(--rail) minmax(0, 1fr);
+    grid-template-rows: 48px 1fr;
+  }
+  .schema-heading,
+  #schema-source {
+    border-right: 1px solid var(--line);
+  }
+  .index #editor .cm-lineNumbers .cm-gutterElement {
+    padding-left: 8px;
+    min-width: 35px;
+  }
+  .index #editor > pre {
+    padding-left: 51px;
+  }
+  .index #editor .cm-scroller,
+  .index .panels pre {
+    font-size: clamp(13px, 1.02vw, 14px);
+  }
+}
+
+/* The schema is a field index, with type names in a quiet second column. */
+.schema-tree {
+  --row: 27px;
+  --gap: 13px;
+  padding: 14px 24px 14px 12px;
+  font: 12.5px / 1.4 var(--mono);
+  color: var(--text);
+}
+.tree-table {
+  --tone: var(--blue);
+}
+.tree-table + .tree-table {
+  --tone: var(--accent);
+  margin-top: var(--gap);
+}
+.tree-table [data-field] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--row);
+  border-radius: 5px;
+  padding-inline: 8px;
+  gap: 9px;
+  outline-offset: 0;
+}
+.tree-table > [data-field] {
+  color: var(--ink);
+  font-size: 13px;
+}
+.tree-table b {
+  font-weight: 550;
+}
+.tree-table .table {
+  width: 15px;
+  height: 15px;
+  color: var(--tone);
+}
+.tree-row {
+  position: relative;
+  margin-left: 23px;
+}
+.tree-row:before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--line);
+}
+.tree-row:nth-child(2):before {
+  top: 4px;
+}
+.tree-row:last-child:before {
+  bottom: 5px;
+}
+.tree-row small {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--dim);
+}
+.tree-table button:disabled {
+  opacity: 1;
+}
+.tree-row button:disabled {
+  color: var(--dim);
+}
+.tree-table button:enabled:hover {
+  background: var(--raised);
+}
+.tree-table :is(.lit, .lit:hover) {
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 11%, transparent);
+}
+.tree-row .lit small {
+  color: inherit;
+}
+
+/* The reverse collection and its author are two ends of one relation. */
+#schema-source .collection-row:after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: -12px;
+  height: calc(var(--row) * 3 + var(--gap));
+  width: 11px;
+  border: 1px solid var(--edge);
+  border-left: 0;
+  border-radius: 0 7px 7px 0;
+}
+#schema-source:has(.author-row .lit) .collection-row:after {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--blue));
+}
+.author-row:has(.author-mode:not([hidden])) small {
+  display: none;
+}
+.author-mode:not([hidden]) {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 21px;
+  padding: 0 3px 0 6px;
+  font-size: 11px;
+  color: var(--accent);
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.author-mode .down {
+  width: 12px;
+  height: 12px;
+}
+.author-mode select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+}
+.author-mode:is(:hover, :focus-within) {
+  outline: 1px solid var(--accent);
+}
+
+/* On smaller displays the tree and query share the same space. */
+@media (max-width: 1120px) {
+  .schema-heading,
+  .query-label,
+  .workbench:not(.show-tables) #schema-source,
+  .show-tables :is(#editor, #reset, #copy-ts) {
+    display: none;
+  }
+  .source-tabs {
+    display: flex;
+    gap: 17px;
+    height: 100%;
+  }
+  .source-tabs button {
+    position: relative;
+    color: var(--dim);
+    gap: 6px;
+  }
+  .source-tabs [aria-pressed="true"] {
+    color: var(--ink);
+  }
+  .source-tabs [aria-pressed="true"]:after {
+    content: "";
+    position: absolute;
+    inset: auto 0 -1px;
+    height: 2px;
+    background: var(--accent);
+  }
+  .show-tables .query-heading .view-source {
+    display: grid;
+  }
+  #schema-source {
+    --row: 32px;
+    padding: 14px 32px 14px 14px;
+  }
+}
+@media (min-width: 540px) and (max-width: 880px) {
+  .show-tables #schema-source {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6%;
+    padding-right: 14px;
+  }
+  #schema-source .tree-table {
+    margin: 0;
+  }
+  #schema-source .collection-row:after {
+    display: none;
+  }
+}
+
+/* Full, copyable TypeScript is available from the code icon. */
+.schema-file {
+  width: min(690px, 92vw);
+  padding: 0;
+  color: var(--text);
+  border: 1px solid var(--edge);
+  border-radius: 13px;
+  background: var(--panel);
+  box-shadow: 0 24px 90px #0004;
+}
+.schema-file::backdrop {
+  background: #04061066;
+  backdrop-filter: blur(4px);
+}
+.schema-file pre {
+  padding: 18px 22px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px / 1.7 var(--mono);
+  max-height: 72dvh;
+  overflow: auto;
+}
+.lab-schema summary span {
+  font: 12px / 1.5 var(--mono);
+  color: var(--dim);
+}
+.lab-schema .schema-tree {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6%;
+  padding: 0 var(--inset);
+}
+.lab-schema .tree-table {
+  margin: 0;
+}
+.lab-source {
+  color: var(--accent);
+  font-size: 13px;
+  margin: 12px var(--inset) 15px;
+}
+@container (max-width: 420px) {
+  .lab-schema .schema-tree {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+}

@@ -7,6 +7,8 @@ const paths = {
   right: "m9 6 6 6-6 6",
   join: "M14 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0Zm8 0a6 6 0 1 1-12 0 6 6 0 1 1 12 0Z",
   nested: "M4 4v11q0 3 3 3h5M4 6h8m0-3h8v6h-8zm0 12h8v6h-8z",
+  table:
+    "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 10h18M9 10v10",
   aggregate: "M4 19v-7m7 7V4m7 15V8",
   insert:
     "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM7 12h10m-5-5v10",

@@ -19,12 +19,39 @@
   <a href="#performance">Benchmarks</a>
 </p>
 
+## Schema and query
+
+One user can write many posts. Each post has one author. Start with the same two
+tables as the
+[playground](https://nokturnal3301.github.io/symmetria/playground.html?example=1):
+
+```ts
+import { schema, table, int, text, many, one, bool, bigint } from "symmetria";
+
+const users = table({
+  id: int.auto,
+  name: text,
+  email: text.unique,
+  posts: many,
+});
+
+const posts = table({
+  id: int.auto,
+  author: one(users.posts),
+  title: text,
+  published: bool.default(false),
+  views: bigint.default(0n),
+});
+
+const db = schema({ users, posts });
+```
+
+`one(users.posts)` connects `posts.author_id` to `users.id`. Follow `author`
+from a post to its writer, or `posts` from a user to their articles.
+
 Read up to twenty users and up to three published posts **per user**:
 
 ```ts
-// read.ts
-import { db } from "./src/database/index.ts";
-
 const authors = db.users(
   ({ name, posts }) => ({
     name,
@@ -37,15 +64,13 @@ const authors = db.users(
   { orderBy: { id: "asc" }, limit: 20 },
 );
 
-try {
-  console.dir(await authors, { depth: null });
-} finally {
-  await db.$close();
-}
+console.log(authors.toSQL());
 ```
 
-If Ada has one published post and one draft, and Grace has no posts, the result
-is:
+Run both blocks together with just `symmetria` installed to see the SQL and
+parameters. With a [PostgreSQL connection](#new-database), `await authors`
+returns the rows. If Ada has one published post and one draft, and Grace has no
+posts, you get:
 
 ```js
 [
@@ -55,8 +80,7 @@ is:
 ```
 
 The filter belongs to `posts`. It removes Ada's draft and keeps Grace in the
-result. TypeScript infers the nested array, including `views: bigint`. Call
-`authors.toSQL()` before `await` to see the statement and its parameters.
+result. TypeScript infers the nested array, including `views: bigint`.
 
 ## Why Symmetria
 
@@ -72,9 +96,9 @@ result. TypeScript infers the nested array, including `views: bigint`. Call
 
 ## Get started
 
-To try a query without installing anything, open the
-[playground](https://nokturnal3301.github.io/symmetria/playground.html) and
-choose **Nested read**. The
+Try the
+[nested read](https://nokturnal3301.github.io/symmetria/playground.html?example=1)
+without installing anything. The
 [first query tutorial](https://nokturnal3301.github.io/symmetria/first-query.html)
 walks through the generated SQL for a join.
 
@@ -104,8 +128,9 @@ project files:
 npx --package symmetria-kit symmetria init
 ```
 
-Replace **`src/database/schema.ts`** with these two tables. The connection and
-migration config both import `appSchema` from this file.
+Replace **`src/database/schema.ts`** with this version of the
+[opening schema](#schema-and-query). It exports `appSchema` for the connection
+and migrations, and adds an index for the nested read.
 
 ```ts
 // src/database/schema.ts
@@ -132,8 +157,8 @@ const posts = table({
   id: int.auto,
   author: one(users.posts),
   title: text,
-  views: bigint.default(0n),
   published: bool.default(false),
+  views: bigint.default(0n),
 }).indexes((post) => ({
   latest: index(post.authorId, post.published, post.id.descending),
 }));
@@ -141,9 +166,8 @@ const posts = table({
 export const appSchema = schema({ users, posts });
 ```
 
-`one(users.posts)` adds the `author_id` foreign key and connects `post.author`
-to `user.posts`. The `latest` index lets PostgreSQL find published posts for one
-author in descending ID order.
+The `latest` index lets PostgreSQL find published posts for one author in
+descending ID order.
 
 Generate the migration, review `migrations/000001_initial/up.sql`, then apply
 it:
@@ -154,10 +178,36 @@ npx --package symmetria-kit symmetria migrate --plan
 npx --package symmetria-kit symmetria migrate
 ```
 
-Save the [opening example](README.md) as `read.ts` in your project root. Run
-`node --env-file-if-exists=.env read.ts` or `bun read.ts`. An empty database
-prints `[]`. To reproduce the result above, run this SQL once in that database
-and run `read.ts` again:
+`init` creates `src/database/index.ts`. It connects `appSchema` to PostgreSQL
+using `DATABASE_URL` and exports `db`. Save this script next to it:
+
+```ts
+// src/database/read.ts
+import { db } from "./index.ts";
+
+try {
+  const authors = await db.users(
+    ({ name, posts }) => ({
+      name,
+      posts: posts(({ title, views }) => ({ title, views }), {
+        where: { published: true },
+        orderBy: { id: "desc" },
+        limit: 3,
+      }),
+    }),
+    { orderBy: { id: "asc" }, limit: 20 },
+  );
+
+  console.dir(authors, { depth: null });
+} finally {
+  await db.$close();
+}
+```
+
+Run `node --env-file-if-exists=.env src/database/read.ts` or
+`bun src/database/read.ts` from the project root. An empty database prints `[]`.
+To reproduce the result above, run this SQL once in that database and run the
+script again:
 
 ```sql
 INSERT INTO users (name, email) VALUES

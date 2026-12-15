@@ -94,11 +94,12 @@ export const snippet = (
             ? (["JSON", icon("reference"), typescriptLanguage] as const)
             : (["Text", "", undefined] as const);
   const file = lang === "ts" && code.match(/^\/\/ ([\w./-]+\.ts)\n/)?.[1];
+  const body = file ? code.slice(code.indexOf("\n") + 1) : code;
   const preview = parameters && queryPreview(code, parameters, false, prefix);
   const lines = (
     preview
       ? preview.sql
-      : highlight(lang === "ts" ? expandTables(code) : code, language)
+      : highlight(lang === "ts" ? expandTables(body) : body, language)
   ).split("\n");
   const source = preview
     ? `id="${prefix}sql" data-source="${escape(code)}"`

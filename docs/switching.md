@@ -28,9 +28,10 @@ Review the names and warnings in `src/database/schema.ts`. The examples below
 use a `users` table with `id`, `name` and `email`. If your keys differ, use the
 keys in that module. SQL names can stay unchanged via `.named("User")`.
 
-The examples below are independent replacements in a running application. Use
-the same values for both implementations. For a standalone script, close the
-generated pool with `await db.$close()` in `finally`.
+The examples below use `db`, the connection exported by the generated
+`src/database/index.ts`. Compare the two implementations with the same input
+values. For a standalone script, close the pool with `await db.$close()` in
+`finally`.
 
 ## Prisma: a unique lookup
 
@@ -47,8 +48,6 @@ With a unique `email` column, `find()` accepts the key and a projection. It also
 returns `null` when there is no match:
 
 ```ts
-import { db } from "./src/database/index.ts";
-
 const after = await db.users.find({ email }, ({ id, name }) => ({ id, name }));
 ```
 
@@ -79,8 +78,6 @@ Keep the same comparison, ordering and limit. Call `toSQL()` to check the
 statement and bound value before you run it:
 
 ```ts
-import { db } from "./src/database/index.ts";
-
 const query = db.users(({ id, name }) => ({ id, name }), {
   where: ({ id }) => id.above(lastId),
   orderBy: { id: "asc" },

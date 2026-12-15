@@ -23,6 +23,9 @@ export function queryTrace(editor: HTMLElement, sql: HTMLElement) {
   const paths = wire.querySelectorAll("path");
   const points = wire.querySelectorAll("circle");
   const bands = wire.querySelectorAll("rect");
+  const fields = document.querySelectorAll<HTMLButtonElement>(
+    "#schema-source [data-field]",
+  );
   let steps: Step[] = [];
   let current = 0;
   let enabled = true;
@@ -46,9 +49,11 @@ export function queryTrace(editor: HTMLElement, sql: HTMLElement) {
     if (!enabled || !step) return;
     const from = line(editor, step[0]);
     const to = line(sql, step[1]);
-    if (!from || !to) return;
+    if (!to) return;
     const bounds = wire.getBoundingClientRect();
     const ends = [from, to].map((row, i) => {
+      if (!row || !row.getClientRects().length)
+        return { x: 0, y: 0, visible: false };
       const range = document.createRange();
       range.selectNodeContents(row);
       const box = range.getBoundingClientRect();
@@ -71,8 +76,27 @@ export function queryTrace(editor: HTMLElement, sql: HTMLElement) {
     const a = ends[0]!,
       b = ends[1]!;
     if (!a.visible || !b.visible || b.x - a.x < 36) return;
-    const bend = (b.x - a.x) * 0.55;
-    const d = `M${a.x} ${a.y}C${a.x + bend} ${a.y} ${b.x - bend} ${b.y} ${b.x} ${b.y}`;
+    // Leave the active row horizontally until the curve is clear of the
+    // surrounding code, especially a long projection just below posts().
+    let turn = a.x;
+    const range = document.createRange();
+    for (const row of editor.querySelectorAll(".cm-line")) {
+      if (row === from) continue;
+      const box = row.getBoundingClientRect();
+      if (
+        box.bottom < bounds.top + Math.min(a.y, b.y) ||
+        box.top > bounds.top + Math.max(a.y, b.y)
+      )
+        continue;
+      range.selectNodeContents(row);
+      turn = Math.max(
+        turn,
+        range.getBoundingClientRect().right - bounds.left + 8,
+      );
+    }
+    turn = Math.min(turn, b.x - 32);
+    const bend = (b.x - turn) * 0.55;
+    const d = `M${a.x} ${a.y}H${turn}C${turn + bend} ${a.y} ${b.x - bend} ${b.y} ${b.x} ${b.y}`;
     for (const path of paths) path.setAttribute("d", d);
     wire.style.visibility = "visible";
   }
@@ -81,11 +105,31 @@ export function queryTrace(editor: HTMLElement, sql: HTMLElement) {
     if (!frame) frame = requestAnimationFrame(paint);
   }
 
+  function bindFields() {
+    for (const field of fields) {
+      const name = field.dataset.field!;
+      const step = steps.findIndex((s) => s.includes(name, 3));
+      field.disabled = !enabled || step < 0;
+      field.classList.toggle("lit", !field.disabled && step === current);
+      field.onclick = field.disabled ? null : () => select(step);
+      field.onpointerenter = field.disabled
+        ? null
+        : (event) => {
+            if (event.pointerType === "mouse" && current !== step) select(step);
+          };
+    }
+  }
+
   function select(n: number, scroll = true) {
     current = (n + steps.length) % steps.length;
     const [source, target, explanation] = steps[current]!;
     caption.textContent = explanation;
     count.textContent = `${current + 1} / ${steps.length}`;
+    for (const field of fields)
+      field.classList.toggle(
+        "lit",
+        enabled && steps[current]!.includes(field.dataset.field!, 3),
+      );
     if (scroll) {
       reveal(sql, line(sql, target));
       reveal(editor.querySelector(".cm-scroller"), line(editor, source));
@@ -95,14 +139,29 @@ export function queryTrace(editor: HTMLElement, sql: HTMLElement) {
 
   function follow(event: PointerEvent) {
     if (!steps.length || !enabled) return;
-    const row = (event.target as Element).closest(".cm-line, .sql-line");
+    const target = event.target as Element;
+    const row = target.closest(".cm-line, .sql-line");
     if (!row) return;
     const side = row.classList.contains("cm-line") ? 0 : 1;
-    const i = steps.findIndex(
-      (step) =>
-        row.textContent.includes(step[side]) &&
-        line(side ? sql : editor, step[side]) === row,
-    );
+    // A single projection line may select both title and views, or a VALUES
+    // list may bind two parameters. Prefer the token under the pointer.
+    const token = (target.closest("[data-bind]") ?? target).textContent;
+    let i = -1;
+    for (const [index, step] of steps.entries()) {
+      if (
+        !row.textContent.includes(step[side]) ||
+        line(side ? sql : editor, step[side]) !== row
+      )
+        continue;
+      if (i < 0) i = index;
+      if (
+        step[side] === token ||
+        step.slice(3).some((key) => key.endsWith(`.${token}`))
+      ) {
+        i = index;
+        break;
+      }
+    }
     if (i >= 0 && current !== i) select(i);
   }
 
@@ -120,16 +179,19 @@ export function queryTrace(editor: HTMLElement, sql: HTMLElement) {
   toggle.onclick = () => {
     enabled = !enabled;
     toggle.setAttribute("aria-pressed", String(enabled));
+    bindFields();
     draw();
   };
   return {
     clear() {
       steps = [];
+      bindFields();
       bar.hidden = true;
       wire.style.display = "none";
     },
     show(guide: Step[]) {
       steps = guide;
+      bindFields();
       bar.hidden = false;
       wire.style.display = "";
       select(0, false);

@@ -190,15 +190,6 @@ footer .icon {
 .snippet .copy-button {
   margin-left: -5px;
 }
-.hint {
-  font-size: 12px;
-  font-weight: 420;
-  color: var(--dim);
-}
-.hint:before {
-  content: "·";
-  margin-right: 9px;
-}
 ::highlight(matches) {
   background-color: #9890ff45;
   text-decoration: underline;
@@ -316,6 +307,11 @@ footer .icon {
   padding: 18px 23px;
   flex: auto;
   color: var(--text);
+}
+#sql .str {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
 }
 .index :is(#sql, #editor .cm-scroller) {
   max-height: 396px;

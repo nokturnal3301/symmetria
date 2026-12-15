@@ -394,7 +394,7 @@ console.log("Installed package runtime and declarations verified.");
     const readme = await Bun.file(join(root, "README.md")).text();
     const snippets = Array.from(
       readme.matchAll(
-        /```ts\n(\/\/ (?:src\/database\/schema|read)\.ts\n[^]*?)```/g,
+        /```ts\n(\/\/ src\/database\/(?:schema|read)\.ts\n[^]*?)```/g,
       ),
       (m) => m[1]!,
     );
@@ -408,7 +408,7 @@ console.log("Installed package runtime and declarations verified.");
       await run([binary, "generate", "initial"], quick, target);
       await run([binary, "migrate"], quick, target);
       assert.equal(
-        (await run(["node", "read.ts"], quick, target)).trim(),
+        (await run(["node", "src/database/read.ts"], quick, target)).trim(),
         "[]",
       );
       await admin.execute({ sql: `DROP DATABASE "${name}"`, parameters: [] });

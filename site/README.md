@@ -28,7 +28,7 @@ and reload the page. To use another port, start with
 
 | Page                                                                      | Source                                                                                                                                                                                     |
 | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Introduction                                                              | [Root README](../README.md) starting at the first TypeScript block. The build supplies the introductory paragraph.                                                                         |
+| Introduction                                                              | [Root README](../README.md) starting at the first second-level heading. The build supplies the introductory paragraph.                                                                     |
 | [First query](https://nokturnal3301.github.io/symmetria/first-query.html) | [Tutorial](content/first-query.md) and the first [playground sample](src/playground/samples.ts). The build compiles the SQL and parameters.                                                |
 | Guides                                                                    | [Core concepts](../docs/guide.md), [examples](../examples/README.md), [advanced recipes](../docs/advanced.md), [performance](../docs/performance.md) and [switching](../docs/switching.md) |
 | API catalog and chapters                                                  | [Shared reference](../docs/reference.md). [Chapter definitions](src/content.ts) assign headings to pages.                                                                                  |
@@ -43,8 +43,12 @@ aliases for methods in [`keywords.ts`](src/client/keywords.ts).
 
 ## Check the preview
 
-Edit a query on the home page to see the SQL and parameters update. **Open in
-Playground** brings the current example into the
+On the home page, select `published` in **Schema** to highlight the filter and
+its SQL. On narrow screens, switch between **Query** and **Schema**. Use `</>`
+to view and copy the full schema. In **Join & filter**, choose `maybe` next to
+`author`. `one(users.posts)` changes to `maybe(users.posts)` and the same query
+now produces a `LEFT JOIN`. **Open in Playground** brings both the selected
+schema and your edited query into the
 [full editor](http://127.0.0.1:4390/playground.html) where you can also edit the
 schema. Press Ctrl/⌘ + Enter to compile. The worker uses the repository's
 PostgreSQL compiler; it strips TypeScript types and displays SQL and parameters
@@ -66,10 +70,12 @@ the original JSON array.
 
 Try [optional filters](http://127.0.0.1:4390/api-reads.html#try-filters). Switch
 from **Keep zero** to **No filters** with the SQL panel open: the same four
-posts qualify, but the WHERE clause disappears. The other comparisons cover
-joins, text search and JSON. Each `<!-- explore:… -->` marker in Markdown loads
-a [sample](src/components/query-lab.ts) at build time. Symmetria compiles the
-SQL; the highlighted rows are examples, not a live database connection.
+posts qualify, but the WHERE clause disappears. Expand **Schema** to see which
+fields the current example uses. These comparisons use their own
+[two tables](src/components/lab-schema.ts), including an optional editor and
+JSON metadata. Each `<!-- explore:… -->` marker in Markdown loads a
+[sample](src/components/query-lab.ts) at build time. Symmetria compiles the SQL;
+the highlighted rows are examples, not a live database connection.
 
 Move the pointer over Drift to tilt the loop and pull nearby particles along.
 Click or tap the loop to push them away. Repeated taps add to the current

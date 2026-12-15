@@ -20,7 +20,13 @@ for (const lab of document.querySelectorAll<HTMLElement>(".lab")) {
         item.toggleAttribute("hidden", i !== index),
       );
     }
-    const matches = cases[index]!.dataset.matches!.split(" ");
+    const { matches: selected, fields } = cases[index]!.dataset;
+    const focus = fields!.split(" ");
+    lab.querySelector(".lab-schema summary span")!.textContent =
+      focus.join(" · ");
+    for (const row of lab.querySelectorAll<HTMLElement>("[data-field]"))
+      row.classList.toggle("lit", focus.includes(row.dataset.field!));
+    const matches = selected!.split(" ");
     rows.forEach((row, i) => {
       const match = matches.includes(String(i + 1));
       row.classList.toggle("match", match);

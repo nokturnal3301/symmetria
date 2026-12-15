@@ -1,8 +1,8 @@
 import { basicSetup, EditorView } from "codemirror";
-import { javascript } from "@codemirror/lang-javascript";
+import { javascript, typescriptLanguage } from "@codemirror/lang-javascript";
 import { syntaxHighlighting } from "@codemirror/language";
-import { samples, schema } from "./samples";
-import { colors, queryPreview } from "./syntax";
+import { samples, schema, schemaFor } from "./samples";
+import { colors, highlight, queryPreview } from "./syntax";
 import { linkParameters } from "./bindings";
 import { queryTrace } from "./trace";
 
@@ -21,15 +21,21 @@ const trace = home ? queryTrace(editor, sql) : null;
 const prefix = home ? "" : schema;
 const drafts = samples.map(({ code }) => prefix + code);
 let index = 0;
+let optional = false;
+const currentSchema = () =>
+  optional && samples[index]!.optionalAuthor ? schemaFor("maybe") : schema;
 const storageKey = (i: number) => `symmetria:playground:${i}`;
 if (!home) {
-  const requested = Number(new URLSearchParams(location.search).get("example"));
+  const params = new URLSearchParams(location.search);
+  const requested = Number(params.get("example"));
   if (samples[requested]) index = requested;
   picker.selectedIndex = index;
+  optional = params.get("author") === "optional";
+  drafts[index] = currentSchema() + samples[index]!.code;
   try {
     const draft = sessionStorage.getItem(storageKey(index));
     sessionStorage.removeItem(storageKey(index));
-    if (draft !== null) drafts[index] = schema + draft;
+    if (draft !== null) drafts[index] = currentSchema() + draft;
   } catch {}
 }
 
@@ -67,7 +73,43 @@ const view = new EditorView({
 });
 editor.dataset.source = drafts[index]!;
 const openEditor = el<HTMLAnchorElement>("open-editor");
+const authorMode = el<HTMLSelectElement>("author-mode");
+function showModel() {
+  const canSwitch = !!samples[index]!.optionalAuthor;
+  const maybe = canSwitch && optional;
+  const mode = maybe ? "maybe" : "one";
+  authorMode.value = mode;
+  authorMode.parentElement!.hidden = !canSwitch;
+  authorMode.parentElement!.querySelector("span")!.textContent = mode;
+  el("schema-source")
+    .querySelector('[data-field="posts.author"]')!
+    .setAttribute("title", `author: ${mode}(users.posts)`);
+  el("schema-file").querySelector("code")!.innerHTML = highlight(
+    currentSchema().trim(),
+    typescriptLanguage,
+  );
+  openEditor.href = `playground.html?example=${index}${maybe ? "&author=optional" : ""}`;
+}
 if (home) {
+  const sourceTabs = document.querySelectorAll<HTMLButtonElement>(
+    ".source-tabs button",
+  );
+  const showSchema = (schema: boolean) => {
+    el("show-schema").classList.toggle("show-tables", schema);
+    sourceTabs.forEach((button, i) =>
+      button.setAttribute("aria-pressed", String(schema === (i === 1))),
+    );
+  };
+  sourceTabs.forEach((button, i) => {
+    button.onclick = () => showSchema(i === 1);
+  });
+  if (location.hash === "#show-schema") showSchema(true);
+  authorMode.onchange = () => {
+    optional = authorMode.value === "maybe";
+    showModel();
+    trace?.clear();
+    void compile();
+  };
   openEditor.onclick = () => {
     try {
       sessionStorage.setItem(storageKey(index), drafts[index]!);
@@ -89,7 +131,7 @@ function select(i: number) {
     tabs.forEach((button, n) =>
       button.setAttribute("aria-pressed", String(i === n)),
     );
-    openEditor.href = `playground.html?example=${i}`;
+    showModel();
   }
   view.dispatch({
     changes: { from: 0, to: view.state.doc.length, insert: drafts[index]! },
@@ -99,6 +141,7 @@ function select(i: number) {
   compile();
 }
 el("reset").onclick = () => {
+  if (samples[index]!.optionalAuthor) optional = false;
   drafts[index] = prefix + samples[index]!.code;
   select(index);
 };
@@ -201,13 +244,18 @@ async function compile() {
     updateOutput(sql, output.sql);
     updateOutput(parameters, output.parameters);
     sql.scrollTop = 0;
-    if (guided) trace?.show(sample.steps);
+    if (guided)
+      trace?.show(
+        optional && sample.optionalAuthor
+          ? [sample.optionalAuthor, ...sample.steps.slice(1)]
+          : sample.steps,
+      );
     rendered = index;
   }
   worker.onmessage = (event) => finish(event.data);
   worker.onerror = (event) =>
     finish({ error: event.message || "Compiler could not start." });
-  worker.postMessage((home ? schema : "") + view.state.doc.toString());
+  worker.postMessage((home ? currentSchema() : "") + view.state.doc.toString());
 }
 // The first query is compiled during the build. No download or second flash
 // of the sculpture just for returning to the home page.
@@ -218,16 +266,18 @@ if (home) {
   void compile();
 }
 
-// Link matching identifiers in the two panes without changing the editor DOM.
+// Identical names can still be highlighted after a custom edit, even when
+// there is no longer a guided trace for the query.
 const panels = document.querySelector<HTMLElement>(".panels")!;
 linkParameters(panels);
+const workbench = panels.closest<HTMLElement>(".workbench")!;
 const tokens =
-  ".cm-content :is(.prop,.fn,.val,.str), #sql :is(.kw,.str,.val), #parameters .val";
+  ".cm-content :is(.prop,.fn,.val,.str), #sql :is(.kw,.str,.val), #parameters .val, #schema-source .field-name";
 const word = (token: Element) =>
   token.textContent?.replace(/^"|"$/g, "").toLowerCase();
 const clearMatches = () => CSS.highlights?.delete("matches");
-panels.onpointerleave = clearMatches;
-panels.onpointerover = (event) => {
+workbench.onpointerleave = clearMatches;
+workbench.onpointerover = (event) => {
   clearMatches();
   const target = event.target;
   if (
@@ -239,7 +289,7 @@ panels.onpointerover = (event) => {
   )
     return;
   const name = word(target);
-  const matches = Array.from(panels.querySelectorAll(tokens)).filter(
+  const matches = Array.from(workbench.querySelectorAll(tokens)).filter(
     (token) => word(token) === name,
   );
   if (matches.length < 2) return;

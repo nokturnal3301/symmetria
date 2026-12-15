@@ -31,6 +31,12 @@ In TypeScript, `one(users.posts)` connects the two sides and supplies
 // {{schema}}
 ```
 
+In the
+[interactive schema](https://nokturnal3301.github.io/symmetria/index.html#show-schema),
+change `one` to `maybe` next to `author`. The SQL switches from `INNER JOIN` to
+`LEFT JOIN` so posts without an author still appear. Use the `</>` button to see
+the full declaration. This tutorial uses the required author.
+
 `schema()` gives you a typed way to build queries. It doesn’t create tables in
 PostgreSQL. To follow along locally, run `npm install symmetria` or
 `bun add symmetria` in a TypeScript project. Save this block and the next two in
@@ -104,12 +110,12 @@ CROSS JOIN (VALUES
 ) AS post(title, published);
 ```
 
-Save this complete script as `feed.ts` in your project root. It uses the same
-query as the preview:
+`symmetria init` creates `src/database/index.ts` and exports `db` from it. Save
+`feed.ts` next to that connection. The query is the same as in the preview:
 
 ```ts
-// feed.ts
-import { db } from "./src/database/index.ts";
+// src/database/feed.ts
+import { db } from "./index.ts";
 
 // {{query}}
 
@@ -121,8 +127,9 @@ try {
 }
 ```
 
-Run `bun feed.ts` or `node --env-file-if-exists=.env feed.ts`. The result
-contains just the published post:
+From the project root, run `bun src/database/feed.ts` or
+`node --env-file-if-exists=.env src/database/feed.ts`. The result contains just
+the published post:
 
 ```json
 [{ "title": "Typed SQL", "author": "Ada" }]
