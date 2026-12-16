@@ -40,6 +40,10 @@ The core has no runtime dependencies. You can compile queries offline with just
 `symmetria`. Add the matching version of `symmetria-kit` when you need the
 migration CLI or interactive inspector.
 
+If you use pgvector, upgrade to 4.2.1 or later for complete distance-ordered
+reads, including window rankings and cursor pages. The fix changes generated SQL
+and needs no index rebuild.
+
 ## Define a schema
 
 Start with two tables. A post has one author and an optional editor. Both are

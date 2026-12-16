@@ -4,12 +4,21 @@ Release notes cover both [`symmetria`](packages/runtime/README.md) and
 [`symmetria-kit`](packages/kit/README.md). Install matching versions. If you are
 crossing a major version, read its upgrade notes before updating.
 
-| Release line | Start here                                                            |
-| ------------ | --------------------------------------------------------------------- |
-| 4.x          | [4.2.0 highlights](#420--2026-12-15) · [Upgrading to 4.0](#upgrading) |
-| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)      |
-| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                 |
-| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)         |
+| Release line | Start here                                                       |
+| ------------ | ---------------------------------------------------------------- |
+| 4.x          | [4.2.1](#421--2026-12-16) · [Upgrading to 4.0](#upgrading)       |
+| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour) |
+| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)            |
+| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)    |
+
+## 4.2.1 — 2026-12-16
+
+- Fixed missing rows in [pgvector queries](docs/reference.md#vectors-pgvector).
+  Full distance sorts, window rankings and cursor pages could stop after the
+  first 40 neighbours. A nearest-neighbour query with a `limit` now also widens
+  the index scan when the distance comes from a CTE or derived table.
+- Update `symmetria` and `symmetria-kit` together. No migration or index rebuild
+  is needed.
 
 ## 4.2.0 — 2026-12-15
 

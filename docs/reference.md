@@ -3819,11 +3819,18 @@ returns rows only roughly in order, so the statement sorts the rows it got once
 more, exactly. How many lists it starts with is still `ivfflat.probes`, yours to
 set.
 
-`page()` ordered by a distance compares rows exactly, without the vector index,
-since pages must cover every row once; `stream()` plans its cursor to read every
-row (`cursor_tuple_fraction = 1`), so it returns what `await` returns. Inside
-`$transaction()` the setting is back to its earlier value once the cursor is
-declared.
+Without `limit`, ordering by distance sorts all matching rows exactly, even with
+an `offset` or a second sort key. `page()` uses the same exact ordering so pages
+cover every row once. Both avoid the approximate vector index, which can skip
+matches even when PostgreSQL uses it for only the first sort key. `stream()`
+plans its cursor to read every row (`cursor_tuple_fraction = 1`), so it returns
+what `await` returns. Inside `$transaction()` the setting is back to its earlier
+value once the cursor is declared.
+
+The same rules apply when you select the distance in a CTE or derived table and
+order by it outside. A window ordered by distance ranks the full input unless it
+shares a limited nearest-neighbour scan with the surrounding `SELECT`, as in
+`table.search()`.
 
 `schema(defs, { extensions: ["vector"] })` records the extension in the
 snapshot: generated migrations start with `CREATE EXTENSION IF NOT EXISTS`,

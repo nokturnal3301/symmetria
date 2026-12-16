@@ -10,6 +10,7 @@ import type {
   TableBinding,
 } from "../plan/types";
 import { derivedBinding } from "../plan/derived";
+import { exactDistanceOrder } from "../plan/distance";
 import { postgresRenderer } from "../compile/postgres/render";
 import { expressionSqlType } from "../plan/metadata";
 import { childNodes, containsNode } from "../plan/traverse";
@@ -451,10 +452,6 @@ export type PageOptions<Row> = {
 };
 
 /** The reverse of an ORDER BY entry; an implicit NULLS placement is made explicit first so it flips too. */
-const byDistance = ({ expression: { node } }: OrderingDescription): boolean =>
-  node.kind === "binary" &&
-  ["<->", "<=>", "<#>", "<+>"].includes(node.operator);
-
 const reversed = (ordering: OrderingDescription): OrderingDescription => {
   const nulls =
     ordering.nulls ?? postgresRenderer.nullsDefault(ordering.direction);
@@ -580,45 +577,20 @@ export const executePage = async (
   // lock beside a window function or a set-returning function in the select
   // list, and a lock on the wrapped form reaches every filtered row, so the
   // wrap could serve no locked page.
-  const { locking, ...unlocked } = plan;
-  const declaredPlan =
+  const exact = exactDistanceOrder(plan);
+  const { locking, ...unlocked } = exact;
+  const source =
     !locking &&
     (opaque ||
       plan.selection.some(({ node }) =>
         containsNode(node, (candidate) => candidate.kind === "window"),
       ))
       ? windowPagePlan(unlocked)
-      : plan;
-  // Pages must cover every row once, which an approximate vector index does
-  // not promise: `+ 0` is an ordering it cannot produce, so rows are compared
-  // exactly.
-  const exactPlan = plan.ordering.some(byDistance)
-    ? {
-        ...declaredPlan,
-        ordering: declaredPlan.ordering.map(
-          (ordering, position): OrderingDescription =>
-            byDistance(plan.ordering[position]!)
-              ? {
-                  ...ordering,
-                  expression: {
-                    ...ordering.expression,
-                    node: {
-                      kind: "binary" as const,
-                      left: ordering.expression.node,
-                      operator: "+" as const,
-                      right: { kind: "parameter" as const, value: 0 },
-                      sqlType: "double precision",
-                    },
-                  },
-                }
-              : ordering,
-        ),
-      }
-    : declaredPlan;
+      : exact;
   // Backward pages run the reversed order and are flipped back before returning.
   const pagePlan = backward
-    ? { ...exactPlan, ordering: exactPlan.ordering.map(reversed) }
-    : exactPlan;
+    ? { ...source, ordering: source.ordering.map(reversed) }
+    : source;
   const predicates = [...pagePlan.predicates];
 
   const cursorValue = (value: unknown, position: number): ValueNode => {

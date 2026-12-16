@@ -60,6 +60,8 @@ export type Compilation = {
   // Temporary alias overrides for nested source occurrences.
   readonly aliasNames: Map<TableBinding, string>;
   expressionCaches: Map<Bindings, ExpressionCache> | undefined;
+  /** The distance whose nearest-neighbour scan this SELECT widens. */
+  nearestOrders?: Map<Bindings, ValueNode>;
   aggregateReferences: Map<Bindings, Map<ValueNode, string>> | undefined;
   /** Recursion seam: values and predicates render subqueries through it. */
   readonly selectSql: (

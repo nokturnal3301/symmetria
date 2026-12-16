@@ -245,8 +245,11 @@ test("the nearest rows are asked of the index in full", () => {
     `WHERE (SELECT CASE WHEN current_setting('hnsw.ef_search', true) IS NULL THEN '' ELSE set_config('hnsw.ef_search', greatest(current_setting('hnsw.ef_search')::integer, 120)::text, true) END || ${iterative}) IS NOT NULL AND`,
   );
   expect(nearest(5000)).toContain("::integer, 1000)::text");
-  // Every row is read anyway: nothing to widen.
+  // A full read must sort exactly, even with an offset and no LIMIT.
   expect(nearest(undefined)).not.toContain("set_config");
+  expect(nearest(undefined, 20)).toEndWith(
+    'ORDER BY (("documents"."embedding" <=> (SELECT $2::text::vector)) + 0) ASC\nOFFSET 20',
+  );
   // The farthest rows are not what an index of neighbours serves.
   expect(
     database
@@ -257,6 +260,50 @@ test("the nearest rows are asked of the index in full", () => {
       })
       .toSQL().sql,
   ).not.toContain("set_config");
+});
+
+test("a projected distance keeps its scan rules through renamed columns", () => {
+  const { database } = recording();
+  const distances = database
+    .documents((row) => ({
+      id: row.id,
+      d: row.embedding.l2Distance([1, 0, 0]),
+    }))
+    .as("measured");
+  const ranked = distances((row) => ({ id: row.id, score: row.d })).cte(
+    "ranked",
+  );
+  const nearest = ranked({
+    orderBy: (row) => row.score.asc,
+    limit: 100,
+  }).toSQL();
+
+  expect(nearest.sql).toContain("::integer, 100)::text");
+  expect(nearest.sql).toEndWith('ORDER BY "ranked"."score" ASC\nLIMIT 100');
+  expect(ranked({ orderBy: (row) => row.score.asc }).toSQL().sql).toEndWith(
+    'ORDER BY ("ranked"."score" + 0) ASC',
+  );
+});
+
+test("an unrelated limit does not truncate a window's input", () => {
+  const { database } = recording();
+  const { sql } = database
+    .documents(
+      (row, { rowNumber }) => ({
+        position: rowNumber().over({
+          orderBy: row.embedding.l2Distance([0, 1, 0]).asc,
+        }),
+      }),
+      { orderBy: (row) => row.embedding.l2Distance([1, 0, 0]).asc, limit: 10 },
+    )
+    .toSQL();
+
+  expect(sql).toContain(
+    'OVER (ORDER BY (("documents"."embedding" <-> (SELECT $1::text::vector)) + 0) ASC)',
+  );
+  expect(sql).toEndWith(
+    'ORDER BY ("documents"."embedding" <-> (SELECT $2::text::vector)) ASC\nLIMIT 10',
+  );
 });
 
 test("an IVFFlat index reads on past its lists, and its rows are sorted again", () => {
@@ -317,7 +364,7 @@ test("pages by distance compare rows exactly", async () => {
 
   // An approximate index may skip rows, and a page may not.
   expect(last().sql).toContain(
-    'ORDER BY (("documents"."embedding" <-> (SELECT $3::text::vector)) + $4) ASC, "documents"."id" ASC',
+    'ORDER BY (("documents"."embedding" <-> (SELECT $2::text::vector)) + 0) ASC, "documents"."id" ASC',
   );
   expect(last().sql).not.toContain("set_config");
 });

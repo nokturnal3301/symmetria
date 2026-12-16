@@ -35,6 +35,9 @@ bun add symmetria pg
 bun add -d symmetria-kit
 ```
 
+For the pgvector query fix in 4.2.1, update both packages together. Existing
+databases need no migration.
+
 Kit installs the **`symmetria`** command. Run it inside a package script, or
 prefix it with `npx --package symmetria-kit` in your terminal. With Bun, use
 `bunx --bun --package symmetria-kit`. The generated application connection

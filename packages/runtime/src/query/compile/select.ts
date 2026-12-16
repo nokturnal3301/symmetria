@@ -7,6 +7,11 @@ import {
   type SharedAggregates,
 } from "../expressions/aggregates";
 import type { ValueNode } from "../expressions";
+import {
+  byDistance,
+  exactDistanceOrder,
+  projectedNode,
+} from "../plan/distance";
 import { sameExpression } from "../plan/equivalence";
 import {
   containsBinding,
@@ -140,8 +145,6 @@ export const selectSql = (
   }
 };
 
-const DISTANCES = new Set(["<->", "<=>", "<#>", "<+>"]);
-
 /**
  * A condition for "the nearest N rows": true, and it reads no column, so
  * PostgreSQL evaluates it once, before the scan it guards. pgvector's HNSW
@@ -158,13 +161,11 @@ const nearestScanSql = (
   relaxed: boolean,
 ): string | undefined => {
   const first = query.ordering[0];
-  const node = first?.expression.node;
 
   if (
     query.limit === undefined ||
     first?.direction !== "ASC" ||
-    node?.kind !== "binary" ||
-    !DISTANCES.has(node.operator)
+    !byDistance(first)
   ) {
     return undefined;
   }
@@ -203,22 +204,22 @@ const nearestScanSql = (
  * and sorts the rows it returned once more, exactly.
  */
 const ordersThroughIvfflat = (query: SelectPlan): boolean => {
-  const node = query.ordering[0]?.expression.node;
-  const column =
-    node?.kind === "binary" && node.left.kind === "column"
-      ? node.left.description
-      : undefined;
+  const first = query.ordering[0]?.expression.node;
+  const node = first && projectedNode(first);
+  const column = node?.kind === "binary" ? projectedNode(node.left) : undefined;
 
   // A row lock stays on the inner statement, which may lock rows in a
   // subquery; the outer one only sorts them again.
   return (
-    !!column &&
+    column?.kind === "column" &&
     !query.distinct &&
     !query.grouping.length &&
-    (column.binding.table.indexes ?? []).some(
+    (column.description.binding.table.indexes ?? []).some(
       (definition) =>
         definition.method === "ivfflat" &&
-        definition.keys[0]?.startsWith(quoteIdentifier(column.column.sqlName)),
+        definition.keys[0]?.startsWith(
+          quoteIdentifier(column.description.column.sqlName),
+        ),
     )
   );
 };
@@ -256,11 +257,16 @@ const NO_SHARED_AGGREGATES: SharedAggregates = { inner: [], outer: [] };
 
 const renderSelect = (
   compilation: Compilation,
-  query: SelectPlan,
+  plan: SelectPlan,
   outerBindings: Bindings,
   jsonValues: boolean,
   jsonOutput: boolean,
 ): string => {
+  const query =
+    !compilation.shapeOnly && plan.limit === undefined
+      ? exactDistanceOrder(plan)
+      : plan;
+
   if (!query.selection.length) {
     throw new Error(
       "symmetria: select fields in a shape before compiling or executing a query",
@@ -398,6 +404,20 @@ const renderSelect = (
         ordering.expression.node.kind === "jsonObject",
     );
 
+  const relaxed = !compilation.shapeOnly && ordersThroughIvfflat(query);
+  const nearest = compilation.shapeOnly
+    ? undefined
+    : nearestScanSql(query, relaxed);
+
+  if (nearest) {
+    (compilation.nearestOrders ??= new Map()).set(
+      bindings,
+      query.ordering[0]!.expression.node,
+    );
+  } else {
+    compilation.nearestOrders?.delete(bindings);
+  }
+
   const projection = `SELECT ${query.distinct ? "DISTINCT " : ""}${projectionSql(compilation, query.selection, bindings, jsonValues, terminalJSON)}`;
   if (query.rootless) {
     return projection;
@@ -422,11 +442,6 @@ const renderSelect = (
   }
 
   fragments.push(...lateral("inner"));
-
-  const relaxed = !compilation.shapeOnly && ordersThroughIvfflat(query);
-  const nearest = compilation.shapeOnly
-    ? undefined
-    : nearestScanSql(query, relaxed);
 
   if (query.predicates.length || nearest) {
     fragments.push(

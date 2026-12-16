@@ -9,6 +9,7 @@ import {
   numeric,
   customType,
   operatorClass,
+  type CompiledQuery,
 } from "../../../packages/runtime/src";
 import { vector } from "../../../packages/runtime/src/entries/vector";
 import { embedder } from "../../../packages/runtime/src/entries/search";
@@ -280,11 +281,14 @@ describe.skipIf(!available)("nearest rows through an HNSW index", () => {
     expect(streamed).toHaveLength(rare);
   });
 
-  test("pages by distance cover every row once", async () => {
-    const query = database.items((item) => ({ id: item.id }), {
+  const byDistance = () =>
+    database.items((item) => ({ id: item.id }), {
       where: { kind: "rare" },
       orderBy: (item) => [item.position.l2Distance(question).asc, item.id.asc],
     });
+
+  test("pages by distance cover every row once", async () => {
+    const query = byDistance();
     const paged: number[] = [];
     let after: Parameters<typeof query.page>[0]["after"] = null;
 
@@ -300,7 +304,109 @@ describe.skipIf(!available)("nearest rows through an HNSW index", () => {
       after = page.nextCursor;
     }
 
-    expect(paged).toEqual((await query).map((row) => row.id));
+    const all = (await query).map((row) => row.id);
+
+    expect(all).toHaveLength(rare);
+    expect(new Set(paged).size).toBe(rare);
+    expect(paged).toEqual(all);
+  });
+
+  const expectExactSort = async (query: { toSQL: () => CompiledQuery }) => {
+    const { sql, parameters } = query.toSQL();
+    // An HNSW scan can happen to find every match. Check the plan too, even
+    // when this server would normally prefer a sequential scan.
+    const plan = await isolated.driver.transaction(async (transaction) => {
+      await transaction.execute({
+        sql: "SET LOCAL enable_seqscan = off",
+        parameters: [],
+      });
+      const result = await transaction.execute({
+        sql: `EXPLAIN (COSTS OFF) ${sql}`,
+        parameters,
+      });
+
+      return (Array.isArray(result) ? result : result.rows)
+        .map((row) => row["QUERY PLAN"])
+        .join("\n");
+    });
+
+    expect(plan).not.toContain("items_position_idx");
+  };
+
+  test("a full distance sort cannot use the approximate index", async () => {
+    await expectExactSort(byDistance());
+  });
+
+  test("a distance projected through a CTE still widens a nearest scan", async () => {
+    const distances = database
+      .items((item) => ({ id: item.id, d: item.position.l2Distance(question) }))
+      .cte("distances");
+    const nearest = await distances({
+      orderBy: (item) => item.d.asc,
+      limit: 100,
+    });
+
+    expect(new Set(nearest.map((row) => row.id)).size).toBe(100);
+    const all = distances((item) => ({ id: item.id, d: item.d }), {
+      orderBy: (item) => [item.d.asc, item.id.asc],
+      distinct: true,
+    });
+
+    await expectExactSort(all);
+    expect(await all).toHaveLength(3000);
+  });
+
+  test("window ranks, streams and cursors see the whole distance ordering", async () => {
+    const ranked = database.items(
+      (item, { rowNumber }) => ({
+        id: item.id,
+        position: rowNumber().over({
+          orderBy: [item.position.l2Distance(question).asc, item.id.asc],
+        }),
+      }),
+      {
+        orderBy: (item) => [
+          item.position.l2Distance(question).asc,
+          item.id.asc,
+        ],
+      },
+    );
+
+    await expectExactSort(ranked);
+    const rows = await ranked;
+    expect(rows).toHaveLength(3000);
+    expect(rows.at(-1)?.position).toBe(3000);
+    const streamed: number[] = [];
+
+    for await (const row of ranked.stream({ size: 500 })) {
+      streamed.push(row.id);
+    }
+
+    expect(streamed).toEqual(rows.map((row) => row.id));
+    const first = await ranked.page({ size: 100 });
+    expect(first.items).toEqual(rows.slice(0, 100));
+    expect(first.nextCursor).not.toBeNull();
+    const second = await ranked.page({ size: 100, after: first.nextCursor });
+    expect(second.items).toEqual(rows.slice(100, 200));
+  });
+
+  test("a selected distance stays valid as a DISTINCT ordering", async () => {
+    const rows = await database.items(
+      (item) => ({ id: item.id, distance: item.position.l2Distance(question) }),
+      {
+        where: { kind: "rare" },
+        distinct: true,
+        orderBy: (item) => [
+          item.position.l2Distance(question).asc,
+          item.id.asc,
+        ],
+        offset: 1,
+      },
+    );
+
+    expect(rows).toHaveLength(rare - 1);
+    const distances = rows.map((row) => row.distance);
+    expect(distances).toEqual([...distances].sort((a, b) => a - b));
   });
 
   test("a filtered search by meaning finds the rows of the filter", async () => {

@@ -3,6 +3,7 @@
  */
 import { bigintCodec, numericCodec, cloneParameter } from "../codecs";
 import { expressionSqlType, valueSqlType } from "../plan/metadata";
+import { byDistance, exactDistance, isDistance } from "../plan/distance";
 import { sameExpression } from "../plan/equivalence";
 import { containsNode } from "../plan/traverse";
 import { closedRawSql } from "../expressions/raw-text";
@@ -418,15 +419,36 @@ const renderValue = (
       const fragments: string[] = [];
 
       if (node.partitionBy.length) {
-        fragments.push(
-          `PARTITION BY ${node.partitionBy.map((value) => valueSql(compilation, value, bindings)).join(", ")}`,
-        );
+        const partition = node.partitionBy.map((value) => {
+          const sql = valueSql(compilation, value, bindings);
+
+          return !compilation.shapeOnly && isDistance(value)
+            ? `(${sql} + 0)`
+            : sql;
+        });
+        fragments.push(`PARTITION BY ${partition.join(", ")}`);
       }
 
       if (node.orderBy.length) {
-        fragments.push(
-          `ORDER BY ${node.orderBy.map((ordering) => orderingSql(compilation, ordering, bindings)).join(", ")}`,
-        );
+        // A window sorts its input independently of the final ORDER BY.
+        // Only a matching nearest-N scan (as in table.search) is widened.
+        const nearest = compilation.nearestOrders?.get(bindings);
+        const keys = node.orderBy.map((ordering) => {
+          const exact =
+            !compilation.shapeOnly &&
+            byDistance(ordering) &&
+            !(nearest && sameExpression(nearest, ordering.expression.node));
+
+          return orderingSql(
+            compilation,
+            exact
+              ? { ...ordering, expression: exactDistance(ordering.expression) }
+              : ordering,
+            bindings,
+          );
+        });
+
+        fragments.push(`ORDER BY ${keys.join(", ")}`);
       }
 
       if (node.rows) {
