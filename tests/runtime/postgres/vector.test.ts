@@ -7,11 +7,15 @@ import {
   text,
   prepare,
   operatorClass,
+  exists,
+  sql,
   maximum,
   minimum,
+  lead,
+  or,
 } from "../../../packages/runtime/src";
 import { vector, halfvec } from "../../../packages/runtime/src/entries/vector";
-import { testDatabase } from "../../support/postgres";
+import { testDatabase, transactionPooling } from "../../support/postgres";
 import { hasExtension } from "../../support/extensions";
 
 const documents = table({
@@ -176,6 +180,220 @@ describe.skipIf(!available)("pgvector on PostgreSQL", () => {
 
     expect(plan).toContain("documents_embedding_idx");
   });
+
+  test.skipIf(transactionPooling)(
+    "a limited distance query keeps NULL rows and computes windows beyond its nearest neighbours",
+    async () => {
+      const items = table({ id: int, point: vector(3).nullable }).indexes(
+        (item) => ({
+          point: index(operatorClass(item.point, "vector_cosine_ops")).using(
+            "hnsw",
+          ),
+        }),
+      );
+      const fixture = await testDatabase({
+        url: databaseUrl!,
+        schema: schema({ items }, { extensions: ["vector"] }),
+        max: 1,
+        searchPath: ["public"],
+      });
+      try {
+        const { items } = fixture.database;
+        // The cosine index contains neither the zero vector nor NULL.
+        await items.insert([
+          { id: 1, point: [1, 0, 0] },
+          { id: 2, point: [0, 1, 0] },
+          { id: 3, point: [0, 0, 0] },
+          { id: 4, point: null },
+        ]);
+        await fixture.driver.execute({
+          sql: "SET enable_seqscan = off",
+          parameters: [],
+        });
+        const question = [1, 0, 0];
+        const all = await items((r) => ({ id: r.id }), {
+          orderBy: (r) => r.point.cosineDistance(question).asc,
+          limit: 4,
+        });
+        expect(all.map(({ id }) => id)).toEqual([1, 2, 3, 4]);
+        let includeNull = false;
+        const scoped = fixture.database.$scope({
+          items: (r) =>
+            includeNull
+              ? or(r.point.isNot(null), r.id.is(4))
+              : r.point.isNot(null),
+        });
+        const distances = scoped
+          .items((r) => ({
+            id: r.id,
+            distance: r.point.cosineDistance(question),
+          }))
+          .cte("distances");
+        const nearest = distances((r) => ({ id: r.id }), {
+          orderBy: (r) => r.distance.asc,
+          limit: 4,
+        });
+        expect(nearest.toSQL().sql).toContain("hnsw.iterative_scan");
+        expect((await nearest).map(({ id }) => id)).toEqual([1, 2, 3]);
+        includeNull = true;
+        expect(nearest.toSQL().sql).not.toContain("hnsw.iterative_scan");
+        expect((await nearest).map(({ id }) => id)).toEqual([1, 2, 3, 4]);
+        const rows = await items(
+          (r, { count, rowNumber }) => {
+            const orderBy = r.point.cosineDistance(question).asc;
+            return {
+              id: r.id,
+              position: rowNumber().over({ orderBy }),
+              total: count().over({}),
+              entire: count().over({
+                orderBy,
+                rows: ["unbounded preceding", "unbounded following"],
+              }),
+              later: lead(r.id, 2).over({ orderBy }),
+            };
+          },
+          {
+            where: (r) => r.point.isNot(null),
+            orderBy: (r) => r.point.cosineDistance(question).asc,
+            limit: 1,
+          },
+        );
+        expect(rows).toEqual([
+          { id: 1, position: 1, total: 3, entire: 3, later: 3 },
+        ]);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
+  test.skipIf(transactionPooling)(
+    "a short cosine page evaluates SQL in derived tables and subqueries only once",
+    async () => {
+      const run = (sql: string) =>
+        isolated.driver.execute({ sql, parameters: [] });
+      await run("CREATE TEMP SEQUENCE cosine_calls");
+      const calls = async () =>
+        rowsOf(
+          await run("SELECT last_value::int AS calls FROM cosine_calls"),
+        )[0]!.calls;
+      try {
+        const source = database
+          .documents((row) => ({
+            id: row.id,
+            point: row.embedding,
+            n: sql<number>`nextval('cosine_calls')::int`,
+          }))
+          .as("source");
+        const page = await source((row) => ({ n: row.n }), {
+          orderBy: (row) => row.point.cosineDistance([1, 0, 0]).asc,
+          limit: 10,
+        });
+        expect(page).toHaveLength(3);
+        expect(await calls()).toBe(3);
+        await run("ALTER SEQUENCE cosine_calls RESTART WITH 1");
+        const condition = exists(
+          database.documents((row) => ({ id: row.id }), {
+            where: () => sql<boolean>`nextval('cosine_calls') > 0`,
+          }),
+        );
+        expect(
+          await database.documents((row) => ({ id: row.id }), {
+            where: () => condition,
+            orderBy: (row) => row.embedding.cosineDistance([1, 0, 0]).asc,
+            limit: 10,
+          }),
+        ).toHaveLength(3);
+        expect(await calls()).toBe(1);
+      } finally {
+        await run("DROP SEQUENCE cosine_calls");
+      }
+    },
+  );
+
+  test.skipIf(transactionPooling)(
+    "a short indexed cosine page includes zero vectors without scanning twice on a full page",
+    async () => {
+      const items = table({ id: int, title: text, point: vector(3) })
+        .indexes((row) => ({
+          point: index(operatorClass(row.point, "vector_cosine_ops")).using(
+            "hnsw",
+          ),
+        }))
+        .named("__symmetria_prefix");
+      const fixture = await testDatabase({
+        url: databaseUrl!,
+        schema: schema({ items }, { extensions: ["vector"] }),
+        max: 1,
+        searchPath: ["public"],
+      });
+      try {
+        const { items } = fixture.database;
+        await items.insert([
+          { id: 1, title: "one", point: [1, 0, 0] },
+          { id: 2, title: "two", point: [0, 1, 0] },
+          { id: 3, title: "b", point: [0, 0, 0] },
+          { id: 4, title: "a", point: [0, 0, 0] },
+        ]);
+        await fixture.driver.execute({
+          sql: "SET enable_seqscan = off",
+          parameters: [],
+        });
+        const nearest = prepare({ q: vector(3), size: int, skip: int }, (p) =>
+          items((r) => ({ id: r.id }), {
+            orderBy: (r) => [r.point.cosineDistance(p.q).asc, r.title.asc],
+            limit: p.size,
+            offset: p.skip,
+          }),
+        );
+        const full = { q: [1, 0, 0], size: 2, skip: 0 };
+        // PG14 may choose a sequential scan with a second sort key.
+        const { sql, parameters } = items((r) => ({ id: r.id }), {
+          orderBy: (r) => r.point.cosineDistance(full.q).asc,
+          limit: full.size,
+        }).toSQL();
+        expect(parameters.filter((value) => value === "[1,0,0]")).toHaveLength(
+          1,
+        );
+        expect(
+          nearest.toSQL(full).parameters.filter((value) => value === "[1,0,0]"),
+        ).toHaveLength(1);
+        const plan = rowsOf(
+          await fixture.driver.execute({
+            sql: `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ${sql}`,
+            parameters,
+          }),
+        )
+          .map((row) => row["QUERY PLAN"])
+          .join("\n");
+        expect(plan).toContain("Index Scan");
+        expect(plan).toMatch(/Seq Scan .+never executed/);
+        expect(await nearest.execute(full)).toEqual([{ id: 1 }, { id: 2 }]);
+        expect(await nearest.execute({ ...full, skip: 1, size: 5 })).toEqual([
+          { id: 2 },
+          { id: 4 },
+          { id: 3 },
+        ]);
+        expect(await nearest.execute({ ...full, skip: 3 })).toEqual([
+          { id: 3 },
+        ]);
+        expect(await nearest.execute({ ...full, q: [0, 0, 0] })).toEqual([
+          { id: 4 },
+          { id: 3 },
+        ]);
+        await items.insert({ id: 5, title: "opposite", point: [-1, 0, 0] });
+        expect(await nearest.execute({ ...full, q: [1e-30, 0, 0] })).toEqual([
+          { id: 1 },
+          { id: 5 },
+        ]);
+        expect(
+          await nearest.execute({ ...full, q: [1e-30, 0, 0], skip: 1 }),
+        ).toEqual([{ id: 5 }, { id: 4 }]);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
 
   test("minimum() and maximum() of a halfvec compare element by element", async () => {
     await database.halves.insert([

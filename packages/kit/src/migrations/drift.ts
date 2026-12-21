@@ -3,7 +3,7 @@
  */
 import { normalizeResult, quoteIdentifier } from "symmetria/internal";
 import type { QueryExecutor, SchemaSnapshot } from "symmetria";
-import { indexSQL } from "./ddl";
+import { embeddingTrigger, indexSQL } from "./ddl";
 import { readCatalog, readExtensions } from "./catalog";
 import { readIndexDetails } from "../introspection/catalog";
 import { constraintDrift } from "./drift-constraints";
@@ -35,6 +35,7 @@ export type DriftKind =
   | "missing-index"
   | "index-mismatch"
   | "extra-index"
+  | "missing-embedding-trigger"
   | "missing-extension";
 export type DriftFinding = {
   readonly kind: DriftKind;
@@ -555,6 +556,38 @@ export const detectDrift = async (
   for (const name of actualTables.keys()) {
     if (!expected.tables.some((table) => table.name === name)) {
       findings.push({ kind: "extra-table", table: name });
+    }
+  }
+
+  const guarded = expected.tables.flatMap((table) => {
+    const trigger = embeddingTrigger(table);
+    return trigger && actualTables.has(table.name)
+      ? [{ table: table.name, trigger: trigger.name }]
+      : [];
+  });
+  if (guarded.length) {
+    const active = normalizeResult(
+      await options.execute({
+        sql: `SELECT c.relname AS relation, t.tgname AS name
+          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_proc p ON p.oid = t.tgfoid
+          WHERE n.nspname = COALESCE($1, current_schema())
+            AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+            AND p.pronamespace = n.oid AND p.proname = t.tgname`,
+        parameters: [options.schemaName ?? null],
+      }),
+    ).rows;
+    for (const { table, trigger } of guarded) {
+      if (
+        !active.some((row) => row.relation === table && row.name === trigger)
+      ) {
+        findings.push({
+          kind: "missing-embedding-trigger",
+          table,
+          expected: trigger,
+        });
+      }
     }
   }
 

@@ -6,10 +6,82 @@ crossing a major version, read its upgrade notes before updating.
 
 | Release line | Start here                                                       |
 | ------------ | ---------------------------------------------------------------- |
-| 4.x          | [4.2.1](#421--2026-12-16) · [Upgrading to 4.0](#upgrading)       |
+| 4.x          | [4.2.2](#422--2026-12-21) · [Upgrading to 4.0](#upgrading)       |
 | 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour) |
 | 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)            |
 | 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)    |
+
+## 4.2.2 — 2026-12-21
+
+Update `symmetria` and `symmetria-kit` together. If an embedding uses a foreign
+key with `onUpdate.cascade` or `setNull`,
+[generate and apply a migration](docs/reference.md#reindex-missing-embeddings).
+It installs a trigger that clears affected embeddings on future key changes. If
+earlier changes left stale vectors, set those vectors to `NULL` and run
+`reindex()`.
+
+- `get()` and `find()` capture the key when called and reject `{}` even on a
+  table without a primary key. `byId().one()` and unique lookups reuse the
+  encoded key. Nested `connect` reads a computed relation and its key once.
+- `prepare()` reads each named parameter once per execution. The write check,
+  SQL filters and assignments share its encoded value, including across the
+  statements of a split insert. A prepared upsert now rejects duplicate keys in
+  separate statements instead of silently overwriting the earlier row.
+- JSON validation checks the number actually being serialized, even if
+  `toJSON()` would return a different value on a second call. A missing JSON
+  document, a hole or an extra dimension in a PostgreSQL array fails before a
+  model is called. `set()` writes the same JSON path it validates.
+- `jsonb[]` writes `null` elements as JSON null and validates them with the
+  element schema. Earlier writes used SQL NULL, which does not match array
+  containment. See [arrays](docs/reference.md#arrays) for existing values.
+- `jsonb(schema)` checks the serialized document as well as the input when they
+  differ. Reading a validated field or array element now passes JSON null to its
+  schema while preserving SQL NULL for a missing value. Reading a validated
+  array and reading its elements separately agree, including for older SQL NULL
+  elements. `count()` uses the same nested `DISTINCT` keys as a read.
+- `update()`, `delete()` and `reindex()` recheck the target row after waiting
+  for another writer. A filter on the author's name can no longer edit or delete
+  a post that moved to a different author who does not match.
+- `page()` preserves floating-point keys, timestamps and negative intervals
+  across PostgreSQL display settings. Computed sort keys cannot hide a primary
+  key with a similar name. `page()` and `pages()` keep the size and cursor given
+  at the call. Overlapping `next()` calls on one iterator now return consecutive
+  pages instead of repeating the same rows.
+- Limited distance queries and `search()` recover rows when a declared HNSW
+  index runs out of neighbours, including large groups of identical vectors.
+  Distance queries keep `NULL` vectors and recover zeros omitted by cosine
+  indexes. The fallback avoids running custom SQL twice, including inside joins
+  and subqueries. Window aggregates, `lead()`, `lag()` and distances passed to
+  `sql` templates see the whole input even when the index omits rows.
+- A partial `upsert()` preserves unrelated embeddings and computes the embedding
+  on insert. Bulk upserts can mix supplied and computed vectors when replacing
+  all their sources. An empty update list keeps existing vectors.
+- Fixed search and `reindex()` with long names, inherited JavaScript names and
+  names used internally. Conflicting document and vector columns are rejected in
+  either declaration order.
+- A filter that matches several related rows counts each document once in
+  `search()`, `missing()` and `reindex()`. `reindex()` checks the filter again
+  before saving an embedding, handles more than 100 source columns and compares
+  stored values consistently across connections.
+- Deferred writes and searches capture their input before waiting for a model.
+  Conditional upserts and `returning()` no longer run callbacks twice. A JSON
+  source with `toJSON()` or an array with computed items now gives every search
+  the same value that goes to PostgreSQL. Reindexing a `jsonb(schema)` value or
+  array embeds the same stored input as the insert, even when the schema
+  transforms values on read. Nested inserts embed values with custom codecs. An
+  omitted key named `constructor` or `toString` no longer breaks
+  `connectOrCreate()`.
+- Malformed model answers, zero vectors and vectors outside the usable range for
+  cosine distance trigger the same fallback to word search as other model
+  failures. Stored zero vectors can still match by words.
+- Fixed incorrect `minimum()` results and missing `GROUP BY` and `DISTINCT` rows
+  for pgvector distances. A filter fixing the first sort key can no longer
+  truncate a query ordered next by distance. IVFFlat window positions now agree
+  with the final distance order.
+- `upsert()` and `doUpdate()` keep a supplied embedding when the update replaces
+  all its sources, including a callback copying them from `excluded`. Search
+  declarations reject the reserved option names `where`, `limit` and
+  `candidates`.
 
 ## 4.2.1 — 2026-12-16
 

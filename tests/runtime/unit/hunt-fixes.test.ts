@@ -313,7 +313,7 @@ test("an IVFFlat index reads on past its lists, and its rows are sorted again", 
     }),
   );
   const database = schema({ places });
-  const { sql } = database
+  const { sql, parameters } = database
     .places((place) => ({ id: place.id }), {
       where: { kind: "cafe" },
       orderBy: (place) => [place.at.l2Distance([1, 0, 0]).asc, place.id.asc],
@@ -322,13 +322,14 @@ test("an IVFFlat index reads on past its lists, and its rows are sorted again", 
     .toSQL();
 
   // Reading on returns rows only roughly in order (pgvector's relaxed_order).
+  expect(parameters).toEqual(["cafe", "[1,0,0]"]);
   expect(sql).toContain(
     "set_config('ivfflat.iterative_scan', 'relaxed_order', true)",
   );
   expect(sql).toBe(
     [
       'SELECT "id"',
-      `FROM (SELECT "places"."id" AS "id", ("places"."at" <-> (SELECT $3::text::vector)) AS "__symmetria_order_0", "places"."id" AS "__symmetria_order_1"`,
+      `FROM (SELECT "places"."id" AS "id", ("places"."at" <-> (SELECT $2::text::vector)) AS "__symmetria_order_0", "places"."id" AS "__symmetria_order_1"`,
       'FROM "places" AS "places"',
       sql.split("\n")[3],
       'ORDER BY ("places"."at" <-> (SELECT $2::text::vector)) ASC, "places"."id" ASC',

@@ -23,6 +23,7 @@ import {
 import { createCompilation, quoteIdentifier, type ScopeSlot } from "./state";
 import { predicateSql } from "./predicates";
 import { selectSql } from "./select";
+import { resultOutput } from "./output";
 import { mutationSql } from "./mutations";
 import { collectCommonTables, withClause } from "./cte";
 
@@ -41,8 +42,9 @@ const compileStatement = (
   scopeValues?: ReadonlyMap<ScopePredicate, PredicateDescription>,
   shapeOnly = false,
 ): CompiledStatement => {
+  const output = shapeOnly ? undefined : resultOutput(plan);
   const compilation = createCompilation(
-    plan,
+    output?.plan ?? plan,
     shapeOnly ? shapeRenderer : postgresRenderer,
     placeholder,
     (query, outerBindings, jsonValues, jsonOutput) =>
@@ -51,6 +53,7 @@ const compileStatement = (
     shapeOnly,
   );
 
+  if (output?.sources) compilation.outputSources = output.sources;
   collectCommonTables(compilation);
 
   const prologue = compilation.commonTables.size ? withClause(compilation) : "";
@@ -323,7 +326,7 @@ export const rowDecoder = (
   let decode = rowDecoders.get(plan);
 
   if (!decode) {
-    decode = createRowDecoder(plan.selection, true);
+    decode = createRowDecoder(resultOutput(plan).plan.selection, true);
     rowDecoders.set(plan, decode);
   }
 

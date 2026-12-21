@@ -12,18 +12,18 @@ import type {
 import { derivedBinding } from "../plan/derived";
 import { exactDistanceOrder } from "../plan/distance";
 import { postgresRenderer } from "../compile/postgres/render";
-import { expressionSqlType } from "../plan/metadata";
+import { expressionSqlType, valueSqlType } from "../plan/metadata";
 import { childNodes, containsNode } from "../plan/traverse";
+import { exactTextParts } from "../write/nested-input";
 import { primaryKeyColumns } from "../../schema/assembly";
 
 /** What a cursor needs to know about each ORDER BY position. */
 type CursorColumn = {
-  readonly name: string;
+  /** Only a real column can be part of the primary key. */
+  readonly name?: string;
   readonly sqlType: string;
   readonly notNull: boolean;
   readonly unique: boolean;
-  /** Set for ORDER BY expressions that are not plain columns. */
-  readonly expression?: true;
 };
 
 /** True when the expression reads root columns only: it can be re-evaluated per row by the cursor predicate. */
@@ -257,8 +257,7 @@ const timeMatches = (value: string): boolean => {
   );
 };
 
-// PostgreSQL prints an interval in the session's IntervalStyle and reads all
-// four styles back, so each one's form is a real cursor value:
+// Earlier cursors used the session's IntervalStyle, so accept all four forms:
 // `1 year 2 mons -3 days +04:05:06.789` (postgres),
 // `@ 1 year 2 mons 3 days 4 hours 5 mins 6.789 secs ago` (postgres_verbose),
 // `P1Y2M3DT4H5M6.789S` (iso_8601) and `1-2`, `-3 4:05:06`, `+1-2 -3 +4:05:06`
@@ -505,7 +504,7 @@ export const executePage = async (
 
   // Cursor positions: plain root columns, or deterministic expressions over them
   // (computed fields, raw SQL). Expressions are treated as nullable, unknown-typed.
-  const columns: CursorColumn[] = plan.ordering.map((ordering, position) => {
+  const columns: CursorColumn[] = plan.ordering.map((ordering) => {
     const node = ordering.expression.node;
 
     if (node.kind === "column" && node.description.binding === plan.root) {
@@ -519,14 +518,14 @@ export const executePage = async (
     }
 
     return {
-      name: `__symmetria_expression_${position}`,
       sqlType: expressionSqlType(ordering.expression),
       notNull: false,
       unique: false,
-      expression: true,
     };
   });
-  const names = columns.map((column) => column.name);
+  const names = columns.flatMap(({ name }) =>
+    name === undefined ? [] : [name],
+  );
   const keys = primaryKeyColumns(plan.root.table);
 
   if (
@@ -718,17 +717,17 @@ export const executePage = async (
 
     occupied.add(name);
 
-    // PostgreSQL text preserves timestamp microseconds and custom storage values,
-    // independently of lossy application decoders (such as JavaScript Date).
+    // The next page can run on a different connection. Preserve the key
+    // even with a non-ISO DateStyle or reduced extra_float_digits.
     return {
       outputName: name,
       node: {
         kind: "raw" as const,
-        parts: [
-          ...(textCast.prefix ? [textCast.prefix] : []),
+        parts: exactTextParts(
+          valueSqlType(ordering.expression),
           ordering.expression.node,
-          textCast.suffix,
-        ],
+          textCast,
+        ),
       },
     };
   });

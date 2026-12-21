@@ -294,7 +294,7 @@ type Mutation<
     : {
         /**
          * The rows to write. Relation paths and quantifiers compile to a
-         * primary-key subquery. A filter that holds for every row (an empty
+         * correlated subquery. A filter that holds for every row (an empty
          * list, `and()`, `notIn([])`) is refused like a missing one; call
          * `all()` to write every row.
          */

@@ -454,7 +454,9 @@ export type TableHandle<Columns> = Table<Columns> &
      * creates the indexes and, for a meaning, a hidden column for its embedding.
      */
     readonly search: <const Declared extends Record<string, SearchDeclaration>>(
-      callback: (columns: TableIndexColumns<Columns>) => Declared,
+      callback: (
+        columns: TableIndexColumns<Columns>,
+      ) => Declared & Partial<Record<"where" | "limit" | "candidates", never>>,
     ) => TableHandle<
       Columns & {
         readonly [TABLE_SEARCH]: (Columns extends {

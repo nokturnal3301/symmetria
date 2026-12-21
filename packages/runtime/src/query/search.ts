@@ -5,6 +5,7 @@
  * row scores 1 / (60 + its place) in every list that has it.
  */
 import { primaryKeyColumns, type TableSnapshot } from "../schema/assembly";
+import { objectName } from "../schema/naming";
 import {
   declaredSearches,
   meaningSource,
@@ -15,19 +16,37 @@ import {
   type Search,
   type SearchCallback,
 } from "../schema/search";
-import { shortestReal, type RuntimeCodec } from "./codecs";
+import { arrayCodec, type RuntimeCodec } from "./codecs";
+import { collectDataErrors } from "./codecs/deferred";
+import { capturedTexts, valueText } from "./document";
 import { canonicalType } from "./codecs/type-names";
-import { COLUMN_EXPRESSION, rowNumber, sql } from "./expressions";
+import { vectorProblem } from "./codecs/vector";
+import {
+  COLUMN_EXPRESSION,
+  createExpression,
+  predicate,
+  readColumn,
+  rowNumber,
+  sql,
+} from "./expressions";
+import { exactDistance } from "./plan/distance";
+import { valueSqlType } from "./plan/metadata";
+import { pathPredicates, rebindPlan } from "./plan/occurrence";
 import {
   DEFAULT_VALUE,
+  QUERY_PLAN,
   QUERY_TAG,
+  WITH_EMBEDDINGS,
   WRITE_TAG,
   type Awaitable,
+  type EmbeddedInsert,
+  type QueryReference,
+  type TransactionDriver,
 } from "./plan/types";
-import { FULL_JOIN } from "./select/joins";
-import { equalityPredicates, plainRecord } from "./select/shape";
+import { FULL_JOIN, joinedFilter } from "./select/joins";
+import { plainRecord } from "./select/shape";
 import type { RuntimeScope } from "./select/types";
-import { exactTextParts } from "./write/nested-input";
+import { copyInput, stableTextStrings } from "./write/nested-input";
 
 /** Reciprocal rank fusion's damping constant; 60 is the value from the original paper. */
 const RRF_K = 60;
@@ -40,11 +59,13 @@ const BOOSTS = { A: 4, B: 2, C: 1, D: 0.5 } as const;
 type Row = RuntimeScope[string];
 type Tools = Record<string | symbol, unknown> & { sql: typeof sql };
 type Callable = (...argumentsList: unknown[]) => Source;
-type Source = Callable & {
-  cte: (name: string) => Source;
-  execute: () => Promise<Record<string, unknown>[]>;
-  toSQL: () => { sql: string; parameters: unknown[] };
-};
+type Source = Callable &
+  QueryReference & {
+    as: (name: string) => Source;
+    cte: (name: string) => Source;
+    execute: () => Promise<Record<string, unknown>[]>;
+    toSQL: () => { sql: string; parameters: unknown[] };
+  };
 
 /** `sql` called with strings built at run time. */
 const template = (strings: string[], ...values: unknown[]) =>
@@ -265,7 +286,7 @@ const readInput = (name: string, value: unknown): Input => {
   }
 
   if (Array.isArray(value)) {
-    return { vector: value as number[] };
+    return { vector: value.slice() as number[] };
   }
 
   if (plainRecord(value)) {
@@ -291,7 +312,7 @@ const readInput = (name: string, value: unknown): Input => {
 
     return {
       ...(text !== undefined ? { text: text.replaceAll("\0", "") } : {}),
-      ...(vector !== undefined ? { vector: vector as number[] } : {}),
+      ...(vector !== undefined ? { vector: vector.slice() as number[] } : {}),
     };
   }
 
@@ -334,6 +355,49 @@ export type SearchRun = Awaitable<Record<string, unknown>[]> & {
   readonly toSQL: () => Promise<{ sql: string; parameters: unknown[] }>;
 };
 
+/** A filter can join several matching children. Rank, count and embed the
+ * parent once, even if every child matches. The same test works in UPDATE,
+ * where the callback's join tools aren't otherwise available. */
+const searchFilter = (from: Source, key: string, input: unknown) => {
+  if (typeof input === "function" || plainRecord(input)) {
+    // Resolve the callback (or encode a mutable filter value) just once,
+    // before asking the model. $scope() still runs for every statement.
+    const matches = from((candidate: Row) => ({ id: candidate[key] }), {
+      where: input,
+    });
+    const plan = matches[QUERY_PLAN];
+    // The outer query already scopes its own row. A cross join can have
+    // its own scope in WHERE, which must stay with that joined table.
+    const filters = plan.predicates.filter(
+      (part) => part.kind !== "scope" || part.binding !== plan.root,
+    );
+    return (row: Row): unknown[] => {
+      if (plan.failure) {
+        throw plan.failure.error;
+      }
+      const target = readColumn(row[key]!).node;
+      if (target.kind !== "column") {
+        return [row[key]!.in(matches as never)];
+      }
+
+      // Apply a local filter directly. Besides avoiding a self-join, this
+      // lets PostgreSQL recheck the current row after waiting on a lock.
+      const { binding } = target.description;
+      if (!plan.joins.length) {
+        return pathPredicates(filters, plan.root, binding, {}).map(predicate);
+      }
+
+      const bound = rebindPlan({ ...plan, predicates: filters }, (source) =>
+        source === plan.root ? binding : undefined,
+      );
+      return [predicate(joinedFilter(bound))];
+    };
+  }
+  const where = copyInput(input);
+  return (): unknown[] =>
+    where === undefined ? [] : Array.isArray(where) ? where : [where];
+};
+
 export const createSearch = (
   queryTable: object,
   table: TableSnapshot,
@@ -356,8 +420,13 @@ export const createSearch = (
   // A CTE hides a table of its name in the whole statement, so a name of
   // the search's own that a table of the schema has gets underscores until
   // it is free.
-  const cteName = (name: string): string =>
-    isTable(name) ? cteName(`${name}_`) : name;
+  const cteName = (name: string): string => {
+    let alias = objectName(name);
+    while (isTable(alias)) {
+      alias = objectName(alias, "");
+    }
+    return alias;
+  };
   const searchOf = (row: Row, name: string): Search =>
     declaredSearches(callbacks, row).find((search) => search.name === name)!;
 
@@ -417,21 +486,7 @@ export const createSearch = (
       );
     }
 
-    const filtered = (row: Row, tools: unknown): unknown[] => {
-      const value =
-        typeof where === "function"
-          ? (where as (row: Row, tools: unknown) => unknown)(row, tools)
-          : where;
-      const resolved = plainRecord(value)
-        ? equalityPredicates(row, value)
-        : value;
-
-      return resolved === undefined
-        ? []
-        : Array.isArray(resolved)
-          ? resolved
-          : [resolved];
-    };
+    const filtered = searchFilter(source, key, where);
 
     /** What one input asks for: words, a vector given, or a text a model embeds. */
     type Step = {
@@ -466,6 +521,18 @@ export const createSearch = (
             `symmetria: search "${name}" compares vectors of ${search.meaning!.model.size} numbers, received ${vector.length}`,
           );
         }
+        if (vector) {
+          const problem = vectorProblem(
+            vector,
+            search.meaning!.precision === "half",
+            true,
+          );
+          if (problem) {
+            throw new Error(
+              `symmetria: search "${name}" needs a nonzero vector of finite numbers in range for its precision`,
+            );
+          }
+        }
 
         const embed =
           search.meaning && !vector && input.text !== undefined
@@ -497,7 +564,7 @@ export const createSearch = (
       let answer = asking.get(name);
 
       if (!answer) {
-        answer = embedQuery(search.meaning!.model, embed!).then(
+        answer = embedQuery(search.meaning!, embed!).then(
           (vector) => {
             embedded.set(name, vector);
 
@@ -675,10 +742,7 @@ export const createSearch = (
         // Few enough rows are faster, and exactly, ranked one by one; the
         // list that does not apply is skipped without reading the table.
         const probe = from((row: Row) => ({ id: row[key] }), {
-          where: (row: Row, tools: unknown) => [
-            ...filtered(row, tools),
-            list.filter(row),
-          ],
+          where: (row: Row) => [...filtered(row), list.filter(row)],
           limit: EXACT_ROWS + 1,
         }).cte(cteName(`search_${list.label}_probe`));
         const matches = (tools: Tools) =>
@@ -694,9 +758,9 @@ export const createSearch = (
           ).scalar();
         // `+ 0` keeps the index out of it: an ordering it cannot produce.
         const exact = (row: Row) =>
-          template(["(", ") + 0"], list.rank!(row)) as unknown as {
-            ascending: unknown;
-          };
+          createExpression(
+            exactDistance(readColumn(list.rank!(row) as Row[string])),
+          );
 
         return [
           {
@@ -713,24 +777,44 @@ export const createSearch = (
           },
         ];
       });
-      const tables = gated.map((list) =>
-        from(
+      const tables = gated.map((list) => {
+        const candidates = from(
           (row: Row) => ({
             id: row[key],
-            position: rowNumber().over({ orderBy: order(list, row) as never }),
+            ...(!list.vector && {
+              position: rowNumber().over({
+                orderBy: order(list, row) as never,
+              }),
+            }),
             ...(list.rank ? { rank: list.rank(row) } : {}),
           }),
           {
             where: (row: Row, tools: unknown) => [
               ...(list.gate?.(tools as Tools) ?? []),
-              ...filtered(row, tools),
+              ...filtered(row),
               list.filter(row),
             ],
             orderBy: (row: Row) => order(list, row),
             limit: size,
           },
-        ).cte(cteName(`search_${list.label}`)),
-      );
+        );
+        // Rank only the final candidates, after a possible exact retry.
+        // A zero vector's distance is NaN and gets no position in the list.
+        const matches = list.vector
+          ? candidates.as("neighbors")(
+              (row: Row) => ({
+                id: row.id,
+                position: rowNumber().over({
+                  orderBy: [row.rank!.asc, row.id!.asc],
+                }),
+              }),
+              {
+                where: (row: Row) => sql<boolean>`${row.rank} < 'NaN'::float8`,
+              },
+            )
+          : candidates;
+        return matches.cte(cteName(`search_${list.label}`));
+      });
       const reciprocal = (position: unknown) =>
         template([`coalesce(1.0 / (${RRF_K} + `, "), 0)"], position);
       // Each step joins one more list; a row missing from a side scores 0 there.
@@ -864,156 +948,70 @@ export type InOrder = <Value>(
 
 /** A model's answer as a vector it can store: its length, finite numbers only. */
 const modelVector = (
-  model: EmbeddingModel,
+  { model, precision }: Pick<Embedded, "model" | "precision">,
   vector: readonly number[] | undefined,
   what: string,
 ): readonly number[] => {
+  if (vector && !Array.isArray(vector)) {
+    throw new Error(
+      `symmetria: ${model.name} must return an array of numbers for ${what}`,
+    );
+  }
   if (!vector || vector.length !== model.size) {
     throw new Error(
       `symmetria: ${model.name} returned ${vector ? `${vector.length} numbers` : "nothing"} for ${what}; ${model.size} expected`,
     );
   }
 
-  // pgvector stores no NaN or infinity; a model that answers one failed.
-  if (!vector.every(Number.isFinite)) {
+  // Validate the very copy we cache: a model can reuse its scratch array
+  // or compute individual components on access.
+  const captured = vector.slice();
+  const problem = vectorProblem(captured, precision === "half", true);
+  if (problem === "zero") {
     throw new Error(
-      `symmetria: ${model.name} returned a number that is not finite for ${what}`,
+      `symmetria: ${model.name} returned a zero vector for ${what}; cosine distance is undefined`,
+    );
+  }
+  if (problem === "magnitude") {
+    throw new Error(
+      `symmetria: ${model.name} returned a vector too large or too small for cosine distance for ${what}`,
+    );
+  }
+  if (problem) {
+    throw new Error(
+      `symmetria: ${model.name} returned a number that is ${problem} for ${what}`,
     );
   }
 
-  return vector;
+  return captured;
+};
+
+const modelAnswers = async (
+  model: EmbeddingModel,
+  texts: readonly string[],
+  kind: "query" | "document",
+) => {
+  const vectors = await model.embed(texts, kind);
+  if (!Array.isArray(vectors)) {
+    throw new Error(
+      `symmetria: ${model.name} must return an array of embeddings`,
+    );
+  }
+  return vectors;
 };
 
 const embedQuery = async (
-  model: EmbeddingModel,
+  meaning: NonNullable<Search["meaning"]>,
   text: string,
 ): Promise<readonly number[]> => {
-  const [vector] = await model.embed([text], "query");
-
-  return modelVector(model, vector, "a question");
-};
-
-/** A JSON value's keys in one order, as the value is written and as it is read back. */
-const sortedKeys = (_key: string, value: unknown): unknown => {
-  if (typeof value === "bigint") {
-    return String(value);
-  }
-
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    (Object.getPrototypeOf(value) !== Object.prototype &&
-      Object.getPrototypeOf(value) !== null)
-  ) {
-    return value;
-  }
-
-  const record = value as Record<string, unknown>;
-
-  return Object.fromEntries(
-    Object.keys(record)
-      .sort()
-      .map((name) => [name, record[name]]),
-  );
-};
-
-/** Bytes as PostgreSQL writes them: `\x0102`. */
-const bytesText = (value: Uint8Array): string =>
-  `\\x${Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("hex")}`;
-
-/** A number as a `real` column stores and reads it: 1/3 is 0.33333334. */
-const realNumber = (value: number): number => shortestReal(Math.fround(value));
-
-/**
- * A value as JSON text, its object keys sorted: jsonb stores keys in an
- * order of its own. The elements of an array that is not JSON (`bytea[]`,
- * `real[]`) are written as a lone value of their type is: bytes as
- * `\x0102`, a real as stored.
- */
-const jsonDocument = (
-  value: unknown,
-  elements?: { readonly real: boolean },
-): string | undefined => {
-  try {
-    return JSON.stringify(
-      value,
-      elements
-        ? function (this: Record<string, unknown>, key, item) {
-            // A Buffer's toJSON() ran first: its bytes are the original.
-            const original = this[key];
-
-            return original instanceof Uint8Array
-              ? bytesText(original)
-              : elements.real && typeof item === "number"
-                ? realNumber(item)
-                : sortedKeys(key, item);
-          }
-        : sortedKeys,
+  const vectors = await modelAnswers(meaning.model, [text], "query");
+  if (vectors.length > 1) {
+    throw new Error(
+      `symmetria: ${meaning.model.name} returned ${vectors.length} embeddings for one question`,
     );
-  } catch {
-    // A value no JSON column holds, which its write refuses.
-    return undefined;
-  }
-};
-
-/**
- * The text a model reads for a source value, as the application writes it
- * and as a read returns it: a string as it is (uuid, numeric, a date, an
- * enum's label…), a number, a bigint or a boolean as JavaScript writes it,
- * a Date as its ISO 8601 text, bytes as PostgreSQL writes them (`\x0102`),
- * and an array or an object as JSON. A JSON column's value is read as it is
- * stored, as JSON: a JSON string is the string itself, anything else its
- * JSON text with object keys sorted, and JSON null no text.
- */
-const valueText = (
-  value: unknown,
-  { json, real }: { readonly json: boolean; readonly real: boolean },
-): string | undefined => {
-  if (value === null || value === undefined) {
-    return undefined;
   }
 
-  if (json) {
-    // A Date, or another value whose JSON is a string, is stored as that string.
-    const text = jsonDocument(value);
-
-    return text === undefined || text === "null"
-      ? undefined
-      : text.startsWith('"')
-        ? (JSON.parse(text) as string)
-        : text;
-  }
-
-  switch (typeof value) {
-    case "string":
-      return value;
-    case "number":
-      return String(real ? realNumber(value) : value);
-    case "bigint":
-    case "boolean":
-      return String(value);
-    case "object":
-      break;
-    default:
-      return undefined;
-  }
-
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
-  }
-
-  if (value instanceof Uint8Array) {
-    return bytesText(value);
-  }
-
-  // An object of the application's own (a Decimal) as its text, when it has one.
-  return !Array.isArray(value) &&
-    Object.getPrototypeOf(value) !== Object.prototype &&
-    Object.getPrototypeOf(value) !== null &&
-    (value as object).toString !== Object.prototype.toString
-    ? String(value)
-    : jsonDocument(value, { real });
+  return modelVector(meaning, vectors[0], "a question");
 };
 
 /**
@@ -1027,7 +1025,7 @@ export const documentText = (
 ): string =>
   search.sources
     .map((name) =>
-      valueText(row[name], {
+      valueText(ownValue(row, name), {
         json: !!search.reads?.get(name)?.json,
         real: !!search.reads?.get(name)?.real,
       }),
@@ -1036,9 +1034,10 @@ export const documentText = (
     .join("\n\n");
 
 /** The searches of a table that keep an embedding, with the columns it is made from. */
-type Embedded = {
+export type Embedded = {
   readonly column: string;
   readonly model: EmbeddingModel;
+  readonly precision: "full" | "half";
   readonly sources: readonly string[];
   /**
    * Source columns whose value a row that leaves them out does not tell:
@@ -1049,12 +1048,6 @@ type Embedded = {
   readonly reads?: ReadonlyMap<string, MeaningSource>;
   /** How `reindex()` reads the table's primary key: see `KeyRead`. */
   readonly key?: KeyRead;
-  /**
-   * Relations whose foreign key is a source column: a nested operation on
-   * one (`category: { connect: "billing" }`) fills that column only once the
-   * row it names is found or written.
-   */
-  readonly nested?: readonly string[];
 };
 
 /**
@@ -1063,7 +1056,7 @@ type Embedded = {
  * the value read finds the row. Any other key (a timestamptz with
  * microseconds a Date has not, numeric or an interval read in another form,
  * a customType that decodes) is found by its stored value, read as text
- * that casts back to it (`exactTextParts()` of `type`) as `sqlType`.
+ * that casts back to it (`stableTextStrings()` of `type`) as `sqlType`.
  */
 type KeyRead = {
   readonly exact: boolean;
@@ -1105,10 +1098,10 @@ const keyRead = (
  * template strings around copies of the key: `(key)::text` for a key read
  * exactly, as PostgreSQL prints it.
  */
-const keyTextStrings = (key: KeyRead | undefined): string[] =>
-  key && !key.exact
-    ? exactTextParts(key.type, "\u0000").join("").split("\u0000")
-    : ["(", ")::text"];
+const keyTextStrings = (key: KeyRead | undefined): readonly string[] => {
+  const parts = key && !key.exact && stableTextStrings(key.type);
+  return parts && parts.length ? parts : ["(", ")::text"];
+};
 
 /** `keyTextStrings()` between two pieces of SQL, after `values`, as a template. */
 const withKeyText = (
@@ -1151,15 +1144,9 @@ export const embeddedSearches = (
       {
         column: search.name,
         model: search.meaning.model,
+        precision: search.meaning.precision,
         sources,
         ...(key ? { key } : {}),
-        nested: (table?.relations ?? []).flatMap((relation) =>
-          relation.kind === "one" &&
-          !relation.reverse &&
-          sources.includes(relation.foreignKey)
-            ? [relation.name]
-            : [],
-        ),
         defaults: new Set(
           sources.filter(
             (name) =>
@@ -1190,6 +1177,10 @@ const writtenRow = (value: unknown): value is Record<string, unknown> =>
   (Object.getPrototypeOf(value) === Object.prototype ||
     Object.getPrototypeOf(value) === null);
 
+/** An omitted column named `constructor` or `__proto__` has no value. */
+const ownValue = (row: Record<string, unknown>, name: string): unknown =>
+  Object.hasOwn(row, name) ? row[name] : undefined;
+
 /** A value PostgreSQL computes when it writes the row: an SQL expression, or DEFAULT. */
 const computedValue = (value: unknown): boolean =>
   value === DEFAULT_VALUE ||
@@ -1200,21 +1191,20 @@ const computedValue = (value: unknown): boolean =>
 /**
  * The text a row's embedding is made of, or undefined when the row does not
  * tell it: a source column holds an SQL expression, or is left out where
- * PostgreSQL decides its value (a default, or the existing row of an upsert).
+ * PostgreSQL decides its value (a default).
  */
 const knownText = (
   search: Embedded,
   row: Record<string, unknown>,
-  conflict: boolean,
 ): string | undefined => {
   for (const name of search.sources) {
-    const value = row[name];
+    const value = ownValue(row, name);
 
     if (value === undefined) {
-      if (conflict || search.defaults?.has(name)) {
+      if (search.defaults?.has(name)) {
         return undefined;
       }
-    } else if (computedValue(value)) {
+    } else if (computedValue(value) && !capturedTexts.has(value as object)) {
       return undefined;
     }
   }
@@ -1222,46 +1212,50 @@ const knownText = (
   return documentText(search, row);
 };
 
-/**
- * Whether a nested operation of the row fills one of the search's source
- * columns. Its text is not whole yet: the nested insert resolves the key and
- * then inserts the row by itself, which is when its embedding is computed.
- */
-const filledByRelation = (
-  search: Embedded,
-  row: Record<string, unknown>,
-): boolean => !!search.nested?.some((relation) => row[relation] !== undefined);
-
-/**
- * Rows about to be written, with the embeddings their searches keep. A row
- * that brings its own embedding keeps it; every model is asked once for all
- * the rows that need it. A row whose text is empty, or not known before
- * PostgreSQL writes it (an SQL expression, a left-out column with a default,
- * a left-out column an upsert keeps), gets no embedding (`null`), which
- * `reindex()` computes later; so every row carries the column, as a bulk
- * write requires. A row whose nested operation fills a source column is left
- * as it is, for the insert the nested write makes of it. `conflict`: the
- * write may update an existing row.
- */
-export const embedRows = async (
+/** Capture the model's input after nested inserts have resolved their keys.
+ * `undefined` keeps the supplied value;
+ * `null` writes an empty or not-yet-known document without an embedding. */
+export const embeddingInputs = (
   embedded: readonly Embedded[],
   rows: readonly Record<string, unknown>[],
-  conflict = false,
-): Promise<Record<string, unknown>[]> => {
-  const result = rows.map((row) => ({ ...row }));
+) =>
+  embedded.map((search) => ({
+    search,
+    texts: rows.map((row) => {
+      if (!writtenRow(row) || ownValue(row, search.column) !== undefined) {
+        return undefined;
+      }
+      const text = knownText(search, row);
+      return hasText(text) ? text : null;
+    }),
+  }));
 
-  for (const search of embedded) {
+/**
+ * Just the missing fields to add to each row. A row that brings its own
+ * embedding keeps it; every model is asked once for all
+ * the rows that need it. A row whose text is empty, or not known before
+ * PostgreSQL writes it (an SQL expression or a left-out column with a
+ * default), gets no embedding (`null`), which
+ * `reindex()` computes later; so every row carries the column, as a bulk
+ * write requires. Conflict updates
+ * decide separately which of these embeddings to take from the insert.
+ */
+const embedRows = async (
+  inputs: ReturnType<typeof embeddingInputs>,
+): Promise<Record<string, unknown>[]> => {
+  const result = inputs[0]!.texts.map(
+    (): Record<string, unknown> => Object.create(null),
+  );
+
+  for (const { search, texts } of inputs) {
     const { column, model } = search;
-    const missing = result.flatMap((row, position) => {
-      if (row[column] !== undefined || filledByRelation(search, row)) {
+    const missing = texts.flatMap((text, position) => {
+      if (text === undefined) {
         return [];
       }
 
-      const text = knownText(search, row, conflict);
-
-      // Only spaces mean nothing, as in a question.
-      if (!hasText(text)) {
-        row[column] = null;
+      if (text === null) {
+        result[position]![column] = null;
 
         return [];
       }
@@ -1273,7 +1267,8 @@ export const embedRows = async (
       continue;
     }
 
-    const vectors = await model.embed(
+    const vectors = await modelAnswers(
+      model,
       missing.map((entry) => entry.text),
       "document",
     );
@@ -1285,51 +1280,47 @@ export const embedRows = async (
     }
 
     missing.forEach(({ position }, at) => {
-      result[position]![column] = modelVector(model, vectors[at], "a text");
+      result[position]![column] = modelVector(search, vectors[at], "a text");
     });
   }
 
   return result;
 };
 
-/** Whether any row needs an embedding computed before it is written. */
-export const needsEmbedding = (
-  embedded: readonly Embedded[],
-  rows: readonly unknown[],
-): boolean =>
-  rows.some(
-    (row) =>
-      writtenRow(row) &&
-      embedded.some(
-        (search) =>
-          row[search.column] === undefined &&
-          !filledByRelation(search, row) &&
-          hasText(knownText(search, row, false)),
-      ),
-  );
-
 const TERMINALS = new Set(["then", "catch", "finally", "execute"]);
 
 /**
- * A write that has to wait for its embeddings: the calls chained onto it
- * (`returning()`, `onConflict()`…) are remembered and made on the real
- * builder once it exists. Like any write it runs each time it is awaited
- * (or `execute()` is called): `start` receives the chained calls, writes,
- * and resolves with what the write returns.
+ * Build the real insert and each chained call once. Only execution waits
+ * for embeddings; validation errors still reject before asking a model.
  */
 export const deferredWrite = (
-  start: (
-    /** The chained calls, such as `onConflict("slug")`, with their arguments. */
-    calls: readonly (readonly [string, readonly unknown[]])[],
-  ) => Promise<unknown>,
-  chain: readonly (readonly [string, readonly unknown[]])[] = [],
+  build: () => object,
+  inputs: ReturnType<typeof embeddingInputs>,
+  transaction?: TransactionDriver,
 ): object => {
-  const run = (): Promise<unknown> => {
-    try {
-      return start(chain);
-    } catch (error) {
-      return Promise.reject(error);
+  let builder: object;
+  let failure: { readonly error: unknown } | undefined;
+  try {
+    [builder, failure] = collectDataErrors(build);
+  } catch (error) {
+    failure = { error };
+  }
+
+  const run = async (): Promise<unknown> => {
+    if (failure) {
+      throw failure.error;
     }
+    const insert = builder as EmbeddedInsert;
+    const filled = embedRows(inputs);
+    if (!transaction) {
+      return insert[WITH_EMBEDDINGS](await filled);
+    }
+    // Reserve the write's place immediately. The savepoint may reject
+    // before the transaction gets to this statement.
+    filled.catch(() => {});
+    return transaction.transaction(async (connection) =>
+      insert[WITH_EMBEDDINGS](await filled, connection),
+    );
   };
 
   return new Proxy(Object.create(null) as object, {
@@ -1364,8 +1355,19 @@ export const deferredWrite = (
         };
       }
 
-      return (...argumentsList: unknown[]) =>
-        deferredWrite(start, [...chain, [key, argumentsList]]);
+      return (...args: unknown[]) =>
+        deferredWrite(
+          () => {
+            if (failure) {
+              throw failure.error;
+            }
+            return (builder as Record<string, (...args: unknown[]) => object>)[
+              key
+            ]!(...args);
+          },
+          inputs,
+          transaction,
+        );
     },
   });
 };
@@ -1385,28 +1387,12 @@ type ReindexOptions = {
 };
 
 /** The filter of `reindex()` and `missing()`: rows of a search that still need an embedding. */
-const unembedded = (
-  search: Embedded,
-  where: unknown,
-  row: Row,
-  tools: unknown,
-): unknown[] => {
-  const value =
-    typeof where === "function"
-      ? (where as (row: Row, tools: unknown) => unknown)(row, tools)
-      : where;
-  const filter = plainRecord(value) ? equalityPredicates(row, value) : value;
-
-  return [
-    ...(filter === undefined ? [] : Array.isArray(filter) ? filter : [filter]),
-    (row[search.column] as unknown as { is: (value: null) => unknown }).is(
-      null,
-    ),
-    // A row with no text (or only spaces) has nothing to embed; it is left
-    // out in SQL, so it is not read again on every call.
-    hasTextSQL(search, row),
-  ];
-};
+const unembedded = (search: Embedded, row: Row): unknown[] => [
+  (row[search.column] as unknown as { is: (value: null) => unknown }).is(null),
+  // A row with no text (or only spaces) has nothing to embed; it is left
+  // out in SQL, so it is not read again on every call.
+  hasTextSQL(search, row),
+];
 
 /**
  * Whether a row has text to embed, in SQL, as `documentText` finds it in
@@ -1494,6 +1480,42 @@ const readOptions = (table: TableSnapshot, options: ReindexOptions) => {
   return { key: keys[0]!.name, batch, order };
 };
 
+// Use the same session-independent representation for the model and
+// the concurrent-edit check. Keep the column codec to read the result.
+const reindexSource = (column: Row[string]) => {
+  const description = readColumn(column);
+  const codec = description.codec;
+  const json = codec?.element ?? codec;
+  if (json?.storedJson) {
+    // jsonb(schema) stores and embeds the input. Validate the stored value
+    // as on a normal read, but don't embed the schema's transformed output.
+    const stored = {
+      ...json,
+      decode: (value: unknown) => {
+        json.decode(value);
+        return value;
+      },
+    };
+    return createExpression({
+      ...description,
+      codec: codec?.element ? arrayCodec("jsonb", stored) : stored,
+    });
+  }
+  const strings = stableTextStrings(valueSqlType(description));
+  if (!strings.length) {
+    return column;
+  }
+  return createExpression({
+    ...description,
+    node: {
+      kind: "raw",
+      parts: strings.flatMap((text, i) =>
+        i ? [description.node, text] : [text],
+      ),
+    },
+  });
+};
+
 /**
  * `table.search.reindex()`: computes the embeddings that are missing, such as
  * those of rows written before the search was declared or cleared by an
@@ -1504,8 +1526,19 @@ export const createReindex =
   async (options: ReindexOptions = {}): Promise<number> => {
     const source = queryTable as Writable;
     const { key, batch, order } = readOptions(table, options);
-    const { where } = options;
+    const filtered = searchFilter(source, key, options.where);
     let embeddedRows = 0;
+    // The key and stored texts travel beside the decoded source columns.
+    // None may shadow a source or look like a supplied embedding.
+    const columns = new Set(table.columns.map(({ name }) => name));
+    const hidden = (name: string) => {
+      let alias = name;
+      while (columns.has(alias)) {
+        alias += "_";
+      }
+      return alias;
+    };
+    const keyText = hidden("__symmetria_key");
 
     for (const search of embedded) {
       const columnType = table.columns.find(
@@ -1514,13 +1547,21 @@ export const createReindex =
       let last: unknown;
       // A source whose value as read is not its stored text (a type that is
       // not text, a codec that decrypts) is also read as stored.
-      const stored = search.sources.map(
-        (name) => !search.reads?.get(name)?.plain,
+      const stored = search.sources.map((name, position) =>
+        search.reads?.get(name)?.plain
+          ? undefined
+          : hidden(`__symmetria_stored_${position}`),
       );
       // A key read in another form than stored is addressed by its stored
       // value, from the text read: a Date without the key's microseconds
       // would find no row to write and page back to the same row for ever.
       const exact = !search.key || search.key.exact;
+      // Keys used only by their SQL spelling need not be decoded (a
+      // timestamptz key, for example, can be outside the range of Date).
+      const fields =
+        exact && !search.sources.includes(key)
+          ? [key, ...search.sources]
+          : search.sources;
       const storedKey = (text: unknown) =>
         template(["(", `)::${search.key!.sqlType}`], text);
 
@@ -1532,18 +1573,18 @@ export const createReindex =
             // Read through their codecs, as a query reads them: the model
             // gets the text an insert of these values gets.
             ...Object.fromEntries(
-              [key, ...search.sources].map((name) => [name, row[name]]),
+              fields.map((name) => [name, reindexSource(row[name]!)]),
             ),
             // The key as text that casts back to it, to address the row in
             // JSON and to page on.
-            [KEY_TEXT]: withKeyText(search.key, row[key], [""], [], ""),
+            [keyText]: withKeyText(search.key, row[key], [""], [], ""),
             ...Object.fromEntries(
               search.sources.flatMap((name, position) =>
                 stored[position]
                   ? [
                       [
-                        `${STORED_TEXT}${position}`,
-                        template(["concat(", ")"], row[name]),
+                        stored[position],
+                        sql`concat(${reindexSource(row[name]!)})`,
                       ],
                     ]
                   : [],
@@ -1551,8 +1592,9 @@ export const createReindex =
             ),
           }),
           {
-            where: (row: Row, tools: unknown) => [
-              ...unembedded(search, where, row, tools),
+            where: (row: Row) => [
+              ...filtered(row),
+              ...unembedded(search, row),
               ...(last === undefined
                 ? []
                 : [
@@ -1585,11 +1627,13 @@ export const createReindex =
           break;
         }
 
-        last = rows.at(-1)![exact ? key : KEY_TEXT];
+        last = rows.at(-1)![exact ? key : keyText];
 
-        const filled = await embedRows([search], rows);
-        const written = filled.filter((row) =>
-          Array.isArray(row[search.column]),
+        const filled = await embedRows(embeddingInputs([search], rows));
+        const written = rows.flatMap((row, index) =>
+          Array.isArray(filled[index]![search.column])
+            ? [{ ...row, ...filled[index] }]
+            : [],
         );
 
         if (!written.length) {
@@ -1604,7 +1648,7 @@ export const createReindex =
         const vectors = JSON.stringify(
           Object.fromEntries(
             written.map((row) => [
-              row[KEY_TEXT],
+              row[keyText],
               `[${(row[search.column] as number[]).join(",")}]`,
             ]),
           ),
@@ -1612,16 +1656,14 @@ export const createReindex =
         const unchanged = JSON.stringify(
           Object.fromEntries(
             written.map((row) => [
-              row[KEY_TEXT],
+              row[keyText],
               search.sources.map((name, position) =>
-                stored[position]
-                  ? row[`${STORED_TEXT}${position}`]
-                  : (row[name] ?? ""),
+                stored[position] ? row[stored[position]] : (row[name] ?? ""),
               ),
             ]),
           ),
         );
-        const ids = written.map((row) => row[exact ? key : KEY_TEXT]);
+        const ids = written.map((row) => row[exact ? key : keyText]);
         const { affectedRows } = await source.update(
           (row) => ({
             [search.column]: withKeyText(
@@ -1634,6 +1676,7 @@ export const createReindex =
           }),
           {
             where: (row) => [
+              ...filtered(row),
               exact
                 ? (
                     row[key] as unknown as {
@@ -1654,16 +1697,20 @@ export const createReindex =
                   is: (value: null) => unknown;
                 }
               ).is(null),
+              // ARRAY has no 100-argument function limit, even for wide documents.
               withKeyText(
                 search.key,
                 row[key],
                 [
-                  "jsonb_build_array(concat(",
+                  "to_jsonb(ARRAY[concat(",
                   ...search.sources.slice(1).map(() => "), concat("),
-                  ")) = ((",
+                  ")]) = ((",
                   "::text::jsonb) -> ",
                 ],
-                [...search.sources.map((name) => row[name]), unchanged],
+                [
+                  ...search.sources.map((name) => reindexSource(row[name]!)),
+                  unchanged,
+                ],
                 ")",
               ),
             ],
@@ -1683,23 +1730,18 @@ export const createMissing =
   async (options: Pick<ReindexOptions, "where"> = {}): Promise<number> => {
     const source = queryTable as Writable;
 
-    readOptions(table, options);
+    const { key } = readOptions(table, options);
+    const filtered = searchFilter(source, key, options.where);
 
     let total = 0;
 
     for (const search of embedded) {
       total += await (
         source({
-          where: (row: Row, tools: unknown) =>
-            unembedded(search, options.where, row, tools),
+          where: (row: Row) => [...filtered(row), ...unembedded(search, row)],
         }) as unknown as Writable
       ).count();
     }
 
     return total;
   };
-
-/** The field that carries a row's key as text through `reindex()`. */
-const KEY_TEXT = "__symmetria_key";
-/** The fields that carry a source's stored text through `reindex()`, by its place. */
-const STORED_TEXT = "__symmetria_stored_";

@@ -5,6 +5,7 @@
  * symbol; schema assembly normalizes defaults for serializable migration snapshots.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import {
   arrayCodec,
   builderEncode,
@@ -722,12 +723,20 @@ export const jsonb: {
     {},
     Object.freeze({
       // Storing the output would run the transforms again on every read.
+      encoding: schema,
       encode: (value: unknown) => {
-        validate(value);
-
-        return jsonText(value);
+        const text = jsonText(value);
+        // Check the document a read will actually see. When serialization
+        // changes the input (a Date, toJSON(), even -0), both forms must pass.
+        const stored: unknown = JSON.parse(text);
+        if (!isDeepStrictEqual(value, stored)) {
+          validate(value);
+        }
+        validate(stored);
+        return text;
       },
       decode: validate,
+      storedJson: true as const,
       parameterCast: "jsonb" as const,
     }),
   ) as never;
@@ -872,6 +881,8 @@ const baseCodec = (
     ...inner,
     sqlType,
     base,
+    // A custom conversion does not use the base type's parameter identity.
+    ...(inner?.encoding ? { encoding: encode } : {}),
     encode: inner
       ? (value: unknown) => {
           const encoded = encode(value);

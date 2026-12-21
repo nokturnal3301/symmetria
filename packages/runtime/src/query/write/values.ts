@@ -8,6 +8,7 @@ import {
 import { dataError } from "../codecs/deferred";
 import { freeze } from "../plan/freeze";
 import { embeddingColumns } from "../../schema/search-columns";
+import type { RuntimeScope } from "../select/types";
 
 /** A JS null stored as JSON null; a jsonb(schema) that rejects null makes it a data error. */
 const jsonNullValue = (
@@ -36,6 +37,7 @@ export const mutationValues = (root: TableBinding) => {
   const readValues = (
     values: Record<string, unknown>,
     insert = false,
+    excluded?: RuntimeScope[string],
   ): Readonly<Record<string, ValueNode | typeof DEFAULT_VALUE>> => {
     if (!values || typeof values !== "object" || Array.isArray(values)) {
       dataError(new Error("symmetria: values must be an object"));
@@ -132,10 +134,7 @@ export const mutationValues = (root: TableBinding) => {
     if (insert) {
       for (const column of requiredColumns) {
         // Own keys only: a column named "constructor" is not Object's.
-        if (
-          !Object.hasOwn(values, column.name) ||
-          values[column.name] === undefined
-        ) {
+        if (!Object.hasOwn(result, column.name)) {
           dataError(
             new Error(
               `symmetria: missing required column "${root.alias}.${column.name}"`,
@@ -153,9 +152,33 @@ export const mutationValues = (root: TableBinding) => {
       // New text under an old embedding would be found by what it used to say.
       for (const { column, sources } of embeddingColumns.get(root.table) ??
         []) {
+        if (result[column] !== undefined) {
+          continue;
+        }
+        // Both doUpdate("title") and a callback that copies excluded.title
+        // can reuse the incoming vector if they copy every source directly.
         if (
-          result[column] === undefined &&
-          sources.some((source) => result[source] !== undefined)
+          excluded &&
+          sources.every(
+            (source) =>
+              result[source] !== undefined &&
+              result[source] === excluded[source]![COLUMN_EXPRESSION].node,
+          )
+        ) {
+          result[column] = excluded[column]![COLUMN_EXPRESSION].node;
+        } else if (
+          sources.some((source) => {
+            const value = result[source];
+            if (value === undefined || value === DEFAULT_VALUE) {
+              return value === DEFAULT_VALUE;
+            }
+            // SET key = existing.key keeps the source, unlike excluded.key.
+            return (
+              value.kind !== "column" ||
+              value.description.binding !== root ||
+              value.description.column.name !== source
+            );
+          })
         ) {
           result[column] = valueNode(null, root.codecs[column]);
         }

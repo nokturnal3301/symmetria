@@ -16,6 +16,7 @@ import {
 import { derivedBinding } from "../plan/derived";
 import { batchCollectors } from "../plan/batching";
 import { containsNode } from "../plan/traverse";
+import { resultOutput } from "../compile/output";
 import type { QueryExecutor, SelectPlan } from "../plan/types";
 import {
   EMPTY,
@@ -50,16 +51,17 @@ const innerSelection = (
   plan: SelectPlan,
   keepProjection: boolean,
 ): SelectPlan["selection"] => {
+  if (plan.distinct && plan.selection.length) {
+    // Use the same DISTINCT keys as the read: a validated nested field can
+    // distinguish the document null from a missing value.
+    return resultOutput(plan).plan.selection;
+  }
   if (keepProjection && plan.selection.length) {
     return plan.selection;
   }
 
   if (!plan.distinct) {
     return presentSelection;
-  }
-
-  if (plan.selection.length) {
-    return plan.selection;
   }
 
   // DISTINCT over nothing: distinct root rows.
@@ -176,7 +178,10 @@ export const existsPlan = (
         }
       : {
           ...plan,
-          selection: innerSelection(plan, keepProjection),
+          selection:
+            plan.distinct && plan.selection.length
+              ? plan.selection
+              : innerSelection(plan, keepProjection),
           ordering: EMPTY,
           limit: typeof plan.limit === "number" ? Math.min(plan.limit, 1) : 1,
         },

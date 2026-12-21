@@ -123,6 +123,40 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
     }
   });
 
+  test("a lookup and a nested connect use the first key the caller supplied", async () => {
+    await database.users.insert([
+      { email: "ada", name: "Ada" },
+      { email: "lin", name: "Lin" },
+    ]);
+    const key = { email: "ada" };
+    const first = database.users.get(key);
+    key.email = "lin";
+    expect((await first).id).toBe(1);
+
+    const scoped = database.$scope({ users: (r) => r.id.above(0) });
+    let reads = 0;
+    const computed = {
+      get email() {
+        return ++reads === 1 ? "ada" : "lin";
+      },
+    };
+    expect((await scoped.users.find(computed))?.id).toBe(1);
+    expect(reads).toBe(1);
+    reads = 0;
+    let authors = 0;
+    const post = await database.posts
+      .insert({
+        slug: "first",
+        title: "First",
+        get author() {
+          return { connect: ++authors === 1 ? computed : { email: "lin" } };
+        },
+      })
+      .returning("authorId");
+    expect(post.authorId).toBe(1);
+    expect([authors, reads]).toEqual([1, 1]);
+  });
+
   test("creates forward and junction rows, preserves exact returning types and reuses unique targets", async () => {
     const query = database.posts
       .insert({

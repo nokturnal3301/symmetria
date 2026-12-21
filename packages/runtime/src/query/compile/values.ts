@@ -97,6 +97,27 @@ export const jsonPrecisionSql = (
   );
 };
 
+/** Drivers parse both SQL NULL and the JSON document null as JS null.
+ * Only the latter must be passed through a Standard Schema. Keep the JSON
+ * text until decoding, and only on the way out, never in a CTE or filter. */
+export const outputSql = (
+  compilation: Compilation,
+  expression: ExpressionDescription,
+  value: string,
+  jsonValues: boolean,
+  output: boolean,
+): string =>
+  output &&
+  !compilation.shapeOnly &&
+  (expression.codec?.storedJson || expression.codec?.element?.storedJson)
+    ? compilation.renderer.cast(value, {
+        kind: "text",
+        array: !!expression.codec.element,
+      })
+    : jsonValues
+      ? jsonPrecisionSql(compilation, expression, value)
+      : value;
+
 const buildsJson = (node: ValueNode): boolean =>
   node.kind === "jsonObject" || node.kind === "jsonRows";
 
@@ -133,7 +154,13 @@ export const valueSql = (
     return existing.sql;
   }
 
-  const sql = renderValue(compilation, node, bindings, jsonOutput);
+  const rendered = renderValue(compilation, node, bindings, jsonOutput);
+  // Protect every occurrence, including references inside an expression or
+  // HAVING: PostgreSQL must recognize them as the same grouping key.
+  const sql =
+    compilation.groupedDistances?.has(bindings) && isDistance(node)
+      ? `(${rendered} + 0)`
+      : rendered;
 
   // A bare `$1` takes its type from where it stands, so two clauses that
   // shared one could give it two types; each keeps a parameter of its own.
@@ -256,7 +283,17 @@ const aggregateSql = (
       return `(${node.name}(ARRAY[${value}]) FILTER (WHERE ${present})${over})[1]`;
     }
 
-    const aggregate = `${node.name}(${value})${over}`;
+    // PostgreSQL can implement MIN(distance) as ORDER BY distance LIMIT 1.
+    // An approximate scan can find no matching row, or the wrong minimum.
+    const argument =
+      !compilation.shapeOnly &&
+      node.name === "MIN" &&
+      node.value &&
+      isDistance(node.value) &&
+      !compilation.groupedDistances?.has(bindings)
+        ? `(${value} + 0)`
+        : value;
+    const aggregate = `${node.name}(${argument})${over}`;
 
     return node.numeric
       ? compilation.renderer.cast(
@@ -270,6 +307,25 @@ const aggregateSql = (
         )
       : aggregate;
   };
+};
+
+/** A template can put a distance in MIN or a window's ORDER BY without
+ * exposing either to the planner. Only a known nearest-N order may use
+ * the approximate scan. Keep the original SQL for cursor shapes and DDL. */
+const rawOperandSql = (
+  compilation: Compilation,
+  node: Extract<ValueNode, { kind: "raw" }>,
+  part: ValueNode,
+  bindings: Bindings,
+): string => {
+  const sql = operandSql(compilation, part, bindings);
+
+  return node.template &&
+    !compilation.shapeOnly &&
+    !compilation.groupedDistances?.has(bindings) &&
+    isDistance(part)
+    ? `(${sql} + 0)`
+    : sql;
 };
 
 /**
@@ -290,7 +346,7 @@ const enclosedRawSql = (
         }
 
         const bound = compilation.parameters.length;
-        const sql = operandSql(compilation, part, bindings);
+        const sql = rawOperandSql(compilation, node, part, bindings);
 
         if (
           node.enclosed!.includes(position) &&
@@ -359,10 +415,12 @@ const renderValue = (
       return renderer.jsonObject(
         node.selection.map((expression) => ({
           key: expression.outputName,
-          value: jsonPrecisionSql(
+          value: outputSql(
             compilation,
             expression,
             valueSql(compilation, expression.node, bindings, jsonOutput),
+            true,
+            jsonOutput,
           ),
         })),
         jsonOutput,
@@ -390,7 +448,7 @@ const renderValue = (
         .map((part) =>
           typeof part === "string"
             ? part
-            : operandSql(compilation, part, bindings),
+            : rawOperandSql(compilation, node, part, bindings),
         )
         .join("");
     case "condition":
@@ -588,6 +646,7 @@ export const projectionSql = (
   bindings: Bindings,
   jsonValues = false,
   jsonOutput = false,
+  output = jsonOutput,
 ): string =>
   selection
     .map((expression) => {
@@ -598,16 +657,16 @@ export const projectionSql = (
         jsonOutput,
       );
       const node = expression.node;
-      const projected = jsonValues
-        ? jsonPrecisionSql(compilation, expression, value)
-        : node.kind === "placeholder" &&
-            !node.codec?.parameterCast &&
-            node.sqlType !== "derived"
+      const projected =
+        !jsonValues &&
+        node.kind === "placeholder" &&
+        !node.codec?.parameterCast &&
+        node.sqlType !== "derived"
           ? compilation.renderer.cast(value, {
               kind: "typed",
               type: node.sqlType === "enum" ? "text" : node.sqlType,
             })
-          : value;
+          : outputSql(compilation, expression, value, jsonValues, output);
 
       const alias = keyAlias(expression.outputName);
 

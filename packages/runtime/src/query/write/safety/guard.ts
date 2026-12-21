@@ -2,12 +2,8 @@ import {
   type MutationPlan,
   type TableBinding,
   type SelectPlan,
-  type CompiledQuery,
 } from "../../plan/types";
-import {
-  type PredicateDescription,
-  type PlaceholderNode,
-} from "../../expressions";
+import type { PredicateDescription } from "../../expressions";
 import {
   type BoundValue,
   type Analysis,
@@ -16,11 +12,8 @@ import {
   type Residuals,
 } from "./values";
 import { emptyOperand, matchesEveryText } from "./nulls";
-import { throwDataErrors } from "../../codecs/deferred";
-import { encodeValue } from "../../codecs";
 import { inertLeaves, mayHold } from "./prepared";
 import { truth } from "./analysis";
-import { type PreparedQuery, type PreparedKind } from "../../select/prepared";
 
 /** Refusals of a filter that holds for every row; a later where() that adds a condition lifts them. */
 export const everyRowErrors = new WeakSet<object>();
@@ -107,61 +100,6 @@ export const emptiedBy = (
   };
 
   return visit(description);
-};
-
-/**
- * The values of one execution of a prepared query, as it binds them: null
- * binds SQL null to a parameter that may be null and JSON null to a JSON one
- * that may not; other values are encoded as a literal of the same value
- * would be. A missing value, or one it refuses to bind, is unknown here;
- * binding fails the execution.
- */
-const boundValues = (values: unknown): BoundValue | undefined => {
-  if (!values || typeof values !== "object") {
-    return undefined;
-  }
-
-  // The checks ask for one parameter several times: each is encoded once.
-  const encoded = new Map<
-    PlaceholderNode,
-    { readonly value: unknown } | undefined
-  >();
-  const encode = (node: PlaceholderNode) => {
-    const value = Object.hasOwn(values, node.name)
-      ? (values as Record<string, unknown>)[node.name]
-      : undefined;
-
-    if (value === undefined) {
-      return undefined;
-    }
-
-    try {
-      return throwDataErrors(() =>
-        value !== null
-          ? { value: encodeValue(value, node.codec) }
-          : node.nullable
-            ? { value: null }
-            : node.sqlType === "jsonb" || node.sqlType === "json"
-              ? {
-                  value: node.codec ? node.codec.encode(null as never) : "null",
-                }
-              : undefined,
-      );
-    } catch {
-      return undefined;
-    }
-  };
-
-  return (node) => {
-    let found = encoded.get(node);
-
-    if (found === undefined && !encoded.has(node)) {
-      found = encode(node);
-      encoded.set(node, found);
-    }
-
-    return found;
-  };
 };
 
 /** A where() filter of a prepared write, checked again at each execution. */
@@ -253,24 +191,17 @@ export const prepareGuard = (
    * `count().atLeast(p)` bound to 0), as the same filter written with those
    * values is refused.
    */
-  const checkedPrepared = (
-    state: MutationPlan,
-    prepared: PreparedQuery<unknown, Record<string, unknown>, PreparedKind>,
-  ) => {
+  return (state: MutationPlan) => {
     const filters = parameterFilters(state);
 
     if (!filters) {
-      return prepared;
+      return undefined;
     }
 
-    const run = prepared as unknown as (
-      values?: Record<string, unknown>,
-    ) => Promise<unknown>;
-    const check = (values: unknown) => {
-      const bound = boundValues(values);
-
+    // Inspect exactly the values that the statement will send, including
+    // the result of a user-defined encoder or a JSON document's toJSON().
+    return (bound: BoundValue) => {
       if (
-        bound &&
         filters.every(
           ({ filter, inert, residuals }) =>
             truth(filter, root, { bound, inert, residuals }) === true,
@@ -284,26 +215,5 @@ export const prepareGuard = (
         );
       }
     };
-    const execute = async (values?: Record<string, unknown>) => {
-      check(values);
-
-      return run(values);
-    };
-
-    return Object.freeze(
-      Object.assign(execute, {
-        execute,
-        toSQL: (values?: Record<string, unknown>) => {
-          check(values);
-
-          return (
-            prepared.toSQL as unknown as (
-              values?: Record<string, unknown>,
-            ) => CompiledQuery
-          )(values);
-        },
-      }),
-    );
   };
-  return checkedPrepared;
 };

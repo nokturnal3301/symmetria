@@ -519,6 +519,15 @@ test("nested arrays decode JSON elements and preserve numeric array shapes", asy
         { where: (items) => items.objects.has({ name: "Ada" }) },
       ),
     ).toEqual([{ id: 1 }]);
+    // SQL NULL never matches @> or &&, whereas a JSON null is a document.
+    expect(
+      await database.items((item) => ({ id: item.id }), {
+        where: (item) => [
+          item.objects.contains([null]),
+          item.objects.overlaps([null]),
+        ],
+      }),
+    ).toEqual([{ id: 1 }]);
   } finally {
     await database.$close();
   }

@@ -109,6 +109,38 @@ test("prepared factories run once and retain result inference, codecs and parame
   ).toThrow(/null/);
 });
 
+test("a repeated parameter keeps separate encodings for different columns", () => {
+  const prefix = (tag: string) =>
+    customType<string>("text", {
+      encode: (name) => `${tag}:${name}`,
+      decode: String,
+    });
+  const db = schema({
+    users: {
+      id: int,
+      first: prefix("a"),
+      second: prefix("b"),
+      words: text.array,
+    },
+  });
+  const change = prepare({ label: text, words: text.array }, (p) =>
+    db.users
+      .update({ first: p.label, second: p.label, words: p.words })
+      .where((row) => row.words.contains(p.words)),
+  );
+  let calls = 0;
+  const words = Object.defineProperty(["one"], 0, {
+    get: () => String(++calls),
+  });
+  expect(change.toSQL({ label: "ok", words }).parameters).toEqual([
+    "a:ok",
+    "b:ok",
+    ["1"],
+    ["1"],
+  ]);
+  expect(calls).toBe(1);
+});
+
 test("prepared mutations encode JSON, Dates and custom values without retaining caller objects", async () => {
   const amount = customType<{ cents: bigint }>("bigint", {
     encode: (value) => value.cents.toString(),
@@ -166,6 +198,43 @@ test("prepared mutations encode JSON, Dates and custom values without retaining 
     Equal<Awaited<ReturnType<typeof remove.execute>>, { affectedRows: number }>
   >;
   expect(await remove.execute({ id: 1 })).toEqual({ affectedRows: 1 });
+});
+
+test("separate declarations of a timestamp or float array share a parameter value", () => {
+  const db = schema({
+    events: {
+      id: int,
+      a: timestamptz,
+      b: timestamptz,
+      xs: doublePrecision.array,
+      ys: doublePrecision.array,
+    },
+  });
+  const write = prepare(
+    { time: timestamptz, values: doublePrecision.array },
+    (p) =>
+      db.events.insert({
+        id: 1,
+        a: p.time,
+        b: p.time,
+        xs: p.values,
+        ys: p.values,
+      }),
+  );
+  let dates = 0;
+  let numbers = 0;
+  class Stamp extends Date {
+    override toISOString() {
+      return new Date(1000 * ++dates).toISOString();
+    }
+  }
+  const input = {
+    time: new Stamp(0),
+    values: Object.defineProperty([0], 0, { get: () => ++numbers }),
+  };
+  const iso = new Date(1000).toISOString();
+  expect(write.toSQL(input).parameters).toEqual([1, iso, iso, [1], [1]]);
+  expect([dates, numbers]).toEqual([1, 1]);
 });
 
 test("static prepared queries return detached parameters and use their original executor", async () => {

@@ -18,8 +18,15 @@ export const collectCommonTables = (compilation: Compilation): void => {
   const { plan, commonTables, visiting, references } = compilation;
   // SQL names of the real tables the statement reads or writes.
   const tables = new Set<string>();
+  // This walk already visits nested SELECTs, JOIN conditions and the current
+  // $scope() predicates. Remember which plans must not be run a second time
+  // by the nearest-neighbour fallback, including their nested expressions.
+  let effects = 0;
 
   const walkValue = (node: ValueNode): void => {
+    if (node.kind === "raw" && !node.composed) {
+      effects++;
+    }
     if (
       node.kind === "subquery" ||
       node.kind === "rowCount" ||
@@ -134,11 +141,16 @@ export const collectCommonTables = (compilation: Compilation): void => {
         }
 
         visiting.add(definition.identity);
-        walkSelect(definition.query);
+        // WITH lives outside both branches. Its body is rendered only once.
+        const before = effects;
+        walkSelect(
+          compilation.outputSources?.get(definition) ?? definition.query,
+        );
 
         if (definition.recursive) {
           walkSelect(definition.recursive);
         }
+        effects = before;
 
         visiting.delete(definition.identity);
         commonTables.set(definition.name, definition);
@@ -146,11 +158,17 @@ export const collectCommonTables = (compilation: Compilation): void => {
     }
 
     if (binding.derived) {
-      walkSelect(binding.derived);
+      walkSelect(
+        compilation.outputSources?.get(binding.derived) ?? binding.derived,
+      );
     }
   };
 
   const walkSelect = (query: SelectPlan): void => {
+    const before = effects;
+    if (query.locking) {
+      effects++;
+    }
     if (!query.selection.length) {
       throw new Error(
         "symmetria: select fields in a shape before compiling or executing a query",
@@ -172,6 +190,13 @@ export const collectCommonTables = (compilation: Compilation): void => {
     query.grouping.forEach((expression) => walkValue(expression.node));
     query.having.forEach(walkPredicate);
     query.ordering.forEach((ordering) => walkValue(ordering.expression.node));
+    if (
+      effects !== before &&
+      query.limit !== undefined &&
+      query.ordering.length
+    ) {
+      (compilation.singleScan ??= new Set()).add(query);
+    }
   };
 
   const walkMutation = (query: MutationPlan): void => {
@@ -245,7 +270,11 @@ export const collectCommonTables = (compilation: Compilation): void => {
 export const withClause = (compilation: Compilation): string => {
   const definitions = [...compilation.commonTables.values()];
   const rendered = definitions.map((definition) => {
-    const anchor = selectSql(compilation, definition.query, {});
+    const anchor = selectSql(
+      compilation,
+      compilation.outputSources?.get(definition) ?? definition.query,
+      {},
+    );
     const body = definition.recursive
       ? compilation.renderer.recursiveUnion(
           anchor,

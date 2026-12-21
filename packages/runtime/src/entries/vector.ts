@@ -5,6 +5,7 @@
  * migrations create the extension.
  */
 import type { RuntimeCodec } from "../query/codecs";
+import { vectorProblem } from "../query/codecs/vector";
 import { COLUMN_BUILDER, typedColumn, type Vector } from "../schema/column";
 
 export type { Vector } from "../schema/column";
@@ -16,23 +17,32 @@ export const VECTOR_EXTENSION = "vector" as const;
 /** pgvector rejects more than 16000 dimensions for the `vector` and `halfvec` types. */
 const MAX_DIMENSIONS = 16000;
 
-const vectorCodec = (type: "vector" | "halfvec"): RuntimeCodec =>
+const vectorCodec = (
+  type: "vector" | "halfvec",
+  dimensions?: number,
+): RuntimeCodec =>
   Object.freeze({
+    encoding: dimensions === undefined ? type : `${type}(${dimensions})`,
     encode: (value: unknown): unknown => {
-      if (
-        !Array.isArray(value) ||
-        value.some(
-          (component) =>
-            typeof component !== "number" || !Number.isFinite(component),
-        )
-      ) {
+      const components = Array.isArray(value) ? value.slice() : undefined;
+      if (!components || vectorProblem(components, type === "halfvec")) {
         throw new Error(
-          "symmetria: vector values must be arrays of finite numbers",
+          `symmetria: vector values must be arrays of finite numbers in range for ${type}`,
+        );
+      }
+      if (dimensions !== undefined && components.length !== dimensions) {
+        throw new Error(
+          `symmetria: ${type}(${dimensions}) expects ${dimensions} numbers, received ${components.length}`,
+        );
+      }
+      if (!components.length || components.length > MAX_DIMENSIONS) {
+        throw new Error(
+          `symmetria: ${type} values must have between 1 and ${MAX_DIMENSIONS} dimensions`,
         );
       }
 
       // Arrays would be sent as PostgreSQL array literals; pgvector reads `[a,b,c]` text.
-      return `[${value.join(",")}]`;
+      return `[${components.join(",")}]`;
     },
     decode: (value: unknown): unknown => {
       if (typeof value === "string") {
@@ -48,11 +58,6 @@ const vectorCodec = (type: "vector" | "halfvec"): RuntimeCodec =>
     parameterCast: type,
   });
 
-const CODECS = Object.freeze({
-  vector: vectorCodec("vector"),
-  halfvec: vectorCodec("halfvec"),
-});
-
 const vectorColumn = (type: "vector" | "halfvec", dimensions?: number) => {
   if (
     dimensions !== undefined &&
@@ -67,7 +72,7 @@ const vectorColumn = (type: "vector" | "halfvec", dimensions?: number) => {
 
   return typedColumn<Vector>(
     dimensions === undefined ? type : `${type}(${dimensions})`,
-    CODECS[type],
+    vectorCodec(type, dimensions),
   );
 };
 

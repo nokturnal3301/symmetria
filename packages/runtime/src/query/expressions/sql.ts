@@ -159,6 +159,7 @@ const interpolation = (value: unknown): ValueNode => {
           ` ${direction}${nulls ? ` NULLS ${nulls}` : ""}`,
         ]),
         composed: true,
+        template: true,
         delimited: true,
       });
     }
@@ -222,6 +223,7 @@ export const sqlTemplate = <Value, Traits = RawTraits>(
       {
         node: freeze({
           kind: "raw",
+          template: true,
           parts: freeze(parts),
           ...(sqlType ? { sqlType } : {}),
           // The value after the template's string `index` is part 2·index+1.

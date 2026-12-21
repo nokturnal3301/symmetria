@@ -304,7 +304,7 @@ test("a key declared out of column order keeps its declared order in lookups, fi
     ].join("\n"),
   );
 
-  // Both sides of the row comparison list the key in the same, declared order.
+  // The relation reads the written row's foreign key, regardless of key order.
   expect(
     database.records
       .update({ title: "x" })
@@ -313,10 +313,9 @@ test("a key declared out of column order keeps its declared order in lookups, fi
   ).toEqual({
     sql: [
       'UPDATE "records" AS "records" SET "title" = $1',
-      'WHERE ("records"."external_id", "records"."tenant_id") IN (SELECT "records"."external_id" AS "externalId", "records"."tenant_id" AS "tenantId"',
-      'FROM "records" AS "records"',
-      'INNER JOIN "tenants" AS "__symmetria_path_0" ON "records"."tenant_id" = "__symmetria_path_0"."code"',
-      'WHERE "__symmetria_path_0"."title" = $2)',
+      'WHERE EXISTS (SELECT 1 AS "present"',
+      'FROM "tenants" AS "__symmetria_path_0"',
+      'WHERE "records"."tenant_id" = "__symmetria_path_0"."code" AND "__symmetria_path_0"."title" = $2)',
     ].join("\n"),
     parameters: ["x", "Acme"],
   });

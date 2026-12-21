@@ -9,8 +9,18 @@ import {
   type SchemaSnapshot,
   type TableSnapshot,
 } from "../../schema/assembly";
-import { cloneParameter, type SchemaCodecs } from "../codecs";
+import {
+  cloneParameter,
+  codecFor,
+  writesAsBuiltIn,
+  type RuntimeCodec,
+  type SchemaCodecs,
+} from "../codecs";
 import { canonicalType } from "../codecs/type-names";
+import { dataError } from "../codecs/deferred";
+import { embeddingColumns } from "../../schema/search-columns";
+import type { MeaningSource } from "../../schema/search";
+import { capturedTexts, valueText } from "../document";
 import {
   COLUMN_EXPRESSION,
   createExpression,
@@ -37,11 +47,14 @@ const FLOAT = /^(?:double precision|real)$/;
 const STAMP_TEXT = "(to_json($V)#>>'{}')";
 /** All 17 digits whatever extra_float_digits. */
 const FLOAT_TEXT =
-  "(CASE WHEN abs($V) < 'Infinity' THEN to_char($V, '9.9999999999999999EEEE') ELSE ($V)::text END)";
+  "(CASE WHEN abs($V) < 'Infinity' THEN ltrim(to_char($V, '9.9999999999999999EEEE')) ELSE ($V)::text END)";
 /** A range literal of ISO bounds; NULL for NULL. */
-const RANGE_TEXT =
-  "(CASE WHEN isempty($V) THEN 'empty' WHEN NOT isempty($V) THEN format('%s%s,%s%s', CASE WHEN lower_inc($V) THEN '[' ELSE '(' END, to_json(lower($V)), to_json(upper($V)), CASE WHEN upper_inc($V) THEN ']' ELSE ')' END) END)";
-const MULTIRANGE_TEXT = `(CASE WHEN $V IS NOT NULL THEN '{' || array_to_string(ARRAY(SELECT ${RANGE_TEXT.replaceAll("$V", '"__symmetria_key_range"."r"')} FROM unnest($V) WITH ORDINALITY AS "__symmetria_key_range"("r", "o") ORDER BY "__symmetria_key_range"."o"), ',') || '}' END)`;
+const rangeText = (bound: string) =>
+  `(CASE WHEN isempty($V) THEN 'empty' WHEN NOT isempty($V) THEN format('%s%s,%s%s', CASE WHEN lower_inc($V) THEN '[' ELSE '(' END, to_json(${bound.replaceAll("$V", "lower($V)")}), to_json(${bound.replaceAll("$V", "upper($V)")}), CASE WHEN upper_inc($V) THEN ']' ELSE ')' END) END)`;
+const multirangeText = (range: string) =>
+  `(CASE WHEN $V IS NOT NULL THEN '{' || array_to_string(ARRAY(SELECT ${range.replaceAll("$V", '"__symmetria_key_range"."r"')} FROM unnest($V) WITH ORDINALITY AS "__symmetria_key_range"("r", "o") ORDER BY "__symmetria_key_range"."o"), ',') || '}' END)`;
+const RANGE_TEXT = rangeText("$V");
+const MULTIRANGE_TEXT = multirangeText(RANGE_TEXT);
 /**
  * An array of dates or timestamps: its JSON (ISO elements, `null`, nested
  * arrays for more dimensions) as an array literal, with its bounds.
@@ -51,7 +64,7 @@ const STAMP_ARRAY_TEXT =
 
 /**
  * A one-dimensional array as a literal of its elements' texts, each written
- * by `element` (with `$E` for the element) and quoted; an array of more
+ * by `element` (with `$V` for the element) and quoted; an array of more
  * dimensions as PostgreSQL prints it.
  */
 const elementsText = (element: string): string =>
@@ -63,19 +76,45 @@ const ELEMENT_TEXTS = new Map<RegExp, string>([
   [FLOAT, elementsText(FLOAT_TEXT)],
 ]);
 
+// A lookup by spelling (reindex's JSON keys and source comparisons) also
+// needs the same instant to print alike in different sessions. Put the UTC
+// offset before a possible BC suffix and leave infinities alone.
+const UTC_TEXT = String.raw`regexp_replace(to_json($V AT TIME ZONE 'UTC')#>>'{}', '([0-9])( BC)?$', E'\\1+00\\2')`;
+// Keep months, days and time separate: an interval of one month is not
+// interchangeable with thirty days when applied to a date.
+const INTERVAL_TEXT = `(CASE WHEN isfinite($V) THEN format('P%sY%sM%sDT%sH%sM%sS', extract(year from $V), extract(month from $V), extract(day from $V), extract(hour from $V), extract(minute from $V), extract(second from $V)) ELSE ($V)::text END)`;
+const stableTexts = new Map<string, readonly string[]>();
+for (const [name, sql] of Object.entries({
+  timestamptz: UTC_TEXT,
+  tstzrange: rangeText(UTC_TEXT),
+  tstzmultirange: multirangeText(rangeText(UTC_TEXT)),
+  bytea: String.raw`(E'\\x' || encode($V, 'hex'))`,
+  interval: INTERVAL_TEXT,
+})) {
+  stableTexts.set(name, sql.split("$V"));
+  stableTexts.set(`${name}[]`, elementsText(sql).split("$V"));
+}
+
+/** SQL around each occurrence of a column, or no parts for its usual output. */
+export const stableTextStrings = (type: string): readonly string[] =>
+  stableTexts.get(type.replace(/^timestamptz\(\d+\)/, "timestamptz")) ??
+  exactTextStrings(type);
+
 /**
  * A value of a type (in the runtime's spelling, a customType's `base` where
  * it declares one) as text that reads back as exactly that value in any
  * session, as SQL parts around the value. Dates and timestamps are written
  * in ISO form whatever the DateStyle (`SQL` names the zone by an
  * abbreviation such as CST, which PostgreSQL reads back as another zone),
- * also in arrays, ranges and multiranges; doubles and reals with all 17
+ * also in arrays, ranges and multiranges; intervals with explicit signs
+ * independent of IntervalStyle; doubles and reals with all 17
  * digits whatever extra_float_digits; other types as PostgreSQL prints
  * them, which reads back in the same session.
  */
 export const exactTextParts = (
   type: string,
   value: ValueNode | string,
+  plain?: { readonly prefix: string; readonly suffix: string },
 ): (ValueNode | string)[] => {
   let strings = exactTexts.get(type);
 
@@ -88,6 +127,24 @@ export const exactTextParts = (
     }
   }
 
+  if (!strings.length) {
+    return [plain?.prefix ?? "(", value, plain?.suffix ?? ")::text"];
+  }
+
+  // A cursor can carry a computed key, e.g. a distance with a large
+  // vector parameter. Bind it once even if the format needs it several times.
+  if (
+    strings.length > 2 &&
+    typeof value !== "string" &&
+    value.kind !== "column"
+  ) {
+    return [
+      `(SELECT ${strings.join('"__symmetria_key_value"."v"')} FROM (VALUES (`,
+      value,
+      ')) AS "__symmetria_key_value"("v"))',
+    ];
+  }
+
   return strings.flatMap((text, index) => (index ? [value, text] : [text]));
 };
 
@@ -95,6 +152,11 @@ const exactTexts = new Map<string, readonly string[]>();
 
 /** The SQL around the value in `exactTextParts()`, split where it goes. */
 const exactTextStrings = (type: string): readonly string[] => {
+  // sql_standard prints -3 days -1 hour as "-3 1:00:00", which a
+  // postgres-style connection reads as -3 days +1 hour.
+  if (type === "interval" || type === "interval[]") {
+    return stableTexts.get(type)!;
+  }
   const element = type.replace(/(?:\[\])+$/, "");
   const sql =
     element === type
@@ -106,13 +168,12 @@ const exactTextStrings = (type: string): readonly string[] => {
             ? MULTIRANGE_TEXT
             : FLOAT.test(type)
               ? FLOAT_TEXT
-              : "($V)::text"
+              : undefined
       : STAMP.test(element)
         ? STAMP_ARRAY_TEXT
-        : ([...ELEMENT_TEXTS].find(([pattern]) => pattern.test(element))?.[1] ??
-          "($V)::text");
+        : [...ELEMENT_TEXTS].find(([pattern]) => pattern.test(element))?.[1];
 
-  return Object.freeze(sql.split("$V"));
+  return Object.freeze(sql?.split("$V") ?? []);
 };
 
 /**
@@ -287,8 +348,19 @@ export const uniqueKeys = (table: TableSnapshot): string[][] => {
   ];
 };
 
-const copyInput = (value: unknown, ancestors = new Set<object>()): unknown => {
+/** Copy data from a deferred call, leaving expressions and typed handles intact. */
+export const copyInput = (
+  value: unknown,
+  ancestors = new Set<object>(),
+  json = false,
+): unknown => {
   if (!value || typeof value !== "object" || COLUMN_EXPRESSION in value) {
+    return value;
+  }
+
+  // A Buffer, a Date subclass or an object with its own toJSON() must
+  // serialize itself, before a copy could lose that method or its receiver.
+  if (json && typeof (value as { toJSON?: unknown }).toJSON === "function") {
     return value;
   }
 
@@ -300,22 +372,78 @@ const copyInput = (value: unknown, ancestors = new Set<object>()): unknown => {
     return cloneParameter(value);
   }
 
+  if (
+    !Array.isArray(value) &&
+    ((Object.getPrototypeOf(value) !== Object.prototype &&
+      Object.getPrototypeOf(value) !== null) ||
+      Object.getOwnPropertySymbols(value).length)
+  ) {
+    return value;
+  }
+
   if (ancestors.has(value)) {
     throw new Error("symmetria: cyclic nested insert input");
   }
 
   ancestors.add(value);
   const result = Array.isArray(value)
-    ? value.map((entry) => copyInput(entry, ancestors))
+    ? value.map((entry) => copyInput(entry, ancestors, json))
     : Object.fromEntries(
         Object.entries(value).map(([name, entry]) => [
           name,
-          copyInput(entry, ancestors),
+          copyInput(entry, ancestors, json),
         ]),
       );
   ancestors.delete(value);
 
   return freeze(result);
+};
+
+/** An array or JSON source and its model text share a single reading of
+ * each item, including when the caller provides accessors or toJSON(). */
+export const captureSource = (
+  name: string,
+  value: object,
+  codec: RuntimeCodec | undefined,
+  read: MeaningSource,
+): unknown => {
+  if (!codec || COLUMN_EXPRESSION in value) {
+    return value;
+  }
+  const element = codec.element ?? codec;
+  const json =
+    (element.parameterCast === "jsonb" || element.parameterCast === "json") &&
+    (element.storedJson || writesAsBuiltIn(element));
+  if (!json && !(Array.isArray(value) && codec.parameterCast?.endsWith("[]"))) {
+    return value;
+  }
+  let input: unknown;
+  try {
+    input = json
+      ? copyInput(value, undefined, true)
+      : (value as unknown[]).slice();
+  } catch (error) {
+    // Like an encoding error, a cyclic JSON document fails on execution.
+    dataError(error);
+    return null;
+  }
+  const node = valueNode(input, codec);
+  const encoded = createExpression({ outputName: name, node });
+  if (json && node.kind === "parameter") {
+    // A PostgreSQL jsonb[] serializes each item as a separate JSON document.
+    const parse = (item: unknown) =>
+      typeof item === "string" ? JSON.parse(item) : null;
+    const stored = Array.isArray(node.value)
+      ? node.value.map(parse)
+      : parse(node.value);
+    capturedTexts.set(
+      encoded,
+      valueText(stored, { json: true, real: false }) ?? "",
+    );
+  } else {
+    capturedTexts.set(encoded, valueText(input, read) ?? "");
+  }
+  return encoded;
 };
 
 /** Write payloads treat `undefined` as an omitted field or operation. */
@@ -338,11 +466,30 @@ export const nestedInput = (
     snapshot.tables.map((table) => [table.name, table]),
   );
 
-  // A value with a codec is encoded before the graph is copied: copyInput()
-  // makes a plain object of a class instance, without its prototype or
-  // private state.
-  const scalar = (name: string, column: string, value: unknown): unknown => {
+  // A codec sees the original value, including a class's private state.
+  const scalar = (
+    name: string,
+    column: string,
+    value: unknown,
+    nested = false,
+  ): unknown => {
     const codec = codecs[name]?.[column];
+
+    const searches = nested && embeddingColumns.get(tableByName.get(name)!);
+    const read =
+      searches &&
+      searches.find((search) => search.reads?.has(column))?.reads?.get(column);
+    if (read && value && typeof value === "object") {
+      const captured = captureSource(
+        column,
+        value,
+        codec ?? (read.json ? codecFor(read.check) : undefined),
+        read,
+      );
+      if (captured !== value) {
+        return captured;
+      }
+    }
 
     if (
       !codec ||
@@ -353,10 +500,17 @@ export const nestedInput = (
       return copyInput(value);
     }
 
-    return createExpression({
+    if (typeof value === "object" && COLUMN_EXPRESSION in value) {
+      return value;
+    }
+    const encoded = createExpression({
       outputName: column,
       node: valueNode(value, codec),
     });
+    if (read) {
+      capturedTexts.set(encoded, valueText(value, read) ?? "");
+    }
+    return encoded;
   };
 
   /** The target column a foreign key points at, when the schema has it. */
@@ -775,22 +929,23 @@ export const nestedInput = (
       value &&
       typeof value === "object" &&
       !(COLUMN_EXPRESSION in value) &&
-      !keyValueObject(value) &&
-      uniqueKeys(table).some(
-        (key) =>
-          key.length === definedEntries(value).length &&
-          key.every(
-            (column) =>
-              (value as Record<string, unknown>)[column] !== undefined,
-          ),
-      )
+      !keyValueObject(value)
     ) {
-      return Object.fromEntries(
-        definedEntries(value).map(([column, entry]) => [
-          column,
-          scalar(name, column, entry),
-        ]),
-      );
+      const entries = definedEntries(value);
+      if (
+        uniqueKeys(table).some(
+          (key) =>
+            key.length === entries.length &&
+            entries.every(([column]) => key.includes(column)),
+        )
+      ) {
+        return Object.fromEntries(
+          entries.map(([column, entry]) => [
+            column,
+            scalar(name, column, entry),
+          ]),
+        );
+      }
     }
 
     const primary = primaryKeyColumns(table);
@@ -833,7 +988,7 @@ export const nestedInput = (
           typeof entry !== "object" ||
           Array.isArray(entry)
         ) {
-          return [field, scalar(name, field, entry)];
+          return [field, scalar(name, field, entry, true)];
         }
 
         const operations = Object.fromEntries(

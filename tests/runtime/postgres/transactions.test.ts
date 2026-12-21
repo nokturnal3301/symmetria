@@ -18,7 +18,12 @@ import {
   sql,
   IsolationLevel,
 } from "../../../packages/runtime/src";
-import { postgres, searchPathURL, type Driver } from "../../support/postgres";
+import {
+  afterLockWait,
+  postgres,
+  searchPathURL,
+  type Driver,
+} from "../../support/postgres";
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
 
@@ -102,6 +107,33 @@ describe.skipIf(!databaseUrl)("indexes and transactions on PostgreSQL", () => {
     } finally {
       await Promise.all([model.$close(), observer.$close()]);
     }
+  });
+
+  test("a relation filter checks the current owner after a concurrent move", async () => {
+    await model.entries.insert({ accountId: 1, externalId: "original" });
+    for (const write of [
+      observer.entries.update({ externalId: "edited" }),
+      observer.entries.delete(),
+    ]) {
+      await run("UPDATE entries SET account_id = 1");
+      const result = await afterLockWait(
+        driver,
+        "UPDATE entries SET account_id = 2",
+        () => write.where((entry) => entry.account.owner.is("Ada")).execute(),
+      );
+      expect(result.affectedRows).toBe(0);
+      expect(
+        await model.entries((row) => ({
+          owner: row.account.owner,
+          value: row.externalId,
+        })),
+      ).toEqual([{ owner: "Grace", value: "original" }]);
+    }
+    expect(
+      await observer.entries
+        .delete()
+        .where((entry) => entry.account.owner.is("Grace")),
+    ).toEqual({ affectedRows: 1 });
   });
 
   test("PostgreSQL stores compound, covering, expression, GIN and partial unique indexes", async () => {

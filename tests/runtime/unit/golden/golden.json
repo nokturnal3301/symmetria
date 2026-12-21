@@ -213,23 +213,23 @@
     "parameters": [1, "Ada", 7]
   },
   "update/relation-path": {
-    "sql": "UPDATE \"posts\" AS \"posts\" SET \"title\" = $1\nWHERE \"posts\".\"id\" IN (SELECT \"posts\".\"id\" AS \"id\"\nFROM \"posts\" AS \"posts\"\nINNER JOIN \"users\" AS \"__symmetria_path_0\" ON \"posts\".\"author_id\" = \"__symmetria_path_0\".\"id\"\nWHERE \"__symmetria_path_0\".\"name\" = $2)",
+    "sql": "UPDATE \"posts\" AS \"posts\" SET \"title\" = $1\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"users\" AS \"__symmetria_path_0\"\nWHERE \"posts\".\"author_id\" = \"__symmetria_path_0\".\"id\" AND \"__symmetria_path_0\".\"name\" = $2)",
     "parameters": ["x", "Ada"]
   },
   "update/relation-path-composite-out-of-order": {
-    "sql": "UPDATE \"records\" AS \"records\" SET \"title\" = $1\nWHERE (\"records\".\"external_id\", \"records\".\"tenant_id\") IN (SELECT \"records\".\"external_id\" AS \"externalId\", \"records\".\"tenant_id\" AS \"tenantId\"\nFROM \"records\" AS \"records\"\nINNER JOIN \"tenants\" AS \"__symmetria_path_0\" ON \"records\".\"tenant_id\" = \"__symmetria_path_0\".\"code\"\nWHERE \"__symmetria_path_0\".\"title\" = $2)",
+    "sql": "UPDATE \"records\" AS \"records\" SET \"title\" = $1\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"tenants\" AS \"__symmetria_path_0\"\nWHERE \"records\".\"tenant_id\" = \"__symmetria_path_0\".\"code\" AND \"__symmetria_path_0\".\"title\" = $2)",
     "parameters": ["x", "Acme"]
   },
   "update/relation-path-composite-references": {
-    "sql": "UPDATE \"memberships\" AS \"memberships\" SET \"role\" = $1\nWHERE (\"memberships\".\"group_id\", \"memberships\".\"user_id\") IN (SELECT \"memberships\".\"group_id\" AS \"groupId\", \"memberships\".\"user_id\" AS \"userId\"\nFROM \"memberships\" AS \"memberships\"\nINNER JOIN \"users\" AS \"__symmetria_path_0\" ON \"memberships\".\"user_id\" = \"__symmetria_path_0\".\"id\"\nINNER JOIN \"groups\" AS \"__symmetria_path_1\" ON \"memberships\".\"group_id\" = \"__symmetria_path_1\".\"id\"\nWHERE (\"__symmetria_path_0\".\"name\" = $2 AND \"__symmetria_path_1\".\"name\" = $3))",
+    "sql": "UPDATE \"memberships\" AS \"memberships\" SET \"role\" = $1\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"users\" AS \"__symmetria_path_0\"\nINNER JOIN \"groups\" AS \"__symmetria_path_1\" ON \"memberships\".\"group_id\" = \"__symmetria_path_1\".\"id\"\nWHERE \"memberships\".\"user_id\" = \"__symmetria_path_0\".\"id\" AND (\"__symmetria_path_0\".\"name\" = $2 AND \"__symmetria_path_1\".\"name\" = $3))",
     "parameters": ["owner", "Ada", "core"]
   },
   "update/relation-path-junction": {
-    "sql": "UPDATE \"post_tags\" AS \"postTags\" SET \"tag_id\" = $1\nWHERE (\"postTags\".\"post_id\", \"postTags\".\"tag_id\") IN (SELECT \"postTags\".\"post_id\" AS \"postId\", \"postTags\".\"tag_id\" AS \"tagId\"\nFROM \"post_tags\" AS \"postTags\"\nINNER JOIN \"posts\" AS \"__symmetria_path_0\" ON \"postTags\".\"post_id\" = \"__symmetria_path_0\".\"id\"\nWHERE \"__symmetria_path_0\".\"title\" = $2)",
+    "sql": "UPDATE \"post_tags\" AS \"postTags\" SET \"tag_id\" = $1\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"posts\" AS \"__symmetria_path_0\"\nWHERE \"postTags\".\"post_id\" = \"__symmetria_path_0\".\"id\" AND \"__symmetria_path_0\".\"title\" = $2)",
     "parameters": [2, "x"]
   },
   "update/relation-path-scoped": {
-    "sql": "UPDATE \"records\" AS \"records\" SET \"title\" = $1\nWHERE \"records\".\"tenant_id\" = $2 AND (\"records\".\"external_id\", \"records\".\"tenant_id\") IN (SELECT \"records\".\"external_id\" AS \"externalId\", \"records\".\"tenant_id\" AS \"tenantId\"\nFROM \"records\" AS \"records\"\nINNER JOIN \"tenants\" AS \"__symmetria_path_0\" ON \"records\".\"tenant_id\" = \"__symmetria_path_0\".\"code\"\nWHERE \"__symmetria_path_0\".\"title\" = $3)\nRETURNING CASE WHEN \"records\".\"tenant_id\" = $4 THEN TRUE ELSE ('SYMMETRIA_OUT_OF_SCOPE:update:records:' || \"records\".tableoid)::boolean END AS \"__symmetria_scope\"",
+    "sql": "UPDATE \"records\" AS \"records\" SET \"title\" = $1\nWHERE \"records\".\"tenant_id\" = $2 AND EXISTS (SELECT 1 AS \"present\"\nFROM \"tenants\" AS \"__symmetria_path_0\"\nWHERE \"records\".\"tenant_id\" = \"__symmetria_path_0\".\"code\" AND \"__symmetria_path_0\".\"title\" = $3)\nRETURNING CASE WHEN \"records\".\"tenant_id\" = $4 THEN TRUE ELSE ('SYMMETRIA_OUT_OF_SCOPE:update:records:' || \"records\".tableoid)::boolean END AS \"__symmetria_scope\"",
     "parameters": ["x", "acme", "Acme", "acme"]
   },
   "update/quantifier": {
@@ -241,23 +241,23 @@
     "parameters": [false]
   },
   "delete/relation-path": {
-    "sql": "DELETE FROM \"posts\" AS \"posts\"\nWHERE \"posts\".\"id\" IN (SELECT \"posts\".\"id\" AS \"id\"\nFROM \"posts\" AS \"posts\"\nINNER JOIN \"users\" AS \"__symmetria_path_0\" ON \"posts\".\"author_id\" = \"__symmetria_path_0\".\"id\"\nWHERE \"__symmetria_path_0\".\"name\" = $1)",
+    "sql": "DELETE FROM \"posts\" AS \"posts\"\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"users\" AS \"__symmetria_path_0\"\nWHERE \"posts\".\"author_id\" = \"__symmetria_path_0\".\"id\" AND \"__symmetria_path_0\".\"name\" = $1)",
     "parameters": ["Ada"]
   },
   "delete/relation-path-composite-out-of-order": {
-    "sql": "DELETE FROM \"records\" AS \"records\"\nWHERE (\"records\".\"external_id\", \"records\".\"tenant_id\") IN (SELECT \"records\".\"external_id\" AS \"externalId\", \"records\".\"tenant_id\" AS \"tenantId\"\nFROM \"records\" AS \"records\"\nINNER JOIN \"tenants\" AS \"__symmetria_path_0\" ON \"records\".\"tenant_id\" = \"__symmetria_path_0\".\"code\"\nWHERE (\"__symmetria_path_0\".\"title\" = $1 AND \"records\".\"amount\" > $2))\nRETURNING \"records\".\"external_id\" AS \"externalId\"",
+    "sql": "DELETE FROM \"records\" AS \"records\"\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"tenants\" AS \"__symmetria_path_0\"\nWHERE \"records\".\"tenant_id\" = \"__symmetria_path_0\".\"code\" AND (\"__symmetria_path_0\".\"title\" = $1 AND \"records\".\"amount\" > $2))\nRETURNING \"records\".\"external_id\" AS \"externalId\"",
     "parameters": ["Acme", 1]
   },
   "delete/relation-path-composite-references": {
-    "sql": "DELETE FROM \"memberships\" AS \"memberships\"\nWHERE (\"memberships\".\"group_id\", \"memberships\".\"user_id\") IN (SELECT \"memberships\".\"group_id\" AS \"groupId\", \"memberships\".\"user_id\" AS \"userId\"\nFROM \"memberships\" AS \"memberships\"\nINNER JOIN \"groups\" AS \"__symmetria_path_0\" ON \"memberships\".\"group_id\" = \"__symmetria_path_0\".\"id\"\nWHERE \"__symmetria_path_0\".\"name\" = $1)",
+    "sql": "DELETE FROM \"memberships\" AS \"memberships\"\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"groups\" AS \"__symmetria_path_0\"\nWHERE \"memberships\".\"group_id\" = \"__symmetria_path_0\".\"id\" AND \"__symmetria_path_0\".\"name\" = $1)",
     "parameters": ["core"]
   },
   "delete/relation-path-junction": {
-    "sql": "DELETE FROM \"post_tags\" AS \"postTags\"\nWHERE (\"postTags\".\"post_id\", \"postTags\".\"tag_id\") IN (SELECT \"postTags\".\"post_id\" AS \"postId\", \"postTags\".\"tag_id\" AS \"tagId\"\nFROM \"post_tags\" AS \"postTags\"\nINNER JOIN \"tags\" AS \"__symmetria_path_0\" ON \"postTags\".\"tag_id\" = \"__symmetria_path_0\".\"id\"\nWHERE \"__symmetria_path_0\".\"label\" = $1)",
+    "sql": "DELETE FROM \"post_tags\" AS \"postTags\"\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"tags\" AS \"__symmetria_path_0\"\nWHERE \"postTags\".\"tag_id\" = \"__symmetria_path_0\".\"id\" AND \"__symmetria_path_0\".\"label\" = $1)",
     "parameters": ["hidden"]
   },
   "delete/condition-path": {
-    "sql": "DELETE FROM \"notes\" AS \"notes\"\nWHERE \"notes\".\"id\" IN (SELECT \"notes\".\"id\" AS \"id\"\nFROM \"notes\" AS \"notes\"\nLEFT JOIN \"records\" AS \"__symmetria_path_0\" ON (\"__symmetria_path_0\".\"external_id\" = (SELECT \"__symmetria_path_0_2\".\"external_id\" AS \"externalId\"\nFROM \"records\" AS \"__symmetria_path_0_2\"\nWHERE (\"notes\".\"record_tenant\" = \"__symmetria_path_0_2\".\"tenant_id\" AND \"notes\".\"record_external_id\" = \"__symmetria_path_0_2\".\"external_id\")\nORDER BY \"__symmetria_path_0_2\".\"external_id\" ASC, \"__symmetria_path_0_2\".\"tenant_id\" ASC\nLIMIT 1) AND \"__symmetria_path_0\".\"tenant_id\" = (SELECT \"__symmetria_path_0_2\".\"tenant_id\" AS \"tenantId\"\nFROM \"records\" AS \"__symmetria_path_0_2\"\nWHERE (\"notes\".\"record_tenant\" = \"__symmetria_path_0_2\".\"tenant_id\" AND \"notes\".\"record_external_id\" = \"__symmetria_path_0_2\".\"external_id\")\nORDER BY \"__symmetria_path_0_2\".\"external_id\" ASC, \"__symmetria_path_0_2\".\"tenant_id\" ASC\nLIMIT 1))\nWHERE \"__symmetria_path_0\".\"amount\" = $1)",
+    "sql": "DELETE FROM \"notes\" AS \"notes\"\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM (SELECT 1 AS \"present\") AS \"__symmetria_target\"\nLEFT JOIN \"records\" AS \"__symmetria_path_0\" ON (\"__symmetria_path_0\".\"external_id\" = (SELECT \"__symmetria_path_0_2\".\"external_id\" AS \"externalId\"\nFROM \"records\" AS \"__symmetria_path_0_2\"\nWHERE (\"notes\".\"record_tenant\" = \"__symmetria_path_0_2\".\"tenant_id\" AND \"notes\".\"record_external_id\" = \"__symmetria_path_0_2\".\"external_id\")\nORDER BY \"__symmetria_path_0_2\".\"external_id\" ASC, \"__symmetria_path_0_2\".\"tenant_id\" ASC\nLIMIT 1) AND \"__symmetria_path_0\".\"tenant_id\" = (SELECT \"__symmetria_path_0_2\".\"tenant_id\" AS \"tenantId\"\nFROM \"records\" AS \"__symmetria_path_0_2\"\nWHERE (\"notes\".\"record_tenant\" = \"__symmetria_path_0_2\".\"tenant_id\" AND \"notes\".\"record_external_id\" = \"__symmetria_path_0_2\".\"external_id\")\nORDER BY \"__symmetria_path_0_2\".\"external_id\" ASC, \"__symmetria_path_0_2\".\"tenant_id\" ASC\nLIMIT 1))\nWHERE \"__symmetria_path_0\".\"amount\" = $1)",
     "parameters": [0]
   },
   "delete/scoped": {
@@ -1235,7 +1235,7 @@
     "parameters": ["x", 1]
   },
   "shortcuts/delete-option": {
-    "sql": "DELETE FROM \"books\" AS \"books\"\nWHERE \"books\".\"id\" IN (SELECT \"books\".\"id\" AS \"id\"\nFROM \"books\" AS \"books\"\nINNER JOIN \"authors\" AS \"__symmetria_path_0\" ON \"books\".\"author_id\" = \"__symmetria_path_0\".\"id\"\nWHERE \"__symmetria_path_0\".\"name\" = $1)",
+    "sql": "DELETE FROM \"books\" AS \"books\"\nWHERE EXISTS (SELECT 1 AS \"present\"\nFROM \"authors\" AS \"__symmetria_path_0\"\nWHERE \"books\".\"author_id\" = \"__symmetria_path_0\".\"id\" AND \"__symmetria_path_0\".\"name\" = $1)",
     "parameters": ["Ada"]
   },
   "shortcuts/upsert": {

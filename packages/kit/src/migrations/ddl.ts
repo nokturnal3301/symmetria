@@ -149,6 +149,51 @@ export const foreignKeySQL = (
   return `ALTER TABLE ${quoteIdentifier(table.name)} ADD CONSTRAINT ${quoteIdentifier(objectName(table.name, column.name, "fkey"))} FOREIGN KEY (${quoteIdentifier(column.name)}) REFERENCES ${quoteIdentifier(reference.table)} (${quoteIdentifier(reference.column)}) ON DELETE ${reference.onDelete.toUpperCase()}${reference.onUpdate ? ` ON UPDATE ${reference.onUpdate.toUpperCase()}` : ""}`;
 };
 
+/**
+ * PostgreSQL changes a referencing row itself for ON DELETE SET NULL and
+ * ON UPDATE CASCADE. Only nested updates need this guard: a direct write
+ * handles its own embedding and may explicitly supply a replacement.
+ * Compare keys inside the function rather than naming them in UPDATE OF:
+ * a column dependency there would block ALTER COLUMN TYPE on the key.
+ */
+export const embeddingTrigger = (table: MigrationTable) => {
+  const checks = table.columns.flatMap(({ name, embedding }) => {
+    if (!embedding?.cascade) {
+      return [];
+    }
+
+    const changed = embedding.cascade.map((source) => {
+      const key = quoteIdentifier(source);
+      // Two floats can print alike; two equal keys (e.g. citext) can also
+      // have different spellings, which the embedding model sees.
+      return `OLD.${key} IS DISTINCT FROM NEW.${key} OR OLD.${key}::text COLLATE "C" IS DISTINCT FROM NEW.${key}::text COLLATE "C"`;
+    });
+    return [
+      `  IF ${changed.join(" OR ")} THEN NEW.${quoteIdentifier(name)} := NULL; END IF;`,
+    ];
+  });
+
+  if (!checks.length) {
+    return undefined;
+  }
+
+  const name = objectName("__symmetria_embeddings", table.name);
+  const identifier = quoteIdentifier(name);
+  const relation = quoteIdentifier(table.name);
+  const body = ["BEGIN", ...checks, "  RETURN NEW;", "END;"].join("\n");
+  return {
+    name,
+    create: [
+      `CREATE FUNCTION ${identifier}() RETURNS trigger LANGUAGE plpgsql AS ${quoteLiteral(body)}`,
+      `CREATE TRIGGER ${identifier} BEFORE UPDATE ON ${relation} FOR EACH ROW WHEN (pg_catalog.pg_trigger_depth() > 0) EXECUTE FUNCTION ${identifier}()`,
+    ],
+    drop: [
+      `DROP TRIGGER ${identifier} ON ${relation}`,
+      `DROP FUNCTION ${identifier}()`,
+    ],
+  };
+};
+
 export const tableSQL = (table: MigrationTable): string => {
   const definitions = [
     ...table.columns.map(columnSQL),

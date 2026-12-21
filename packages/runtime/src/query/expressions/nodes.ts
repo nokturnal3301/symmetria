@@ -118,6 +118,10 @@ export type ValueNode =
     }
   | {
       readonly kind: "raw";
+      /** A built-in window rank that can be computed from a nearest-N prefix. */
+      readonly ranking?: true;
+      /** Caller-written sql`` or an ordering interpolated into it. */
+      readonly template?: true;
       readonly parts: readonly (string | ValueNode)[];
       readonly sqlType?: string;
       /** Built by Symmetria from the nodes in its parts, not written by hand. */

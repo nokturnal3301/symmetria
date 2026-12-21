@@ -1,12 +1,47 @@
 import { type MutationPlan, type SelectPlan } from "../plan/types";
 import { type mutationValues } from "./values";
-import { uniqueColumnIndexes } from "../../schema/assembly";
+import { uniqueColumnIndexes, type TableSnapshot } from "../../schema/assembly";
+import { embeddingColumns } from "../../schema/search-columns";
 import { freeze } from "../plan/freeze";
 import { type RuntimeScope, createScope } from "../select";
 import { rejectDuplicateKeys } from "./conflict-keys";
 import { type Predicate, readPredicate, and } from "../expressions";
 import { type PredicateList } from "../select/types";
 import { validatePredicate } from "../select/scope";
+
+/** A key's name (`by: "identity"`, as by.identity) stands for its columns. */
+export const upsertKey = (
+  table: TableSnapshot,
+  uniqueKeys: ReadonlyMap<string, readonly string[]>,
+  by: unknown,
+): readonly unknown[] =>
+  Array.isArray(by)
+    ? by.slice()
+    : typeof by === "string" &&
+        !table.columns.some((column) => column.name === by)
+      ? (uniqueKeys.get(by) ?? [by])
+      : [by];
+
+/** Infer the conflict update before the model fills in vectors. A complete
+ * replacement includes the vector even if only some rows supply it. */
+export const upsertFields = (
+  table: TableSnapshot,
+  by: readonly unknown[],
+  row: Record<string, unknown>,
+): string[] => {
+  const fields = Object.keys(row).filter(
+    (name) => row[name] !== undefined && !by.includes(name),
+  );
+  for (const { column, sources } of embeddingColumns.get(table) ?? []) {
+    if (
+      !fields.includes(column) &&
+      sources.every((name) => fields.includes(name))
+    ) {
+      fields.push(column);
+    }
+  }
+  return fields;
+};
 
 export const conflictActions = (
   names: string[],
@@ -119,6 +154,14 @@ export const conflictActions = (
       const excluded = freeze({ ...root, alias: "excluded" });
       const conflictScope = createScope({ ...bindings, excluded });
 
+      const overwrite = (first: string) =>
+        Object.fromEntries(
+          [first, ...names].map((name) => [
+            name,
+            conflictScope.excluded![name],
+          ]),
+        );
+
       // The plan's scope checks also guard the conflicting row.
       return build(
         derive(() => {
@@ -159,12 +202,7 @@ export const conflictActions = (
               ...(condition ? { condition } : {}),
               values: readValues(
                 typeof values === "string"
-                  ? Object.fromEntries(
-                      [values, ...names].map((name) => [
-                        name,
-                        conflictScope.excluded![name],
-                      ]),
-                    )
+                  ? overwrite(values)
                   : typeof values === "function"
                     ? ownOccurrences(
                         () => ({ ...bindings, excluded }),
@@ -175,6 +213,8 @@ export const conflictActions = (
                           ),
                       )
                     : values,
+                false,
+                conflictScope.excluded,
               ),
             }),
           });

@@ -2012,10 +2012,17 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
                 return Promise.reject(failure());
               },
             };
+            // The failed connection can reject before pg_terminate_backend
+            // returns to the observer. Listen before requesting termination.
             const run = runner({
               driver: flaky,
               ...(abort ? { signal: abort.signal } : {}),
-            }).migrate();
+            })
+              .migrate()
+              .then(
+                () => undefined,
+                (failure: unknown) => failure as MigrationExecutionError,
+              );
             await rows("SELECT pg_terminate_backend($1)", [
               await runningBackend(rows, sleep),
             ]);
@@ -2025,10 +2032,7 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
               setTimeout(() => abort.abort(new Error("interrupted")), 300);
             }
 
-            const error = await run.then(
-              () => undefined,
-              (failure: unknown) => failure as MigrationExecutionError,
-            );
+            const error = await run;
             result = [error!, performance.now() - lost, attempts];
           },
         ).then(() => result!);

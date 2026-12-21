@@ -507,7 +507,9 @@ export const createNestedInsert = (
               (names) =>
                 names.every(
                   (field) =>
-                    payload[field] !== null && payload[field] !== undefined,
+                    Object.hasOwn(payload, field) &&
+                    payload[field] !== null &&
+                    payload[field] !== undefined,
                 ),
             );
 

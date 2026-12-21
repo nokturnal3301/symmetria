@@ -380,6 +380,49 @@ describe.skipIf(!databaseUrl)(
       expect(dates.every((row) => row.createdAt instanceof Date)).toBe(true);
     });
 
+    test("page() keeps its size and cursor before and during execution", async () => {
+      const query = database.posts((r) => ({ id: r.id }), {
+        orderBy: (r) => r.id.asc,
+      });
+      const options: PageOptions<{ id: number }> = { size: 2 };
+      const first = query.page(options);
+      options.size = 4;
+      const page = await first;
+      expect(page.items).toEqual([{ id: 1 }, { id: 2 }]);
+
+      options.size = 1;
+      options.after = page.nextCursor;
+      const pending = query.page(options).then((value) => value);
+      options.size = 5;
+      options.after = null;
+      const second = await pending;
+      expect(second.items).toEqual([{ id: 3 }]);
+      expect(second.nextCursor).not.toBeNull();
+      expect(
+        (await query.page({ size: 2, before: second.previousCursor })).items,
+      ).toEqual(page.items);
+    });
+
+    test("overlapping pages().next() calls advance one cursor per iterator", async () => {
+      const query = database.posts((r) => ({ id: r.id }), {
+        orderBy: (r) => r.id.asc,
+      });
+      const options = { size: 2 };
+      const pages = query.pages(options);
+      options.size = 3;
+      const iterator = pages[Symbol.asyncIterator]();
+      const results = await Promise.all(
+        Array.from({ length: 4 }, () => iterator.next()),
+      );
+      expect(results.map((r) => (r.done ? null : r.value.items))).toEqual([
+        [{ id: 1 }, { id: 2 }],
+        [{ id: 3 }, { id: 4 }],
+        [{ id: 5 }],
+        null,
+      ]);
+      expect(await pages[Symbol.asyncIterator]().next()).toEqual(results[0]!);
+    });
+
     test("keyset pages handle duplicate sort values, both directions, NULL order and hidden keys", async () => {
       for (const direction of ["ascending", "descending"] as const) {
         for (const nulls of ["nullsFirst", "nullsLast"] as const) {
@@ -718,6 +761,10 @@ describe.skipIf(!databaseUrl)(
             "key",
           ] as const;
 
+          // Session display settings must not round a cursor or make the
+          // database's own timestamp unreadable on the next page.
+          await run("SET DateStyle TO 'SQL, DMY'");
+          await run("SET extra_float_digits TO -3");
           // Zones on both sides of UTC (one with an offset in seconds for old
           // dates) and each form PostgreSQL prints an interval in.
           for (const [zone, style] of [
@@ -766,6 +813,95 @@ describe.skipIf(!databaseUrl)(
               { zone, style },
             ]);
           }
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+
+    test.skipIf(transactionPooling)(
+      "a negative interval keeps the sign of its hours across page connections",
+      async () => {
+        const fixture = await testDatabase({
+          url: databaseUrl!,
+          schema: schema({
+            events: { id: int, span: interval, spans: interval.array },
+          }),
+          max: 1,
+        });
+        const run = (sql: string) =>
+          fixture.driver.execute({ sql, parameters: [] });
+        try {
+          await run(`INSERT INTO events SELECT i, span, ARRAY[span] FROM
+            (SELECT i, interval '-3 days -3 hours' + i * interval '1 hour' AS span
+             FROM generate_series(1, 4) i) t`);
+          for (const key of ["span", "spans"] as const) {
+            const query = fixture.database.events((r) => ({ id: r.id }), {
+              orderBy: (r) => [r[key].asc, r.id.asc],
+            });
+            await run("SET IntervalStyle = 'sql_standard'");
+            const first = await query.page({ size: 1 });
+            await run("SET IntervalStyle = 'postgres'");
+            const second = await query.page({
+              size: 1,
+              after: first.nextCursor,
+            });
+            expect(second.items).toEqual([{ id: 2 }]);
+            await run("SET IntervalStyle = 'sql_standard'");
+            expect(
+              (await query.page({ size: 1, before: second.previousCursor }))
+                .items,
+            ).toEqual(first.items);
+          }
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+
+    test.skipIf(transactionPooling)(
+      "an ordering expression cannot impersonate a primary key or shadow it",
+      async () => {
+        const events = table({
+          __symmetria_expression_0: int.primaryKey,
+          n: int,
+          amount: real,
+        });
+        const fixture = await testDatabase({
+          url: databaseUrl!,
+          schema: schema({ events }),
+          max: 1,
+        });
+        try {
+          await fixture.driver.execute({
+            sql: `INSERT INTO events SELECT i, 1, (i%13+1)::real / 3 FROM generate_series(1,37) i`,
+            parameters: [],
+          });
+          await fixture.driver.execute({
+            sql: "SET extra_float_digits TO -3",
+            parameters: [],
+          });
+          const { events } = fixture.database;
+          await expect(
+            events({ orderBy: (r) => r.n.plus(1).asc }).page({ size: 3 }),
+          ).rejects.toThrow("complete primary key");
+          const query = events(
+            (row) => ({ id: row.__symmetria_expression_0 }),
+            {
+              orderBy: (r) => [
+                r.n.plus(1).asc,
+                r.amount.asc,
+                r.__symmetria_expression_0.asc,
+              ],
+            },
+          );
+          const expected = await query;
+          const read: { id: number }[] = [];
+          for await (const page of query.pages({ size: 4 })) {
+            read.push(...page.items);
+            expect(read.length).toBeLessThanOrEqual(expected.length);
+          }
+          expect(read).toEqual(expected);
         } finally {
           await fixture.close();
         }

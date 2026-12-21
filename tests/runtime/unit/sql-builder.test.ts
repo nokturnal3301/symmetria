@@ -1267,7 +1267,7 @@ test("UPDATE and DELETE where() combines predicate arrays with AND, like the whe
   ).toBe('DELETE FROM "posts" AS "posts"\nWHERE FALSE');
 });
 
-test("UPDATE and DELETE accept relation paths and quantifiers through primary-key subqueries", () => {
+test("UPDATE and DELETE check relation paths and quantifiers against the written row", () => {
   const removal = model.posts
     .delete()
     .where((posts) => posts.author.name.is("Ada"))
@@ -1275,10 +1275,9 @@ test("UPDATE and DELETE accept relation paths and quantifiers through primary-ke
   expect(removal.sql).toBe(
     [
       'DELETE FROM "posts" AS "posts"',
-      'WHERE "posts"."id" IN (SELECT "posts"."id" AS "id"',
-      'FROM "posts" AS "posts"',
-      'INNER JOIN "users" AS "__symmetria_path_0" ON "posts"."author_id" = "__symmetria_path_0"."id"',
-      'WHERE "__symmetria_path_0"."name" = $1)',
+      'WHERE EXISTS (SELECT 1 AS "present"',
+      'FROM "users" AS "__symmetria_path_0"',
+      'WHERE "posts"."author_id" = "__symmetria_path_0"."id" AND "__symmetria_path_0"."name" = $1)',
     ].join("\n"),
   );
   expect(removal.parameters).toEqual(["Ada"]);
@@ -2241,6 +2240,16 @@ test("jsonb(schema) validates writes and reads through a Standard Schema", async
     () => local.users.insert({ settings: { theme: 42 } as never }),
     /theme: theme must be a string/,
   );
+  // The JS input passes, but neither stored document could be read back.
+  for (const input of [
+    { theme: "Dark", toJSON: () => ({ theme: 42 }) },
+    Object.create({ theme: "Dark" }),
+  ]) {
+    await expectDataError(
+      () => local.users.insert({ settings: input }),
+      /theme: theme must be a string/,
+    );
+  }
   expect(await local.users((users) => ({ settings: users.settings }))).toEqual([
     { settings: { theme: "dark" } },
   ]);
@@ -2261,6 +2270,26 @@ test("jsonb(schema) validates writes and reads through a Standard Schema", async
     /synchronously/,
   );
   expect(() => jsonb({} as never)).toThrow(/Standard Schema/);
+});
+
+test("a validated JSON scalar must still be valid after serialization", async () => {
+  const nonzero = jsonb({
+    "~standard": {
+      version: 1 as const,
+      vendor: "test",
+      validate: (value: unknown) =>
+        Object.is(value, 0)
+          ? { issues: [{ message: "unexpected positive zero" }] }
+          : { value },
+    },
+  });
+  const db = schema({ samples: { id: int.auto, value: nonzero } });
+  for (const value of [-0, Object.assign(() => 0, { toJSON: () => 0 })]) {
+    await expectDataError(
+      () => db.samples.insert({ value }),
+      /unexpected positive zero/,
+    );
+  }
 });
 
 test("array columns encode PostgreSQL literals with casts and expose has/contains/overlaps/length", async () => {

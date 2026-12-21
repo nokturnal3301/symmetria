@@ -939,7 +939,11 @@ type SearchOptions<Columns, Tools, Searches> = {
    * `max(40, 4 × limit)` unless given.
    */
   readonly candidates?: number;
-} & { readonly [Name in keyof Searches]?: SearchInput<Searches[Name]> };
+} & {
+  readonly [Name in keyof Searches]?:
+    | SearchInput<Searches[Name]>
+    | Inherited<Name>;
+};
 
 /**
  * `table.search()`: rows ranked by the searches the table declares, by words

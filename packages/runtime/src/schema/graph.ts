@@ -18,7 +18,7 @@ import {
   type JunctionColumns,
 } from "./table";
 import type { ManyThrough, Marker, Slot } from "./slots";
-import type { Omittable, Writable } from "./infer";
+import type { Inherited, Omittable, Writable } from "./infer";
 import type { LinkOptions, LinkMetadata, Link } from "./links";
 
 export type TableReferences<
@@ -379,7 +379,7 @@ type SearchEmbeddings<Columns> = Columns extends {
         readonly meaning: true;
       }
         ? Name
-        : never]?: readonly number[] | null | undefined;
+        : never]?: readonly number[] | null | undefined | Inherited<Name>;
     }
   : {};
 

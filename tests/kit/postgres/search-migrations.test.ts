@@ -7,7 +7,10 @@ import {
   schema,
   table,
   int,
+  real,
   text,
+  many,
+  maybe,
 } from "../../../packages/runtime/src";
 import {
   bm25,
@@ -122,6 +125,128 @@ const sandbox = async (
 };
 
 describe.skipIf(!available)("search declarations in migrations", () => {
+  test("upgrading installs and rolling back removes the guard for cascaded keys", () =>
+    sandbox(async ({ directory, rows, driver, runner }) => {
+      const owners = table({ id: text, notes: many.setNull });
+      const notes = table({
+        id: int.auto,
+        owner: maybe(owners.notes).onUpdate.cascade,
+        body: text,
+      }).search((note) => ({
+        about: { meaning: first(note.ownerId, note.body) },
+        content: { meaning: first(note.body) },
+      }));
+      const model = schema({ owners, notes });
+      const snapshot = model.$snapshot();
+      const previous = migrationSnapshot(snapshot);
+      for (const table of previous.tables) {
+        for (const column of table.columns) {
+          if (column.embedding) {
+            delete column.embedding.cascade;
+          }
+        }
+      }
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: previous,
+      });
+      await runner().migrate();
+      const database = createDatabase({ schema: model, driver });
+      await database.owners.insert([{ id: "alice" }, { id: "bob" }]);
+      await database.notes.insert({ ownerId: "alice", body: "hi" });
+      const stored = async () =>
+        (
+          await rows("SELECT owner_id, about::text, content::text FROM notes")
+        )[0];
+      const drift = () =>
+        detectDrift({
+          execute: driver.execute,
+          ignoreTables: ["_symmetria_migrations"],
+          snapshot,
+        });
+      expect(await drift()).toMatchObject([
+        { kind: "missing-embedding-trigger", table: "notes" },
+      ]);
+      const upgrade = (await generateMigration({
+        directory,
+        name: "guard",
+        snapshot,
+      }))!;
+      expect(await runner().migrate()).toEqual([upgrade.id]);
+      expect(await drift()).toEqual([]);
+      expect(await stored()).toEqual({
+        owner_id: "alice",
+        about: "[9,2,1]",
+        content: "[2,1,1]",
+      });
+      await database.owners.byId("alice").update({ id: "a" });
+      expect(await stored()).toEqual({
+        owner_id: "a",
+        about: null,
+        content: "[2,1,1]",
+      });
+      expect(await database.notes.search.missing()).toBe(1);
+      expect(await database.notes.search.reindex()).toBe(1);
+      expect(await stored()).toMatchObject({ about: "[5,2,1]" });
+
+      // Direct updates can supply the new embedding themselves.
+      await database.notes.byId(1).update({ ownerId: "bob", about: [7, 2, 1] });
+      expect(await stored()).toMatchObject({ about: "[7,2,1]" });
+      await database.owners.byId("bob").delete();
+      expect(await stored()).toEqual({
+        owner_id: null,
+        about: null,
+        content: "[2,1,1]",
+      });
+      expect(await database.notes.search.reindex()).toBe(1);
+      expect(await stored()).toMatchObject({ about: "[2,1,1]" });
+      expect(
+        await generateMigration({ directory, name: "same", snapshot }),
+      ).toBeNull();
+      expect(await runner().rollback()).toEqual([upgrade.id]);
+      expect(await drift()).toMatchObject([
+        { kind: "missing-embedding-trigger" },
+      ]);
+      expect(await runner().migrate()).toEqual([upgrade.id]);
+    }));
+
+  test("a cascaded float key can change even when its printed text does not", () =>
+    sandbox(async ({ directory, driver, runner, rows }) => {
+      const owners = table({ id: real, notes: many });
+      const notes = table({
+        id: int.auto,
+        owner: maybe(owners.notes).onUpdate.cascade,
+      }).search((note) => ({
+        about: { meaning: first(note.ownerId as never) },
+      }));
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({ owners, notes }).$snapshot(),
+      });
+      await runner().migrate();
+      await rows("INSERT INTO owners VALUES (1.000001)");
+      await rows(
+        "INSERT INTO notes(owner_id, about) VALUES (1.000001, '[1,2,3]')",
+      );
+      await driver.transaction(async (tx) => {
+        await tx.execute({
+          sql: "SET LOCAL extra_float_digits = -3",
+          parameters: [],
+        });
+        await tx.execute({
+          sql: "UPDATE owners SET id = 1.000002",
+          parameters: [],
+        });
+      });
+      expect(
+        await rows(
+          "SELECT owner_id = 1.000002::real AS changed, about::text FROM notes",
+        ),
+      ).toEqual([{ changed: true, about: null }]);
+    }));
+
   test("embeddings of other columns or another model are cleared, and reindex() computes them again", () =>
     sandbox(async ({ directory, rows, driver, runner }) => {
       await generateMigration({

@@ -177,7 +177,7 @@ export const windowFunction = <Value, Name extends string, Traits = {}>(
 export const rowNumber = (): WindowExpression<number, "rowNumber"> =>
   windowFunction(
     createExpression({
-      node: { kind: "raw", parts: ["ROW_NUMBER()"] },
+      node: { kind: "raw", parts: ["ROW_NUMBER()"], ranking: true },
       outputName: "rowNumber",
       codec: countCodec,
     }),
@@ -186,7 +186,7 @@ export const rowNumber = (): WindowExpression<number, "rowNumber"> =>
 export const rank = (): WindowExpression<number, "rank"> =>
   windowFunction(
     createExpression({
-      node: { kind: "raw", parts: ["RANK()"] },
+      node: { kind: "raw", parts: ["RANK()"], ranking: true },
       outputName: "rank",
       codec: countCodec,
     }),
@@ -195,7 +195,7 @@ export const rank = (): WindowExpression<number, "rank"> =>
 export const denseRank = (): WindowExpression<number, "denseRank"> =>
   windowFunction(
     createExpression({
-      node: { kind: "raw", parts: ["DENSE_RANK()"] },
+      node: { kind: "raw", parts: ["DENSE_RANK()"], ranking: true },
       outputName: "denseRank",
       codec: countCodec,
     }),

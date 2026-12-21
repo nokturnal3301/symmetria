@@ -31,6 +31,7 @@ import {
   columnTypeSQL,
   identitySQL,
   enumerationSQL,
+  embeddingTrigger,
   foreignKeySQL,
   indexSQL,
   primaryKeySQL,
@@ -828,6 +829,21 @@ const direction = (
   };
 
   // Remove dependencies before changing or removing keys, types, columns or tables.
+  const triggers = (snapshot: MigrationSnapshot) =>
+    new Map(
+      snapshot.tables.flatMap((table) => {
+        const trigger = embeddingTrigger(table);
+        return trigger ? [[table.name, trigger] as const] : [];
+      }),
+    );
+  const previousTriggers = triggers(before);
+  const nextTriggers = triggers(after);
+  for (const [name, trigger] of previousTriggers) {
+    if (!equal(trigger.create, nextTriggers.get(name)?.create)) {
+      statements.push(...trigger.drop);
+    }
+  }
+
   for (const table of before.tables) {
     for (const column of table.columns) {
       if (column.references) {
@@ -1432,6 +1448,12 @@ const direction = (
           }
         }
       }
+    }
+  }
+
+  for (const [name, trigger] of nextTriggers) {
+    if (!equal(trigger.create, previousTriggers.get(name)?.create)) {
+      statements.push(...trigger.create);
     }
   }
 

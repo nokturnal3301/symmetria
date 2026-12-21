@@ -3,17 +3,20 @@ import {
   schema,
   table,
   many,
+  one,
   index,
   int,
   text,
   numeric,
+  minimum,
+  sql,
   customType,
   operatorClass,
   type CompiledQuery,
 } from "../../../packages/runtime/src";
 import { vector } from "../../../packages/runtime/src/entries/vector";
 import { embedder } from "../../../packages/runtime/src/entries/search";
-import { testDatabase } from "../../support/postgres";
+import { testDatabase, transactionPooling } from "../../support/postgres";
 import { hasExtension } from "../../support/extensions";
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
@@ -81,6 +84,36 @@ describe.skipIf(!databaseUrl)("fixes of the 2.4.0 bug hunt", () => {
       ),
     );
     expect(await database.tags((tag) => ({ id: tag.id })).count()).toBe(3);
+  });
+
+  test("omitted relation names and unique keys are never taken from Object.prototype", async () => {
+    const labels = table({
+      id: int.auto,
+      constructor: text.nullable.unique,
+      name: text.unique,
+      toString: many,
+    });
+    const articles = table({ id: int.auto, label: one(labels.toString) });
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ labels, articles }),
+    });
+    try {
+      const { labels, articles } = fixture.database;
+      const flat = labels.insert({ name: "first" });
+      expect(flat.toSQL().parameters).toEqual(["first"]);
+      await flat;
+      for (const name of ["first", "second"]) {
+        await articles.insert({ label: { connectOrCreate: { name } } });
+      }
+      expect(
+        await articles((r) => ({ name: r.label.name }), {
+          orderBy: (r) => r.id.asc,
+        }),
+      ).toEqual([{ name: "first" }, { name: "second" }]);
+    } finally {
+      await fixture.close();
+    }
   });
 
   test("a JavaScript number in a numeric column keeps every digit", async () => {
@@ -320,6 +353,10 @@ describe.skipIf(!available)("nearest rows through an HNSW index", () => {
         sql: "SET LOCAL enable_seqscan = off",
         parameters: [],
       });
+      await transaction.execute({
+        sql: "SET LOCAL enable_hashagg = off",
+        parameters: [],
+      });
       const result = await transaction.execute({
         sql: `EXPLAIN (COSTS OFF) ${sql}`,
         parameters,
@@ -335,6 +372,83 @@ describe.skipIf(!available)("nearest rows through an HNSW index", () => {
 
   test("a full distance sort cannot use the approximate index", async () => {
     await expectExactSort(byDistance());
+  });
+
+  test("a filtered minimum sees rows outside the first neighbours", async () => {
+    const filtered = database.items(
+      (item) => ({ nearest: minimum(item.position.l2Distance(question)) }),
+      { where: { kind: "rare" } },
+    );
+    await expectExactSort(filtered);
+    const distances = await database.items(
+      (item) => ({ d: item.position.l2Distance(question) }),
+      { where: { kind: "rare" } },
+    );
+    expect(await filtered).toEqual([
+      { nearest: Math.min(...distances.map(({ d }) => d)) },
+    ]);
+  });
+
+  test("a distance interpolated in SQL cannot truncate a window or a minimum", async () => {
+    const ranked = database.items((row) => ({
+      position: sql<number>`(row_number() OVER (ORDER BY ${row.position.l2Distance(question).asc}))::int`,
+    }));
+    const total = database.items(
+      () => ({ n: sql<number>`(count(*) OVER ())::int` }),
+      { orderBy: (row) => row.position.l2Distance(question).asc, limit: 1 },
+    );
+    const nearest = database.items(
+      (row) => ({ d: sql<number>`min(${row.position.l2Distance(question)})` }),
+      { where: { kind: "rare" } },
+    );
+    await expectExactSort(ranked);
+    await expectExactSort(total);
+    await expectExactSort(nearest);
+    expect(await ranked).toHaveLength(3000);
+    expect(await total).toEqual([{ n: 3000 }]);
+    const rows = await database.items(
+      (row) => ({ d: row.position.l2Distance(question) }),
+      { where: { kind: "rare" } },
+    );
+    expect(await nearest).toEqual([{ d: Math.min(...rows.map((r) => r.d)) }]);
+  });
+
+  test("a constant leading key cannot promote an unwidened distance scan", async () => {
+    const result = database.items((item) => ({ id: item.id }), {
+      where: { kind: "common" },
+      orderBy: (item) => [
+        item.kind.asc,
+        item.position.l2Distance(question).asc,
+      ],
+      limit: 120,
+    });
+    await expectExactSort(result);
+    expect(await result).toHaveLength(120);
+  });
+
+  test("grouping and deduplicating distances cannot read just the first neighbours", async () => {
+    const grouped = database.items(
+      (item, { count }) => ({
+        d: item.position.l2Distance(question),
+        n: count(),
+      }),
+      {
+        groupBy: (item) => [item.position.l2Distance(question)],
+        having: (item) => item.position.l2Distance(question).atLeast(0),
+        orderBy: (item) => item.position.l2Distance(question).asc,
+      },
+    );
+    const distinct = database.items(
+      (item) => ({ d: item.position.l2Distance(question) }),
+      { distinct: true },
+    );
+    await expectExactSort(grouped);
+    await expectExactSort(distinct);
+    const groups = await grouped;
+    expect(groups.reduce((total, row) => total + row.n, 0)).toBe(3000);
+    expect((await distinct).map(({ d }) => d).sort((a, b) => a - b)).toEqual(
+      groups.map(({ d }) => d),
+    );
   });
 
   test("a distance projected through a CTE still widens a nearest scan", async () => {
@@ -434,3 +548,96 @@ describe.skipIf(!available)("nearest rows through an HNSW index", () => {
     ).toHaveLength(80);
   });
 });
+
+test.skipIf(!available || transactionPooling)(
+  "a short HNSW scan recovers equal vectors before applying the offset or ranking a search",
+  async () => {
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: vectors,
+      max: 1,
+      searchPath: ["public"],
+    });
+    try {
+      // Identical points can leave whole groups unreachable in the index
+      // even with iterative scanning and a large candidate budget.
+      const { items } = fixture.database;
+      const point = [1, 0, 0, 0, 0, 0, 0, 0];
+      await fixture.driver.execute({
+        sql: `INSERT INTO items(kind, body, position, about)
+              SELECT 'same', 'text', $1::text::vector, $1::text::vector
+              FROM generate_series(1, 3000)`,
+        parameters: [JSON.stringify(point)],
+      });
+      await fixture.driver.execute({
+        sql: "SET enable_seqscan = off",
+        parameters: [],
+      });
+      const tail = items((r) => ({ id: r.id }), {
+        orderBy: (r) => r.position.l2Distance(point).asc,
+        limit: 15,
+        offset: 2985,
+      });
+      expect(await tail).toHaveLength(15);
+      const all = await items.search((r) => ({ id: r.id }), {
+        about: point,
+        candidates: 3000,
+        limit: 3000,
+      });
+      expect(all.map((row) => row.id)).toEqual(
+        Array.from({ length: 3000 }, (_, i) => i + 1),
+      );
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+test.skipIf(!available)(
+  "an IVFFlat window numbers rows in final distance order",
+  async () => {
+    const places = table({ id: int.auto, point: vector(3) }).indexes(
+      (place) => ({
+        point: index(operatorClass(place.point, "vector_l2_ops"))
+          .using("ivfflat")
+          .with({ lists: 16 }),
+      }),
+    );
+    const isolated = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ places }, { extensions: ["vector"] }),
+      max: 1,
+      searchPath: ["public"],
+    });
+    try {
+      const { database, driver } = isolated;
+      for (const sql of [
+        "INSERT INTO places (point) SELECT ARRAY[sin(i),cos(i),sin(i*3)]::vector FROM generate_series(1,2000) i",
+        "REINDEX TABLE places",
+        "ANALYZE places",
+      ]) {
+        await driver.execute({ sql, parameters: [] });
+      }
+      const point = [1, 0, 0];
+      const nearest = database.places(
+        (place, { rowNumber }) => ({
+          d: place.point.l2Distance(point),
+          position: rowNumber().over({
+            orderBy: place.point.l2Distance(point).asc,
+          }),
+        }),
+        { orderBy: (place) => place.point.l2Distance(point).asc, limit: 500 },
+      );
+      expect(nearest.toSQL().sql).not.toContain("relaxed_order");
+      const rows = await nearest;
+      expect(rows).toHaveLength(500);
+      expect(rows.map(({ position }) => position)).toEqual(
+        rows.map((_, index) => index + 1),
+      );
+      const distances = rows.map(({ d }) => d);
+      expect(distances).toEqual([...distances].sort((a, b) => a - b));
+    } finally {
+      await isolated.close();
+    }
+  },
+);

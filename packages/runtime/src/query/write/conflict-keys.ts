@@ -7,6 +7,7 @@ import type { ColumnSnapshot } from "../../schema/assembly";
 import { dataError } from "../codecs/deferred";
 import { timestampKey } from "../codecs/timestamp-key";
 import type { ValueNode } from "../expressions";
+import type { BoundValue } from "./safety/values";
 import {
   DEFAULT_VALUE,
   type CompiledQuery,
@@ -252,27 +253,28 @@ const arrayInput = (values: readonly unknown[]): string =>
 export const duplicateKeyProbe = (
   columns: readonly ColumnSnapshot[],
   rows: MutationPlan["values"],
+  bound?: BoundValue,
 ): CompiledQuery | undefined => {
   const keys = columns.map((): string[] => []);
 
   for (const values of rows) {
-    const bound = columns.map((column) => values[column.name]);
+    // Use the same encoded inputs as the INSERT, including named parameters.
+    const parts = columns.map((column) => {
+      const node = values[column.name];
+      if (node === undefined || node === DEFAULT_VALUE) {
+        return undefined;
+      }
+      return node.kind === "parameter"
+        ? node.value
+        : node.kind === "placeholder"
+          ? bound?.(node)?.value
+          : undefined;
+    });
 
-    if (
-      bound.every(
-        (value) =>
-          value !== undefined &&
-          value !== DEFAULT_VALUE &&
-          value.kind === "parameter" &&
-          value.value !== null,
-      )
-    ) {
-      bound.forEach((value, position) =>
+    if (parts.every((value) => value != null)) {
+      parts.forEach((value, position) =>
         keys[position]!.push(
-          textInput(
-            (value as Extract<ValueNode, { kind: "parameter" }>).value,
-            columns[position]!.sqlType.endsWith("[]"),
-          ),
+          textInput(value, columns[position]!.sqlType.endsWith("[]")),
         ),
       );
     }

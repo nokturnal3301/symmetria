@@ -1,5 +1,6 @@
 /** JOIN construction: relation JOINs, explicit sources and the local join helpers of a shape. */
 import { freeze } from "../plan/freeze";
+import { derivedBinding } from "../plan/derived";
 import { pathPredicates } from "../plan/occurrence";
 import type { PredicateList } from "./types";
 import {
@@ -47,6 +48,42 @@ import {
   type RelationReference,
   type RuntimeScope,
 } from "./types";
+
+/**
+ * Check the joins against the outer row, once per matching parent. Reading
+ * the parent again in an IN subquery would see its old values if an UPDATE
+ * or DELETE waits on another writer and PostgreSQL rechecks the filter.
+ */
+export const joinedFilter = (plan: SelectPlan): PredicateDescription => {
+  const first = plan.joins[0]!;
+  // An inner join can start the FROM list, with its ON condition in WHERE.
+  // A left join needs one input row even when there are no matching children.
+  const left = first.kind === "LEFT";
+  const root = left
+    ? derivedBinding(
+        freeze({
+          ...initialPlan(freeze({ ...plan.root })),
+          selection: presentSelection,
+          rootless: true,
+        }),
+        "__symmetria_target",
+      )
+    : first.binding;
+  const joins = left ? plan.joins : freeze(plan.joins.slice(1));
+  return freeze({
+    kind: "exists",
+    negated: false,
+    query: freeze({
+      ...initialPlan(root),
+      joins,
+      selection: presentSelection,
+      predicates:
+        !left && first.condition
+          ? freeze([first.condition, ...plan.predicates])
+          : plan.predicates,
+    }),
+  });
+};
 
 export const columnNode = (
   binding: TableBinding,

@@ -262,7 +262,7 @@ test("set() rejects other column types, invalid paths and values without a JSON 
     "symmetria: set() replaces a key inside a jsonb column or expression",
   );
 
-  for (const path of [[], -1, 1.5, [null], ["tags", "0", {}]]) {
+  for (const path of [[], -1, 1.5, [null], ["tags", "0", {}], new Array(2)]) {
     expect(() =>
       model.users.update(({ settings }) => ({
         settings: loose(settings).set(path, "x"),
@@ -271,6 +271,18 @@ test("set() rejects other column types, invalid paths and values without a JSON 
       "symmetria: JSON paths require string keys or nonnegative integer positions",
     );
   }
+
+  let reads = 0;
+  const path = Object.defineProperty(["theme"], 0, {
+    get: () => (++reads === 1 ? "theme" : "note"),
+  });
+  const write = model.users
+    .update(({ settings }) => ({
+      settings: loose(settings).set(path, "dark"),
+    }))
+    .all();
+  expect(write.toSQL().parameters).toEqual(["theme", '"dark"']);
+  expect(reads).toBe(1);
 
   expect(() =>
     model.users.update(({ settings }) => ({

@@ -311,6 +311,17 @@ test("an array of more than one dimension is refused however it arrives", () => 
     (column as { [COLUMN_CODEC]: RuntimeCodec })[COLUMN_CODEC];
   const refusal = "symmetria: multidimensional arrays are not supported";
 
+  expect(() => codecFor("text[]")!.encode([["a", "b"]] as never)).toThrow(
+    refusal,
+  );
+  expect(() =>
+    codecFor("real[]")!.encode([new Float32Array([1, 2])] as never),
+  ).toThrow(refusal);
+  expect(codecFor("jsonb[]")!.encode([[1, 2], [3]] as never)).toEqual([
+    "[1,2]",
+    "[3]",
+  ]);
+
   // A driver and JSON hand over the second dimension as arrays, which the
   // element codecs would read as values: Number([1, 2]) is NaN.
   for (const type of [
@@ -355,6 +366,12 @@ test("an array of more than one dimension is refused however it arrives", () => 
 
   expect(() => amounts.decode([["1.5"], ["2.5"]])).toThrow(refusal);
   expect(() => spans.decode([["[1,5)"], ["[2,3)"]])).toThrow(refusal);
+  expect(
+    spans.encode([
+      [1, 5],
+      [2, 3],
+    ] as never),
+  ).toEqual(["[1,5)", "[2,3)"]);
   expect(spans.decode(["[1,5)", "[2,3)"])).toEqual([
     [1, 5],
     [2, 3],
@@ -445,7 +462,7 @@ test("a json value refuses NaN and Infinity at any depth instead of writing null
     expect(json({ b: keyed, c: null })).toBe('{"b":0,"c":null}');
   }
 
-  // One toJSON() call writes the text, one more checks a text with a null.
+  // Validation sees the same value as serialization, even beside a null.
   let calls = 0;
   const counted = {
     toJSON: () => {
@@ -454,7 +471,12 @@ test("a json value refuses NaN and Infinity at any depth instead of writing null
     },
   };
   expect(json({ a: null, b: counted })).toBe('{"a":null,"b":1}');
-  expect(calls).toBe(2);
+  expect(calls).toBe(1);
+  let reads = 0;
+  expect(() => json({ toJSON: () => (++reads === 1 ? NaN : 1) })).toThrow(
+    message,
+  );
+  expect(() => json({ toJSON: () => undefined })).toThrow(/JSON document/);
 
   // A jsonb(schema) column too, whatever its schema accepts.
   const validated = jsonb({

@@ -60,9 +60,8 @@ import {
   createReindex,
   createSearch,
   deferredWrite,
-  embedRows,
   embeddedSearches,
-  needsEmbedding,
+  embeddingInputs,
   type InOrder,
 } from "../query/search";
 import { embeddingColumns } from "./search-columns";
@@ -75,6 +74,7 @@ import {
   type SearchCallback,
 } from "./search";
 import { createNestedInsert } from "../query/write/nested-inserts";
+import { captureSource } from "../query/write/nested-input";
 import { readsOnly, runBatch } from "../query/batch";
 import { executorProfiling } from "../observability/profiling";
 import { isRetryableTransactionError } from "../driver/errors";
@@ -340,133 +340,66 @@ const createTableHandle = (
   runTransaction: Parameters<typeof createNestedInsert>[3],
   scoped: boolean,
   /** The handle belongs to a transaction or one of its savepoints. */
-  inTransaction: boolean,
+  transaction: TransactionDriver | undefined,
 ): object => {
   const tableSnapshot = schemaTables.tablesByName.get(tableName)!;
   const relations = relationNames.get(tableName)!;
 
   const searches = tableSearches.get(tableSnapshot) ?? [];
-  const embedded = searches.length
-    ? embeddedSearches(
-        searchesOf(tableSnapshot),
-        searchColumns,
-        tableSnapshot,
-        codecs[tableName],
-      )
-    : [];
+  const embedded = embeddingColumns.get(tableSnapshot) ?? [];
   // In a transaction, a write or a search that waits for a model takes its
   // place in the transaction's order when it starts: a savepoint, which holds
   // the connection until the model has answered and its statement has run.
-  const ordered: InOrder | undefined = inTransaction
+  const ordered: InOrder | undefined = transaction
     ? (run) => runTransaction((database) => run(database[tableName] as object))
     : undefined;
   // Rows whose searches keep an embedding wait for it before they are written.
-  const embedding =
-    <Values>(write: (values: Values) => object, upsert = false) =>
-    (values: Values, ...rest: unknown[]): object => {
-      const rows = (Array.isArray(values) ? values : [values]) as Record<
-        string,
-        unknown
-      >[];
-
-      if (!embedded.length || !needsEmbedding(embedded, rows)) {
-        return (write as (...argumentsList: unknown[]) => object)(
-          values,
-          ...rest,
-        );
+  type Write = (values: unknown, ...options: unknown[]) => object;
+  const embedding = (write: Write): Write => {
+    if (!embedded.length) {
+      return write;
+    }
+    const sources = new Map(
+      embedded.flatMap((search) => [...(search.reads ?? [])]),
+    );
+    const resolved = schemaTables.codecsFor(tableSnapshot);
+    const capture = (row: Record<string, unknown>) => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        return row;
       }
-
-      return deferredWrite((calls) => {
-        // `doUpdate("title")` that sets every column an embedding reads also
-        // sets the embedding computed for those values.
-        const chained = (builder: object) =>
-          calls.reduce(
-            (current, [method, argumentsList]) =>
-              (
-                current as Record<
-                  string,
-                  (...values: readonly unknown[]) => object
-                >
-              )[method]!(
-                ...(method === "doUpdate" &&
-                argumentsList.every((name) => typeof name === "string")
-                  ? withEmbeddedColumns(argumentsList)
-                  : argumentsList),
-              ),
-            builder,
-          );
-
-        // A write the rows already fail is refused before a model is paid for.
-        const [, failure] = collectDataErrors(() =>
-          chained(
-            (write as (...argumentsList: unknown[]) => object)(values, ...rest),
-          ),
-        );
-
+      // Every search and the INSERT must see the same value, even for
+      // accessors. Keep custom codec inputs (including class instances) intact.
+      const result = { ...row };
+      for (const name of Object.keys(result)) {
+        const value = result[name];
+        const read = sources.get(name);
+        if (read && value && typeof value === "object") {
+          result[name] = captureSource(name, value, resolved[name], read);
+        }
+      }
+      return result;
+    };
+    return (input, ...options) => {
+      const [rows, failure] = collectDataErrors(() =>
+        (Array.isArray(input) ? input : [input]).map(capture),
+      );
+      const inputs = embeddingInputs(embedded, rows);
+      const build = () => {
         if (failure) {
           throw failure.error;
         }
-
-        // The model is asked at once, while the statements started before
-        // this write still run. An upsert keeps the columns it does not set; their
-        // text is unknown here.
-        const filled = embedRows(
-          embedded,
-          rows,
-          upsert || calls.some(([method]) => method === "onConflict"),
-        );
-
-        // Read below; a write its transaction never reaches (it ended, or an
-        // earlier statement failed) rejects with that reason instead.
-        filled.catch(() => {});
-
-        const written = async (
-          into: (...argumentsList: unknown[]) => object,
-        ): Promise<unknown> => {
-          const withEmbedding = await filled;
-
-          return (
-            chained(
-              into(
-                Array.isArray(values) ? withEmbedding : withEmbedding[0],
-                ...(upsert ? [withEmbeddings(rest[0])] : rest),
-              ),
-            ) as { execute: () => Promise<unknown> }
-          ).execute();
-        };
-
-        return ordered
-          ? ordered((table) =>
-              written((...argumentsList) =>
-                (
-                  table as Record<
-                    string,
-                    (...values: readonly unknown[]) => object
-                  >
-                )[upsert ? "upsert" : "insert"]!(...argumentsList),
-              ),
-            )
-          : written(write as (...argumentsList: unknown[]) => object);
-      });
+        return write(Array.isArray(input) ? rows : rows[0], ...options);
+      };
+      return failure ||
+        inputs.some(({ texts }) =>
+          texts.some((text) => typeof text === "string"),
+        )
+        ? deferredWrite(build, inputs, transaction)
+        : build();
     };
-
-  // A list of columns to overwrite that holds every column an embedding
-  // reads also overwrites the embedding, which describes exactly those values.
-  const withEmbeddedColumns = (update: readonly unknown[]): unknown[] => [
-    ...update,
-    ...embedded
-      .filter((search) => search.sources.every((name) => update.includes(name)))
-      .map((search) => search.column)
-      .filter((column) => !update.includes(column)),
-  ];
-  const withEmbeddings = (options: unknown): unknown => {
-    const update = (options as { update?: unknown } | undefined)?.update;
-
-    return Array.isArray(update)
-      ? { ...(options as object), update: withEmbeddedColumns(update) }
-      : options;
   };
 
+  const insert = embedding((queryTable as { insert: Write }).insert);
   return extendBuilder(queryTable, {
     $name: tableSnapshot.sqlName,
     ...(searches.length
@@ -490,57 +423,49 @@ const createTableHandle = (
       : {}),
     ...(embedded.length
       ? {
-          upsert: embedding(
-            (queryTable as { upsert: (values: unknown) => object }).upsert,
-            true,
-          ),
+          upsert: embedding((queryTable as { upsert: Write }).upsert),
         }
       : {}),
-    insert: embedding(
-      (
-        values: Record<string, unknown> | readonly Record<string, unknown>[],
-      ) => {
-        const rows = Array.isArray(values) ? values : [values];
+    insert: (
+      values: Record<string, unknown> | readonly Record<string, unknown>[],
+    ) => {
+      if (!relations.length) {
+        return insert(values);
+      }
 
-        if (
-          rows.some(
-            (row) =>
-              row &&
-              relations.some(
-                (name) => (row as Record<string, unknown>)[name] !== undefined,
-              ),
-          )
-        ) {
-          return createNestedInsert(
+      // Inspect the same rows and relation values the chosen insert will use.
+      // An omitted relation keeps the flat, single-statement INSERT.
+      let nested = false;
+      const capture = (row: Record<string, unknown>) => {
+        if (!row || !relations.some((name) => Object.hasOwn(row, name))) {
+          return row;
+        }
+        const result = { ...row };
+        for (const name of relations) {
+          if (!Object.hasOwn(result, name)) {
+            continue;
+          }
+          if (result[name] === undefined) {
+            delete result[name];
+          } else {
+            nested = true;
+          }
+        }
+        return result;
+      };
+      const input = Array.isArray(values)
+        ? values.map(capture)
+        : capture(values as Record<string, unknown>);
+      return nested
+        ? createNestedInsert(
             snapshot,
             tableSnapshot.name,
-            values,
+            input,
             runTransaction,
             codecs,
-          );
-        }
-
-        // An omitted (undefined) relation keeps the flat, single-statement INSERT.
-        const flat = (row: Record<string, unknown>) =>
-          row && relations.some((name) => name in row)
-            ? Object.fromEntries(
-                Object.entries(row).filter(
-                  ([name]) => !relations.includes(name),
-                ),
-              )
-            : row;
-
-        return (
-          queryTable as {
-            insert: (values: unknown) => object;
-          }
-        ).insert(
-          Array.isArray(values)
-            ? rows.map(flat)
-            : flat(values as Record<string, unknown>),
-        );
-      },
-    ),
+          )
+        : insert(input);
+    },
   });
 };
 
@@ -657,7 +582,7 @@ const bindDatabase = (
         queryTables.table(tableName),
         runTransaction,
         !!scopes[tableName],
-        !!transactionDriver,
+        transactionDriver,
       );
 
       handle = profile ? profile.trackBuilder(table) : table;
@@ -1101,6 +1026,7 @@ const createSchema = <
     ]);
   }
 
+  const codecs = columnCodecs(tableDefinitions, primaryKeys);
   for (const table of snapshot.tables) {
     computedFields.set(table, tableComputed.get(table.name) ?? []);
     tableSearches.set(table, tableSearch.get(table.name) ?? []);
@@ -1119,10 +1045,11 @@ const createSchema = <
 
       embeddingColumns.set(
         table,
-        searchesOf(table).flatMap((search) =>
-          search.meaning
-            ? [{ column: search.name, sources: searchColumns(search.meaning) }]
-            : [],
+        embeddedSearches(
+          searchesOf(table),
+          searchColumns,
+          table,
+          codecs[table.name],
         ),
       );
 
@@ -1146,8 +1073,6 @@ const createSchema = <
   if (options.executor && options.driver) {
     throw new Error("symmetria: supply either driver or executor");
   }
-
-  const codecs = columnCodecs(tableDefinitions, primaryKeys);
 
   encodeDefaults(snapshot, codecs);
   applyDeclarations(

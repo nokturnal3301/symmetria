@@ -6,7 +6,12 @@ import {
   bigint,
   uuid,
   text,
+  date,
+  timestamp,
   timestamptz,
+  interval,
+  many,
+  one,
   tsvector,
   bytea,
   bool,
@@ -16,10 +21,17 @@ import {
   customType,
   createDatabase,
 } from "../../../packages/runtime/src";
-import { embedder } from "../../../packages/runtime/src/entries/search";
+import {
+  embedder,
+  fullText,
+} from "../../../packages/runtime/src/entries/search";
 import { testDatabase } from "../../../packages/kit/src/testing";
 import type { PostgresDriver } from "../../../packages/runtime/src/entries/pg";
-import { postgres } from "../../support/postgres";
+import {
+  afterLockWait,
+  postgres,
+  transactionPooling,
+} from "../../support/postgres";
 import { hasExtension } from "../../support/extensions";
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
@@ -117,6 +129,100 @@ describe.skipIf(!withVector)("reindex() and missing() on PostgreSQL", () => {
     await isolated?.close();
   });
 
+  test("internal aliases and inherited JS names cannot mask a source or an embedding", async () => {
+    const long = "中文中文中文中文中文中文中文中文";
+    const items = table({
+      id: int.auto,
+      points: int,
+      __symmetria_key: text,
+      __symmetria_stored_0: text,
+    }).search((row) => ({
+      [long]: {
+        meaning: lengths(
+          row.points as never,
+          row.__symmetria_key,
+          row.__symmetria_stored_0,
+        ),
+      },
+      constructor: { meaning: lengths(row.__symmetria_key) },
+      ["__proto__"]: { meaning: lengths(row.__symmetria_stored_0) },
+      __symmetria_key_: { meaning: lengths(row.__symmetria_key) },
+    }));
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ items }),
+      driver: postgres,
+      max: 1,
+      searchPath: ["public"],
+    });
+    try {
+      const { items } = fixture.database;
+      await items.insert({
+        points: 42,
+        __symmetria_key: "first",
+        __symmetria_stored_0: "second",
+      });
+      expect(await items.search.missing()).toBe(0);
+      await items
+        .byId(1)
+        .update({ __symmetria_key: "left", __symmetria_stored_0: "right" });
+      embedded.length = 0;
+      expect(await items.search.reindex({ batch: 1 })).toBe(4);
+      expect(embedded.flat()).toEqual([
+        "42\n\nleft\n\nright",
+        "left",
+        "right",
+        "left",
+      ]);
+      expect(await items.search.missing()).toBe(0);
+      expect(
+        await items.search({ [long]: [1, 2], where: { id: 1 } }),
+      ).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("reindex checks every source even beyond PostgreSQL's 100 argument limit", async () => {
+    const names = Array.from({ length: 101 }, (_, i) => `part${i}` as const);
+    const parts = Object.fromEntries(
+      names.map((name) => [name, text.nullable]),
+    ) as Record<(typeof names)[number], typeof text.nullable>;
+    const items = table(Object.assign({ id: int.auto }, parts)).search(
+      (row) => ({
+        about: { meaning: lengths(...names.map((name) => row[name]!)) },
+      }),
+    );
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ items }),
+      driver: postgres,
+      max: 1,
+      searchPath: ["public"],
+    });
+    try {
+      await fixture.driver.execute({
+        sql: "INSERT INTO items(part0,part100) VALUES ('one','last'), ('two','last')",
+        parameters: [],
+      });
+      const { items } = fixture.database;
+      embedded.length = 0;
+      during = async () => {
+        during = undefined;
+        await items.byId(1).update({ part100: "edited" });
+      };
+      expect(await items.search.reindex()).toBe(1);
+      expect(await items.search.reindex()).toBe(1);
+      expect(embedded).toEqual([
+        ["one\n\nlast", "two\n\nlast"],
+        ["one\n\nedited"],
+      ]);
+    } finally {
+      during = undefined;
+      await fixture.close();
+    }
+  });
+
   test("rows without text are never read; one UPDATE per batch", async () => {
     // Rows 4, 8 and 9 have no text: nothing to embed, so nothing to count.
     expect(await database.messages.search.missing()).toBe(6);
@@ -196,6 +302,105 @@ describe.skipIf(!withVector)("reindex() and missing() on PostgreSQL", () => {
     expect(await database.messages.search.reindex()).toBe(1);
     vectors = await stored("messages");
     expect(vectors["1"]).toBe(`[${"Title 0\n\nedited meanwhile".length},4]`);
+  });
+
+  test("a joined filter ranks and embeds each parent once and is checked again before UPDATE", async () => {
+    const pages = table({ id: int.auto, title: text, tags: many }).search(
+      (row) => ({
+        about: { meaning: lengths(row.title), words: fullText(row.title) },
+      }),
+    );
+    const tags = table({ id: int.auto, name: text, page: one(pages.tags) });
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ pages, tags }),
+      driver: postgres,
+      searchPath: ["public"],
+    });
+    const run = (sql: string) =>
+      fixture.driver.execute({ sql, parameters: [] });
+    try {
+      const { pages } = fixture.database;
+      await run(
+        `INSERT INTO pages(title, about) VALUES ('key', '[1,1]'), ('key abc', '[1,2]'), ('key def','[1,1]')`,
+      );
+      await run(
+        `INSERT INTO tags(page_id,name) VALUES (1,'a'), (1,'a'), (2,'a'), (3,'b')`,
+      );
+      type Options = NonNullable<Parameters<typeof pages.search.reindex>[0]>;
+      const where: Options["where"] = (row, { innerJoin }) =>
+        innerJoin(row.tags).name.is("a");
+      for (const about of [[1, 1], { text: "key", vector: [1, 1] }]) {
+        const result = await pages.search((row) => ({ id: row.id }), {
+          about,
+          where,
+          limit: 2,
+          candidates: 2,
+        });
+        expect(result).toEqual([{ id: 1 }, { id: 2 }]);
+      }
+      await run("UPDATE pages SET about = NULL");
+      expect(await pages.search.missing({ where })).toBe(2);
+      embedded.length = 0;
+      during = async () => {
+        during = undefined;
+        await run("UPDATE tags SET name = 'b' WHERE page_id = 1");
+      };
+      expect(await pages.search.reindex({ where })).toBe(1);
+      expect(embedded).toEqual([["key", "key abc"]]);
+      expect(await pages.search.missing({ where })).toBe(0);
+      expect(await pages.search.missing()).toBe(2);
+    } finally {
+      during = undefined;
+      await fixture.close();
+    }
+  });
+
+  test("a callback filter sees the current owner after waiting for a row lock", async () => {
+    const { id } = await database.messages
+      .insert({
+        owner: "before",
+        title: "unchanged",
+        about: null,
+      })
+      .returning("id");
+    try {
+      const result = await afterLockWait(
+        isolated.driver,
+        "UPDATE messages SET owner = 'after' WHERE owner = 'before'",
+        () =>
+          database.messages.search.reindex({
+            where: (message) => message.owner.is("before"),
+          }),
+      );
+      expect(result).toBe(0);
+      expect((await stored("messages"))[id]).toBeNull();
+    } finally {
+      await database.messages.byId(id).delete();
+    }
+  });
+
+  test("a row that leaves an object filter while the model answers is skipped", async () => {
+    const { id } = await database.messages
+      .insert({
+        owner: "before",
+        title: "unchanged",
+        about: null,
+      })
+      .returning("id");
+    const where = { owner: "before" };
+    during = async () => {
+      during = undefined;
+      where.owner = "after";
+      await database.messages.byId(id).update({ owner: "after" });
+    };
+    try {
+      expect(await database.messages.search.reindex({ where })).toBe(0);
+      expect((await stored("messages"))[id]).toBeNull();
+    } finally {
+      during = undefined;
+      await database.messages.byId(id).delete();
+    }
   });
 
   test("uuid and bigint keys, and a scope that bounds the work", async () => {
@@ -553,6 +758,168 @@ describe.skipIf(!withVector)(
       }
     });
 
+    test.skipIf(transactionPooling)(
+      "rounded float output cannot hide a concurrent change from reindex",
+      async () => {
+        const items = table({
+          id: int.auto,
+          ratio: real,
+          values: doublePrecision.array,
+        }).search((row) => ({
+          about: { meaning: lengths(row.ratio as never, row.values as never) },
+        }));
+        const fixture = await testDatabase({
+          url: databaseUrl!,
+          schema: schema({ items }),
+          driver: postgres,
+          max: 1,
+          searchPath: ["public"],
+        });
+        try {
+          const { items } = fixture.database;
+          await fixture.driver.execute({
+            sql: `INSERT INTO items(ratio,"values") SELECT 1.000001, ARRAY[1.000000000000001] FROM generate_series(1,3)`,
+            parameters: [],
+          });
+          await fixture.driver.execute({
+            sql: "SET extra_float_digits = -3",
+            parameters: [],
+          });
+          embedded.length = 0;
+          during = async () => {
+            during = undefined;
+            await items.byId(1).update({ ratio: 1.000002 });
+            await items.byId(2).update({ values: [1.000000000000002] });
+          };
+          expect(await items.search.reindex()).toBe(1);
+          expect(await items.search.missing()).toBe(2);
+          expect(await items.search.reindex()).toBe(2);
+          expect(embedded).toEqual([
+            Array(3).fill("1.000001\n\n[1.000000000000001]"),
+            [
+              "1.000002\n\n[1.000000000000001]",
+              "1.000001\n\n[1.000000000000002]",
+            ],
+          ]);
+        } finally {
+          during = undefined;
+          await fixture.close();
+        }
+      },
+    );
+
+    test.skipIf(transactionPooling)(
+      "the same date, timestamp and key survive a change of session during reindex",
+      async () => {
+        const items = table({
+          id: timestamptz.primaryKey,
+          day: date,
+          local: timestamp,
+          at: timestamptz,
+          dates: timestamptz.array,
+        }).search((row) => ({
+          about: {
+            meaning: lengths(
+              row.day,
+              row.local as never,
+              row.at as never,
+              row.dates as never,
+            ),
+          },
+        }));
+        const fixture = await testDatabase({
+          url: databaseUrl!,
+          schema: schema({ items }),
+          driver: postgres,
+          max: 1,
+          searchPath: ["public"],
+        });
+        const run = (sql: string) =>
+          fixture.driver.execute({ sql, parameters: [] });
+        try {
+          await run(
+            `INSERT INTO items SELECT '2023-07-09 09:10:11+00'::timestamptz + i * interval '1 microsecond', '2023-07-09', '2023-07-09 09:10:11', '2023-07-09 09:10:11+00', ARRAY['2023-07-09 09:10:11+00'::timestamptz] FROM generate_series(1,2) i`,
+          );
+          await run("SET DateStyle = 'SQL, DMY'");
+          await run("SET TimeZone = 'Asia/Shanghai'");
+          embedded.length = 0;
+          during = async () => {
+            await run(
+              embedded.length === 1
+                ? "SET TimeZone = 'Europe/Berlin'"
+                : "SET TimeZone = 'UTC'",
+            );
+          };
+          expect(
+            await fixture.database.items.search.reindex({ batch: 1 }),
+          ).toBe(2);
+          expect(embedded.flat()).toEqual(
+            Array(2).fill(
+              '2023-07-09\n\n2023-07-09T09:10:11.000Z\n\n2023-07-09T09:10:11.000Z\n\n["2023-07-09T09:10:11.000Z"]',
+            ),
+          );
+        } finally {
+          during = undefined;
+          await fixture.close();
+        }
+      },
+    );
+
+    test.skipIf(transactionPooling)(
+      "reindex keeps bytes, intervals and timestamp ranges stable and need not decode the key",
+      async () => {
+        const span = customType<string>("tstzrange", {
+          encode: (value) => value,
+          decode: String,
+        });
+        const items = table({
+          id: timestamptz.primaryKey,
+          bytes: bytea.array,
+          elapsed: interval,
+          span,
+        }).search((row) => ({
+          about: {
+            meaning: lengths(row.bytes as never, row.elapsed, row.span),
+          },
+        }));
+        const fixture = await testDatabase({
+          url: databaseUrl!,
+          schema: schema({ items }),
+          driver: postgres,
+          max: 1,
+          searchPath: ["public"],
+        });
+        const run = (sql: string) =>
+          fixture.driver.execute({ sql, parameters: [] });
+        try {
+          await run(
+            `INSERT INTO items SELECT id, ARRAY[decode('00ff','hex')], interval '-2 months 3 days 4.123456 seconds', tstzrange('2023-07-09 00:00+00', NULL) FROM unnest(ARRAY['-infinity'::timestamptz, 'infinity']) AS id`,
+          );
+          await run("SET TimeZone = 'Asia/Shanghai'");
+          await run("SET bytea_output = escape");
+          embedded.length = 0;
+          during = async () => {
+            during = undefined;
+            await run("SET TimeZone = 'UTC'");
+            await run("SET IntervalStyle = 'sql_standard'");
+            await run("SET bytea_output = hex");
+          };
+          expect(
+            await fixture.database.items.search.reindex({ batch: 1 }),
+          ).toBe(2);
+          expect(embedded.flat()).toEqual(
+            Array(2).fill(
+              '["\\\\x00ff"]\n\nP0Y-2M3DT0H0M4.123456S\n\n["2023-07-09T00:00:00+00",)',
+            ),
+          );
+          expect(await fixture.database.items.search.missing()).toBe(0);
+        } finally {
+          during = undefined;
+          await fixture.close();
+        }
+      },
+    );
+
     test("a customType read as text whose own type takes no collation: an enum type", async () => {
       const mood = customType<string>("reindex_mood", {
         base: "text",
@@ -682,6 +1049,6 @@ describe.skipIf(!withVector)(
         });
         await admin.close();
       }
-    });
+    }, 30_000);
   },
 );

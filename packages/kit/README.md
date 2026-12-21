@@ -35,8 +35,12 @@ bun add symmetria pg
 bun add -d symmetria-kit
 ```
 
-For the pgvector query fix in 4.2.1, update both packages together. Existing
-databases need no migration.
+In 4.2.2, if an embedding uses a foreign key with `onUpdate.cascade` or
+`setNull`, generate and apply a migration. Kit adds a trigger that clears the
+embedding when PostgreSQL changes the key. The migration preserves existing
+vectors. See
+[reindexing](https://github.com/nokturnal3301/symmetria/blob/main/docs/reference.md#reindex-missing-embeddings)
+for how to refresh stale values.
 
 Kit installs the **`symmetria`** command. Run it inside a package script, or
 prefix it with `npx --package symmetria-kit` in your terminal. With Bun, use

@@ -217,6 +217,25 @@ test("declarations are checked where they are written", () => {
   const base = () => table({ id: int.auto, title: text, about: text });
   const { model } = counting();
 
+  for (const name of ["where", "limit", "candidates"]) {
+    expect(() =>
+      base().search((row) => ({ [name]: { words: fullText(row.title) } })),
+    ).toThrow(`"${name}" is a search() option`);
+  }
+
+  expect(() =>
+    base().search((row) => ({
+      info: { words: fullText(row.title) },
+      infoWords: { meaning: model(row.title) },
+    })),
+  ).toThrow('search "infoWords" keeps its embedding');
+  expect(() =>
+    base().search((row) => ({
+      infoWords: { meaning: model(row.title) },
+      info: { words: fullText(row.title) },
+    })),
+  ).toThrow('search "info" keeps its document');
+
   expect(() =>
     base().search((row) => ({ about: { meaning: model(row.title) } })),
   ).toThrow(
@@ -357,6 +376,88 @@ test("insert and upsert ask the model once for the rows that need it", async () 
   ).toThrow("toSQL() cannot wait for embeddings");
 });
 
+test("deferred writes capture the row, vectors and conflict fields before waiting for a model", async () => {
+  const calls: CompiledQuery[] = [];
+  const input = {
+    slug: "key",
+    title: "first",
+    owner: "ada",
+    meta: { tags: ["a"] },
+    supplied: [7, 1],
+  };
+  const update: ("title" | "owner")[] = ["title"];
+  const model = embedder(2, async (texts) => {
+    input.meta.tags.push("b");
+    input.supplied[0] = 99;
+    update.push("owner");
+    return texts.map((value) => [value.length, 1]);
+  });
+  const docs = table({
+    id: int.auto,
+    slug: text.unique,
+    title: text,
+    owner: text,
+    meta: jsonb<{ tags: string[] }>(),
+  }).search((r) => ({
+    combined: { meaning: model(r.title, r.meta as never) },
+    supplied: { meaning: model(r.title) },
+  }));
+  const db = schema(
+    { docs },
+    {
+      executor: async (query) => {
+        calls.push(query);
+        return { rows: [], affectedRows: 1 };
+      },
+    },
+  );
+  const write = db.docs.upsert(input, { by: "slug", update });
+  const assignment = { owner: "grace" };
+  const chained = db.docs.insert(input).onConflict("slug").doUpdate(assignment);
+  assignment.owner = "later";
+  input.title = "another";
+  await write;
+  await write;
+  await chained;
+  expect(calls[0]).toEqual(calls[1]!);
+  for (const call of calls) {
+    expect(call.parameters).toContain("first");
+    expect(call.parameters).toContain('{"tags":["a"]}');
+    expect(call.parameters).toContain("[7,1]");
+    expect(call.parameters).toContain(
+      `[${'first\n\n{"tags":["a"]}'.length},1]`,
+    );
+  }
+  expect(calls[0]!.sql).not.toContain('"owner" = "excluded"."owner"');
+  expect(calls[2]!.parameters).toContain("grace");
+});
+
+test("a search keeps its filter and question when the caller and model reuse their arrays", async () => {
+  const where = { owner: "ada" };
+  const vector = [1, 2];
+  const scratch = [3, 4];
+  const model = embedder(2, async () => {
+    vector[0] = 7;
+    where.owner = "grace";
+    return [scratch];
+  });
+  const docs = table({ id: int.auto, owner: text, title: text }).search(
+    (r) => ({
+      one: { meaning: model(r.title) },
+      two: { meaning: model(r.title) },
+    }),
+  );
+  const db = schema({ docs });
+  const search = db.docs.search({ one: { vector }, two: "question", where });
+  const first = await search.toSQL();
+  scratch[0] = 9;
+  expect((await search.toSQL()).parameters).toEqual(first.parameters);
+  expect(first.parameters).toContain("ada");
+  expect(first.parameters).not.toContain("grace");
+  expect(first.parameters).toContain("[1,2]");
+  expect(first.parameters).toContain("[3,4]");
+});
+
 test("a model that fails rejects the insert before anything is sent", async () => {
   const failing = embedder(2, async () => {
     throw new Error("model is down");
@@ -456,18 +557,32 @@ test("search() ranks by words and meaning in one statement", async () => {
       'FROM "chunks" AS "chunks"',
       'WHERE "chunks"."owner" = $1 AND "chunks"."about" IS NOT NULL',
       "LIMIT 10001),",
-      '"search_about_meaning_exact" AS (SELECT "chunks"."id" AS "id", ROW_NUMBER() OVER (ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector))) + 0 ASC, "chunks"."id" ASC) AS "position", (("chunks"."about" <=> (SELECT $2::text::vector))) + 0 AS "rank"',
+      '"search_about_meaning_exact" AS (SELECT "neighbors"."id" AS "id", ROW_NUMBER() OVER (ORDER BY "neighbors"."rank" ASC, "neighbors"."id" ASC) AS "position"',
+      'FROM (SELECT "chunks"."id" AS "id", (("chunks"."about" <=> (SELECT $2::text::vector)) + 0) AS "rank"',
       'FROM "chunks" AS "chunks"',
       'WHERE (SELECT COUNT(*) AS "matches"',
       'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") <= $3 AND "chunks"."owner" = $4 AND "chunks"."about" IS NOT NULL',
-      'ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector))) + 0 ASC, "chunks"."id" ASC',
-      "LIMIT 40),",
-      '"search_about_meaning" AS (SELECT "chunks"."id" AS "id", ROW_NUMBER() OVER (ORDER BY ("chunks"."about" <=> (SELECT $5::text::vector)) ASC) AS "position", ("chunks"."about" <=> (SELECT $5::text::vector)) AS "rank"',
+      'ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector)) + 0) ASC, "chunks"."id" ASC',
+      'LIMIT 40) AS "neighbors"',
+      `WHERE ("neighbors"."rank" < 'NaN'::float8) = (TRUE)),`,
+      '"search_about_meaning" AS (SELECT "neighbors"."id" AS "id", ROW_NUMBER() OVER (ORDER BY ("neighbors"."rank" + 0) ASC, "neighbors"."id" ASC) AS "position"',
+      'FROM (SELECT "id", "rank"',
+      'FROM (WITH "__symmetria_prefix" AS MATERIALIZED (SELECT "chunks"."id" AS "id", ("chunks"."about" <=> (SELECT $5::text::vector)) AS "rank"',
       'FROM "chunks" AS "chunks"',
       `WHERE (SELECT CASE WHEN current_setting('hnsw.iterative_scan', true) IS NULL THEN '' ELSE set_config('hnsw.iterative_scan', 'strict_order', true) END || CASE WHEN current_setting('hnsw.max_scan_tuples', true) IS NULL THEN '' ELSE set_config('hnsw.max_scan_tuples', '2147483647', true) END || CASE WHEN current_setting('hnsw.scan_mem_multiplier', true) IS NULL THEN '' ELSE set_config('hnsw.scan_mem_multiplier', '1000', true) END) IS NOT NULL AND (SELECT COUNT(*) AS "matches"`,
       'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") > $6 AND "chunks"."owner" = $7 AND "chunks"."about" IS NOT NULL',
       'ORDER BY ("chunks"."about" <=> (SELECT $5::text::vector)) ASC',
-      "LIMIT 40),",
+      "LIMIT 40)",
+      `SELECT * FROM "__symmetria_prefix" WHERE (SELECT count(*) FROM "__symmetria_prefix" WHERE "rank" < 'NaN'::float8) = 40`,
+      'UNION ALL (SELECT "chunks"."id" AS "id", ("chunks"."about" <=> (SELECT $5::text::vector)) AS "rank"',
+      'FROM "chunks" AS "chunks"',
+      'WHERE (SELECT COUNT(*) AS "matches"',
+      'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") > $6 AND "chunks"."owner" = $7 AND "chunks"."about" IS NOT NULL',
+      'ORDER BY ("chunks"."about" <=> (SELECT $5::text::vector)) + 0 ASC',
+      `LIMIT CASE WHEN (SELECT count(*) FROM "__symmetria_prefix" WHERE "rank" < 'NaN'::float8) = 40 THEN 0 ELSE 40 END`,
+      ')) AS "__symmetria_nearest"',
+      'ORDER BY "rank" + 0 ASC) AS "neighbors"',
+      `WHERE (("neighbors"."rank" + 0) < 'NaN'::float8) = (TRUE)),`,
       '"search_fused" AS (SELECT coalesce("search_about_meaning_exact"."id", "search_about_meaning"."id") AS "id", (coalesce(1.0 / (60 + "search_about_meaning_exact"."position"), 0)) + (coalesce(1.0 / (60 + "search_about_meaning"."position"), 0)) AS "score"',
       'FROM "search_about_meaning_exact" AS "search_about_meaning_exact"',
       'FULL JOIN "search_about_meaning" AS "search_about_meaning" ON ("search_about_meaning_exact"."id" = "search_about_meaning"."id")),',
@@ -521,7 +636,10 @@ test("one way of searching needs no fusion", async () => {
   expect(byVector.sql).toContain(
     'ORDER BY "search_about_meaning"."position" ASC',
   );
-  expect(byVector.sql).toContain("LIMIT 5)\n");
+  expect(byVector.sql).toContain(
+    'LIMIT 5)\nSELECT * FROM "__symmetria_prefix"',
+  );
+  expect(byVector.sql).toContain("THEN 0 ELSE 5 END");
   // Whole rows, without the embedding.
   expect(byVector.sql).toContain(
     'SELECT "chunks"."id" AS "id", "chunks"."note_id" AS "noteId", "chunks"."owner" AS "owner", "chunks"."title" AS "title", "chunks"."content" AS "content"\n',
@@ -625,7 +743,7 @@ test("a filtered search by meaning ranks few rows exactly and many through the i
   );
   // `+ 0` is an ordering the vector index cannot produce.
   expect(filtered.sql).toContain(
-    'ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector))) + 0 ASC, "chunks"."id" ASC',
+    'ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector)) + 0) ASC, "chunks"."id" ASC',
   );
   expect(filtered.sql).toContain(
     'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") <= $3 AND',
@@ -682,6 +800,28 @@ test("an empty question and a vector of the wrong size never reach PostgreSQL", 
     .toSQL();
 
   expect(zero.parameters).toContain("' database'");
+});
+
+test("a bad vector is refused before asking the other search's model", async () => {
+  const { model, asked } = counting();
+  const docs = table({ id: int.auto, title: text }).search((row) => ({
+    topic: { meaning: model(row.title) },
+    related: { meaning: model(row.title).half },
+  }));
+  const db = schema({ docs }, { executor: async () => [] });
+  for (const related of [
+    [NaN, 1],
+    new Array<number>(2),
+    [65520, 1],
+    [0, 0],
+    [2 ** -25, 0],
+  ]) {
+    await expect(
+      db.docs.search({ topic: "hello", related }).execute(),
+    ).rejects.toThrow("nonzero vector");
+  }
+  expect(asked).toEqual([]);
+  expect(await db.docs.search({ related: [2 ** -24, 0] })).toEqual([]);
 });
 
 test("a model that fails at search time leaves the words, and says so", async () => {
@@ -798,7 +938,7 @@ test("reindex() embeds the rows that have no embedding, a batch at a time", asyn
 
   expect(updates).toHaveLength(2);
   expect(updates[0]!.sql).toBe(
-    `UPDATE "chunks" AS "chunks" SET "about" = (($1::text::jsonb) ->> ("chunks"."id")::text)::vector(2)\nWHERE ("chunks"."id" IN ($2, $3) AND "chunks"."about" IS NULL AND (jsonb_build_array(concat("chunks"."title"), concat("chunks"."content")) = (($4::text::jsonb) -> ("chunks"."id")::text)) = (TRUE))`,
+    `UPDATE "chunks" AS "chunks" SET "about" = (($1::text::jsonb) ->> ("chunks"."id")::text)::vector(2)\nWHERE ("chunks"."id" IN ($2, $3) AND "chunks"."about" IS NULL AND (to_jsonb(ARRAY[concat("chunks"."title"), concat("chunks"."content")]) = (($4::text::jsonb) -> ("chunks"."id")::text)) = (TRUE))`,
   );
   expect(updates[0]!.parameters).toEqual([
     JSON.stringify({ 1: "[6,1]", 2: "[1,1]" }),
@@ -856,6 +996,67 @@ test("a model that answers NaN fails like a model that is down", async () => {
     "symmetria: broken returned a number that is not finite for a text",
   );
   expect(calls).toHaveLength(0);
+});
+
+test("a supplied vector and a model answer bind exactly the components that passed validation", async () => {
+  const components = () => {
+    let reads = 0;
+    return Object.defineProperty([0, 1], 0, {
+      get: () => (++reads === 1 ? 2 : Number.NaN),
+    });
+  };
+  const model = embedder(2, async () => [components()]);
+  const { database, last } = recording(tables(model));
+  await database.chunks.insert({
+    noteId: 1,
+    owner: "u",
+    title: "t",
+    content: "c",
+    about: components(),
+  });
+  expect(last().parameters).toContain("[2,1]");
+  const query = database.chunks.search({ about: "question" });
+  expect((await query.toSQL()).parameters).toContain("[2,1]");
+});
+
+test("malformed model results fall back to words and can be retried", async () => {
+  for (const answer of [
+    [new Array<number>(2)],
+    [[1e90, 1]],
+    [[0, 0]],
+    [[1e-70, 0]],
+    [[1e-30, 0]],
+    [[1e30, 0]],
+    [[1.4e19, 1.4e19]],
+    { 0: [1, 2], length: 1 } as never,
+    [new Float32Array([1, 2])] as never,
+    [
+      [1, 2],
+      [3, 4],
+    ],
+  ]) {
+    let attempts = 0;
+    const model = embedder(2, async () =>
+      ++attempts === 1 ? answer : [[1, 0]],
+    );
+    const { database, last } = recording(tables(model), [{ id: 1 }]);
+    const query = database.chunks.search({ about: "keys" });
+    expect((await query).partial?.search).toBe("about");
+    expect(last().sql).not.toContain("search_about_meaning");
+    expect((await query).partial).toBeUndefined();
+    expect(last().sql).toContain("search_about_meaning");
+  }
+  const model = embedder(2, async () => [[65520, 1]]);
+  const docs = table({ id: int.auto, title: text }).search((row) => ({
+    about: { words: fullText(row.title), meaning: model(row.title).half },
+  }));
+  const db = schema({ docs }, { executor: async () => [] });
+  expect((await db.docs.search({ about: "keys" })).partial?.search).toBe(
+    "about",
+  );
+  await expect(db.docs.insert({ title: "keys" }).execute()).rejects.toThrow(
+    "out of range",
+  );
 });
 
 test("an insert may leave an embedding undefined, under exactOptionalPropertyTypes", () => {
@@ -1266,8 +1467,9 @@ test("a meaning over a timestamp, a custom type or its own key reads each as an 
   );
   // Each is read through its codec, as a query reads it, and as stored, to
   // see that it did not change while the model was asked.
+  expect(calls[0]!.sql).toContain(`to_json("pages"."at" AT TIME ZONE 'UTC')`);
   expect(calls[0]!.sql).toContain(
-    `SELECT "pages"."id" AS "id", "pages"."title" AS "title", "pages"."at" AS "at", "pages"."path" AS "path", ("pages"."id")::text AS "__symmetria_key", concat("pages"."at") AS "__symmetria_stored_1", concat("pages"."path") AS "__symmetria_stored_2", concat("pages"."id") AS "__symmetria_stored_3"`,
+    `AS "__symmetria_stored_1", concat("pages"."path") AS "__symmetria_stored_2", concat("pages"."id") AS "__symmetria_stored_3"`,
   );
   // The model gets the text an insert of those values gets.
   expect(asked.map((entry) => entry.texts)).toEqual([
@@ -1275,8 +1477,9 @@ test("a meaning over a timestamp, a custom type or its own key reads each as an 
   ]);
   const update = calls.find((call) => call.sql.startsWith("UPDATE"))!;
 
+  expect(update.sql).toContain(`to_json("pages"."at" AT TIME ZONE 'UTC')`);
   expect(update.sql).toContain(
-    `"pages"."id" IN ($2) AND "pages"."about" IS NULL AND (jsonb_build_array(concat("pages"."title"), concat("pages"."at"), concat("pages"."path"), concat("pages"."id")) = (($3::text::jsonb) -> ("pages"."id")::text)) = (TRUE)`,
+    `concat("pages"."path"), concat("pages"."id")]) = (($3::text::jsonb) -> ("pages"."id")::text)) = (TRUE)`,
   );
   expect(update.parameters).toEqual([
     JSON.stringify({ 7: "[46,1]" }),

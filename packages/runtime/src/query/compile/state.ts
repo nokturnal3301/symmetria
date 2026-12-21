@@ -62,6 +62,12 @@ export type Compilation = {
   expressionCaches: Map<Bindings, ExpressionCache> | undefined;
   /** The distance whose nearest-neighbour scan this SELECT widens. */
   nearestOrders?: Map<Bindings, ValueNode>;
+  /** GROUP BY and DISTINCT can sort by distance even without an ORDER BY. */
+  groupedDistances?: Set<Bindings>;
+  /** A lock or caller-written SQL could have side effects on a second scan. */
+  singleScan?: Set<SelectPlan>;
+  /** Plain columns carried through derived tables for a validated JSON result. */
+  outputSources?: ReadonlyMap<SelectPlan | CommonTableExpression, SelectPlan>;
   aggregateReferences: Map<Bindings, Map<ValueNode, string>> | undefined;
   /** Recursion seam: values and predicates render subqueries through it. */
   readonly selectSql: (

@@ -17,6 +17,7 @@ import {
   many,
   customType,
   createDatabase,
+  prepare,
   jsonb,
   coalesce,
   type Decimal,
@@ -47,6 +48,188 @@ const preferences = table({
 const model = schema({ owners, samples, preferences });
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
+test.skipIf(!databaseUrl)(
+  "validated documents keep JSON null distinct from missing values",
+  async () => {
+    const document = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (input: unknown) => ({
+          value: typeof input === "string" ? `"${input}"` : String(input),
+        }),
+        types: undefined as unknown as {
+          input: unknown;
+          output: string | null;
+        },
+      },
+    };
+    const isolated = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({
+        notes: {
+          id: int,
+          doc: jsonb(document),
+          draft: jsonb(document).nullable,
+          items: jsonb(document).array,
+        },
+      }),
+      prefix: "symmetria_json_null",
+    });
+    const db = isolated.database;
+    try {
+      const shape = db.notes.shape((r) => ({
+        doc: r.doc,
+        draft: r.draft,
+        first: r.items.path(0),
+        missing: r.items.path(1),
+      }));
+      const expected = {
+        doc: "null",
+        draft: null,
+        first: "null",
+        missing: null,
+      };
+      expect(
+        await db.notes
+          .insert({ id: 1, doc: null, draft: null, items: [null] })
+          .returning(shape),
+      ).toEqual(expected);
+      expect(await db.notes(shape).one()).toEqual(expected);
+      expect(
+        await db
+          .notes(shape)
+          .cte("kept")((r) => ({ ...r }))
+          .one(),
+      ).toEqual(expected);
+      expect(await db.$batch((db) => [db.notes(shape).one()])).toEqual([
+        expected,
+      ]);
+      // Older writes can have a SQL NULL element alongside a JSON null.
+      // Reading the whole array must agree with reading the two positions.
+      await isolated.driver.execute({
+        sql: `UPDATE notes SET items = ARRAY['null'::jsonb, NULL, '"null"'::jsonb]`,
+        parameters: [],
+      });
+      const values = db.notes.shape((r) => ({
+        items: r.items,
+        first: r.items.path(0),
+        second: r.items.path(1),
+      }));
+      const mixed = {
+        items: ["null", null, '"null"'],
+        first: "null",
+        second: null,
+      };
+      expect(await db.notes(values).one()).toEqual(mixed);
+      expect(await db.$batch((b) => [b.notes(values).one()])).toEqual([mixed]);
+      expect(await db.notes(values, { distinct: true }).one()).toEqual(mixed);
+      const boxed = db.notes.shape((r) => ({
+        id: r.id,
+        __symmetria_json_3: r.id,
+        box: {
+          doc: r.doc,
+          draft: r.draft,
+          items: r.items,
+          first: r.items.path(0),
+          second: r.items.path(1),
+        },
+      }));
+      const boxes = db.notes(boxed);
+      const nested = { doc: "null", draft: null, ...mixed };
+      for (const source of [
+        boxes.as("carried"),
+        boxes.cte("carried", { materialized: true }),
+      ]) {
+        expect(
+          await source((r) => ({
+            box: r.box,
+            first: r.box.path("items", 0),
+            second: r.box.path("items", 1),
+            missing: r.box.path("items", 3),
+            alias: r.__symmetria_json_3,
+            raw: sql.of(jsonb<unknown>())`${r.box}`,
+          })).one(),
+        ).toEqual({
+          box: nested,
+          first: "null",
+          second: null,
+          missing: null,
+          alias: 1,
+          raw: {
+            doc: null,
+            draft: null,
+            items: [null, null, "null"],
+            first: null,
+            second: null,
+          },
+        });
+      }
+      expect(
+        await db
+          .notes((r, { leftJoin }) => {
+            const other = leftJoin(boxes.cte("absent"), (s) =>
+              s.id.is(r.id.plus(1)),
+            );
+            return { box: other.box };
+          })
+          .one(),
+      ).toEqual({ box: null });
+      expect((await boxes.one()).box).toEqual(nested);
+      expect((await db.notes(boxed, { distinct: true }).one()).box).toEqual(
+        nested,
+      );
+      expect(
+        (await db.notes(boxed, { groupBy: (r) => [r.id] }).one()).box,
+      ).toEqual(nested);
+      const update = prepare({ doc: jsonb(document) }, (p) =>
+        db.notes
+          .byId(1)
+          .update({ doc: p.doc, draft: p.doc })
+          .returning("doc", "draft"),
+      );
+      let calls = 0;
+      expect(await update({ doc: { toJSON: () => String(++calls) } })).toEqual([
+        { doc: '"1"', draft: '"1"' },
+      ]);
+      expect(calls).toBe(1);
+      // DISTINCT and its ORDER BY still compare the original jsonb values.
+      await isolated.driver.execute({
+        sql: `INSERT INTO notes (id, doc, items) VALUES (2, '1.00', '{}'), (3, '1', '{}'), (4, 'null', '{}')`,
+        parameters: [],
+      });
+      expect(
+        await db.notes((r) => ({ doc: r.doc }), {
+          distinct: true,
+          orderBy: (r) => r.doc.asc,
+        }),
+      ).toEqual([{ doc: "null" }, { doc: '"1"' }, { doc: "1" }]);
+      const unique = db.notes((r) => ({ box: { doc: r.doc } }), {
+        distinct: true,
+      });
+      expect(await unique.count()).toBe(3);
+      expect(await unique).toHaveLength(3);
+      await isolated.driver.execute({
+        sql: `UPDATE notes SET draft = 'null' WHERE id = 4`,
+        parameters: [],
+      });
+      const drafts = db.notes((r) => ({ box: { draft: r.draft } }), {
+        distinct: true,
+      });
+      expect(await drafts.count()).toBe(3);
+      expect(await drafts).toEqual(
+        expect.arrayContaining([
+          { box: { draft: null } },
+          { box: { draft: "null" } },
+          { box: { draft: '"1"' } },
+        ]),
+      );
+    } finally {
+      await isolated.close();
+    }
+  },
+);
+
 describe.skipIf(!databaseUrl)("first-class column types on PostgreSQL", () => {
   let isolated: Awaited<ReturnType<typeof testDatabase<typeof model>>>;
   let database: typeof isolated.database;
@@ -554,5 +737,19 @@ describe.skipIf(!databaseUrl)("arrays of jsonb(schema)", () => {
         where: (log) => log.history.path(1).is(second),
       }),
     ).toEqual([{ id: 1 }]);
+    await expect(
+      database.logs
+        .byId(1)
+        .update({ history: [null as never] })
+        .execute(),
+    ).rejects.toThrow("not a stored event");
+    await isolated.driver.execute({
+      sql: `UPDATE logs SET history = ARRAY['null'::jsonb] WHERE id = 1`,
+      parameters: [],
+    });
+    await expect(database.logs.get(1)).rejects.toThrow("not a stored event");
+    await expect(
+      database.logs((r) => ({ item: r.history.path(0) })).one(),
+    ).rejects.toThrow("not a stored event");
   });
 });

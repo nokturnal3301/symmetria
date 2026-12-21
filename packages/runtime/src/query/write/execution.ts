@@ -3,10 +3,10 @@ import {
   type TableBinding,
   type QueryExecutor,
   type MutationPlan,
-  type CompiledQuery,
   normalizeResult,
 } from "../plan/types";
 import { type MutationOptions } from "./types";
+import type { MutationBinding } from "../select/prepared";
 import { compilePlan, executeCompiled, executePlan } from "../compile";
 import { duplicateKeyError, duplicateKeyProbe } from "./conflict-keys";
 import { freeze } from "../plan/freeze";
@@ -44,15 +44,15 @@ export const createExecution = (
 
   const executeChunked = async (
     state: MutationPlan,
-    compile?: (plan: MutationPlan) => CompiledQuery,
+    binding?: MutationBinding,
   ) => {
     const limit = PARAMETER_LIMIT;
-    const compiled = compile ?? compilePlan;
+    const compiled = binding?.compile ?? compilePlan;
     let chunks = chunkPlans.get(state);
 
     const run = (plan: MutationPlan, execute: QueryExecutor | undefined) => {
-      const result = compile
-        ? executeCompiled(plan, compile(plan), execute)
+      const result = binding
+        ? executeCompiled(plan, binding.compile(plan), execute)
         : executePlan(plan, execute);
       const upsert = plan.conflict?.action === "update" && plan.conflict;
 
@@ -122,7 +122,11 @@ export const createExecution = (
       // as their type does (inet, interval, jsonb …) are compared by
       // PostgreSQL first, in the same transaction.
       if (state.conflict?.action === "update") {
-        const probe = duplicateKeyProbe(state.conflict.columns, state.values);
+        const probe = duplicateKeyProbe(
+          state.conflict.columns,
+          state.values,
+          binding?.bound,
+        );
         const execute = atomicExecutor ?? executor;
 
         if (

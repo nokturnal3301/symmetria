@@ -6,12 +6,15 @@ import {
   sharedAggregates,
   type SharedAggregates,
 } from "../expressions/aggregates";
-import type { ValueNode } from "../expressions";
+import type { PredicateDescription, ValueNode } from "../expressions";
 import {
   byDistance,
+  distanceMetric,
   exactDistanceOrder,
+  isDistance,
   projectedNode,
 } from "../plan/distance";
+import { containsNode } from "../plan/traverse";
 import { sameExpression } from "../plan/equivalence";
 import {
   containsBinding,
@@ -27,21 +30,9 @@ import {
   type Bindings,
   type Compilation,
 } from "./state";
-import {
-  jsonPrecisionSql,
-  orderingSql,
-  projectionSql,
-  valueSql,
-} from "./values";
+import { outputSql, orderingSql, projectionSql, valueSql } from "./values";
 import { predicateSql } from "./predicates";
-
-/**
- * The primary-key subqueries that relation paths in an UPDATE or DELETE
- * filter move into (`WHERE "posts"."id" IN (SELECT "posts"."id" FROM
- * "posts" AS "posts" JOIN …)`): their root is the written table's binding,
- * and every column of it there means the subquery's row.
- */
-export const writeKeySubqueries = new WeakSet<SelectPlan>();
+import { terminalJson } from "./output";
 
 export const tableSql = (
   compilation: Compilation,
@@ -57,7 +48,8 @@ export const tableSql = (
     );
   }
 
-  return `${binding.derived ? `(${selectSql(compilation, binding.derived, ancestors)})` : quoteIdentifier(binding.cteReference?.name ?? binding.table.sqlName)} AS ${aliasSql(compilation, binding)}`;
+  const source = binding.derived;
+  return `${source ? `(${selectSql(compilation, compilation.outputSources?.get(source) ?? source, ancestors)})` : quoteIdentifier(binding.cteReference?.name ?? binding.table.sqlName)} AS ${aliasSql(compilation, binding)}`;
 };
 
 export const selectSql = (
@@ -99,17 +91,6 @@ export const selectSql = (
       ...query.joins.map((join) => join.binding),
     ]) {
       if (containsBinding(outerBindings, binding)) {
-        // A write's primary-key subquery reads the written table under its
-        // own name. Any other subquery on the written row's binding would
-        // rename the written row's columns along with its own.
-        if (
-          compilation.plan.kind !== "select" &&
-          binding === compilation.plan.root &&
-          writeKeySubqueries.has(query)
-        ) {
-          continue;
-        }
-
         throw new Error(
           "symmetria: nested queries require a distinct source occurrence",
         );
@@ -156,20 +137,7 @@ export const selectSql = (
  * pgvector's limit of 1000 × work_mem). `set_config(…, true)` lasts for the
  * transaction, which outside `$transaction()` is this one statement.
  */
-const nearestScanSql = (
-  query: SelectPlan,
-  relaxed: boolean,
-): string | undefined => {
-  const first = query.ordering[0];
-
-  if (
-    query.limit === undefined ||
-    first?.direction !== "ASC" ||
-    !byDistance(first)
-  ) {
-    return undefined;
-  }
-
+const nearestScanSql = (query: SelectPlan, relaxed: boolean): string => {
   const rows =
     typeof query.limit === "number"
       ? query.limit + (typeof query.offset === "number" ? query.offset : 0)
@@ -196,32 +164,90 @@ const nearestScanSql = (
   ].join(" || ")}) IS NOT NULL`;
 };
 
+/** Neither pgvector index stores NULL. A nearest scan of a nullable
+ * column needs a filter excluding those rows, as table.search() supplies. */
+const includesNullVectors = (
+  compilation: Compilation,
+  query: SelectPlan,
+  value = query.ordering[0]!.expression.node,
+): boolean => {
+  const column = value.kind === "binary" ? value.left : value;
+  if (column.kind !== "column") {
+    return false;
+  }
+  const { binding, column: field } = column.description;
+  const outer = query.joins.some(
+    (join) =>
+      join.kind === "FULL" ||
+      (join.binding === binding ? join.kind === "LEFT" : join.kind === "RIGHT"),
+  );
+  if (field.notNull && !outer) {
+    return false;
+  }
+  const excludesNull = (predicate: PredicateDescription): boolean => {
+    if (predicate.kind === "scope") {
+      return excludesNull(
+        compilation.scopeValues?.get(predicate) ?? predicate.predicate,
+      );
+    }
+    if (predicate.kind === "group") {
+      return predicate.operator === "AND"
+        ? predicate.predicates.some(excludesNull)
+        : predicate.predicates.every(excludesNull);
+    }
+    return (
+      predicate.kind === "nullCheck" &&
+      predicate.negated &&
+      sameExpression(predicate.value, column)
+    );
+  };
+  if (query.predicates.some(excludesNull)) {
+    return false;
+  }
+
+  // A derived table can already have filtered its input. Check predicates
+  // against each occurrence before following its projection to the next one.
+  const source = binding.derived ?? binding.cte?.query;
+  const projected = binding.projection?.[field.name];
+  return (
+    outer ||
+    !source ||
+    !projected ||
+    !!binding.cte?.recursive ||
+    includesNullVectors(compilation, source, projected.node)
+  );
+};
+
 /**
- * Whether the schema declares an IVFFlat index on the column the query takes
- * its nearest rows by. Such an index reads the lists nearest to the question
- * and stops, so a filter can leave it short of rows; it can read on (pgvector
- * 0.8), but then returns rows only roughly in order. The statement lets it,
- * and sorts the rows it returned once more, exactly.
+ * IVFFlat reading past its nearest lists returns rows only roughly in
+ * order. Cosine indexes skip zeros, and even an exhaustive HNSW scan can
+ * run out of reachable neighbours, particularly with many equal vectors.
  */
-const ordersThroughIvfflat = (query: SelectPlan): boolean => {
+const distanceIndexes = (query: SelectPlan) => {
   const first = query.ordering[0]?.expression.node;
   const node = first && projectedNode(first);
-  const column = node?.kind === "binary" ? projectedNode(node.left) : undefined;
-
-  // A row lock stays on the inner statement, which may lock rows in a
-  // subquery; the outer one only sorts them again.
-  return (
-    column?.kind === "column" &&
-    !query.distinct &&
-    !query.grouping.length &&
-    (column.description.binding.table.indexes ?? []).some(
-      (definition) =>
-        definition.method === "ivfflat" &&
-        definition.keys[0]?.startsWith(
-          quoteIdentifier(column.description.column.sqlName),
-        ),
-    )
+  if (node?.kind !== "binary") {
+    return;
+  }
+  const column = projectedNode(node.left);
+  if (column.kind !== "column") {
+    return;
+  }
+  const { binding, column: field } = column.description;
+  const metric = distanceMetric(node);
+  const indexes = (binding.table.indexes ?? []).filter(
+    (index) =>
+      index.keys[0]?.startsWith(quoteIdentifier(field.sqlName)) &&
+      index.opclasses?.[0]?.endsWith(`_${metric}_ops`),
   );
+  return {
+    ivfflat: indexes.some((index) => index.method === "ivfflat"),
+    retry: indexes.some(
+      (index) =>
+        index.method === "hnsw" ||
+        (index.method === "ivfflat" && metric === "cosine"),
+    ),
+  };
 };
 
 const carriedLists = new WeakMap<TableBinding["table"], Map<string, string>>();
@@ -262,8 +288,46 @@ const renderSelect = (
   jsonValues: boolean,
   jsonOutput: boolean,
 ): string => {
+  // A key fixed by WHERE can disappear from the physical order, promoting a
+  // later distance to an unwidened index scan. Only a leading distance can
+  // use our nearest-N path. IVFFlat's relaxed scan is out of order until the
+  // outer sort, too late for a window that already assigned positions.
+  const groupedDistances =
+    !compilation.shapeOnly &&
+    (plan.grouping.some(({ node }) => isDistance(node)) ||
+      (plan.distinct && plan.selection.some(({ node }) => isDistance(node))));
+  const nearestOrder =
+    !compilation.shapeOnly &&
+    !plan.distinct &&
+    !plan.grouping.length &&
+    plan.limit !== undefined &&
+    plan.ordering[0]?.direction === "ASC" &&
+    byDistance(plan.ordering[0]) &&
+    !includesNullVectors(compilation, plan);
+  const indexes = nearestOrder ? distanceIndexes(plan) : undefined;
+  const ivfflat = !!indexes?.ivfflat;
+  const retry = !!indexes?.retry;
+  // A window (including one hidden in sql``) may need rows the index
+  // never returns. Its own ORDER BY must stay exact on a retry, too.
+  const needsFullInput = (part: ValueNode) =>
+    (part.kind === "raw" && !part.composed && !part.ranking) ||
+    (part.kind === "window" &&
+      (ivfflat ||
+        retry ||
+        part.expression.kind !== "raw" ||
+        !part.expression.ranking));
+  const useIndex =
+    nearestOrder &&
+    !(
+      retry &&
+      (compilation.singleScan?.has(plan) || paginatesRootFirst(plan))
+    ) &&
+    !plan.selection.some(({ node }) => containsNode(node, needsFullInput)) &&
+    !plan.ordering.some(({ expression }) =>
+      containsNode(expression.node, needsFullInput),
+    );
   const query =
-    !compilation.shapeOnly && plan.limit === undefined
+    !compilation.shapeOnly && !groupedDistances && !useIndex
       ? exactDistanceOrder(plan)
       : plan;
 
@@ -287,11 +351,12 @@ const renderSelect = (
   // JSON: numeric 1.0 and 1.00 are equal, their texts are not. Keep the old
   // unordered shape for cursor fingerprints.
   if (
-    jsonValues &&
+    (jsonValues || jsonOutput) &&
     query.distinct &&
     (query.ordering.length || !compilation.shapeOnly) &&
     query.selection.some(
-      (expression) => jsonPrecisionSql(compilation, expression, "") !== "",
+      (expression) =>
+        outputSql(compilation, expression, "", jsonValues, jsonOutput) !== "",
     )
   ) {
     const fields = query.ordering.map((ordering) =>
@@ -314,7 +379,7 @@ const renderSelect = (
         `SELECT ${query.selection
           .map(
             (expression) =>
-              `${jsonPrecisionSql(compilation, expression, field(expression.outputName))} AS ${quoteIdentifier(keyAlias(expression.outputName))}`,
+              `${outputSql(compilation, expression, field(expression.outputName), jsonValues, jsonOutput)} AS ${quoteIdentifier(keyAlias(expression.outputName))}`,
           )
           .join(", ")}`,
         `FROM (${renderSelect(compilation, query, outerBindings, false, false)}) AS "__symmetria_distinct"`,
@@ -340,7 +405,7 @@ const renderSelect = (
         ),
     );
 
-  if (repeatsText || ordersBySelected) {
+  if (repeatsText || ordersBySelected || (useIndex && (ivfflat || retry))) {
     (compilation.expressionCaches ??= new Map()).set(bindings, []);
   }
 
@@ -393,21 +458,16 @@ const renderSelect = (
     );
   }
 
-  const terminalJSON =
-    jsonOutput &&
-    !query.distinct &&
-    !query.grouping.length &&
-    !query.having.length &&
-    !query.ordering.some(
-      (ordering) =>
-        ordering.expression.node.kind === "jsonRows" ||
-        ordering.expression.node.kind === "jsonObject",
-    );
+  const terminalJSON = jsonOutput && terminalJson(query);
 
-  const relaxed = !compilation.shapeOnly && ordersThroughIvfflat(query);
-  const nearest = compilation.shapeOnly
-    ? undefined
-    : nearestScanSql(query, relaxed);
+  if (groupedDistances) {
+    (compilation.groupedDistances ??= new Set()).add(bindings);
+  } else {
+    compilation.groupedDistances?.delete(bindings);
+  }
+
+  const relaxed = ivfflat && useIndex;
+  const nearest = useIndex ? nearestScanSql(query, relaxed) : undefined;
 
   if (nearest) {
     (compilation.nearestOrders ??= new Map()).set(
@@ -418,7 +478,7 @@ const renderSelect = (
     compilation.nearestOrders?.delete(bindings);
   }
 
-  const projection = `SELECT ${query.distinct ? "DISTINCT " : ""}${projectionSql(compilation, query.selection, bindings, jsonValues, terminalJSON)}`;
+  const projection = `SELECT ${query.distinct ? "DISTINCT " : ""}${projectionSql(compilation, query.selection, bindings, jsonValues, terminalJSON, jsonOutput)}`;
   if (query.rootless) {
     return projection;
   }
@@ -443,9 +503,13 @@ const renderSelect = (
 
   fragments.push(...lateral("inner"));
 
-  if (query.predicates.length || nearest) {
+  const whereAt = fragments.length;
+  const filters = query.predicates.map((description) =>
+    predicateSql(compilation, description, bindings),
+  );
+  if (filters.length || nearest) {
     fragments.push(
-      `WHERE ${[...(nearest ? [nearest] : []), ...query.predicates.map((description) => predicateSql(compilation, description, bindings))].join(" AND ")}`,
+      `WHERE ${(nearest ? [nearest, ...filters] : filters).join(" AND ")}`,
     );
   }
 
@@ -477,11 +541,19 @@ const renderSelect = (
         ? String(value)
         : valueSql(compilation, value, bindings);
 
+  const limit = count(query.limit);
+  const offset = count(query.offset);
+  // Re-sort the whole prefix before discarding an offset. An out-of-order
+  // candidate (or a NaN) before the page can change which rows belong to it.
+  const outerOffset =
+    nearest && (relaxed || retry) && !paginatesRootFirst(query)
+      ? offset
+      : undefined;
+  const take = outerOffset
+    ? `(${limit}::bigint + ${outerOffset}::bigint)`
+    : limit;
   fragments.push(
-    ...compilation.renderer.limitOffset(
-      count(query.limit),
-      count(query.offset),
-    ),
+    ...compilation.renderer.limitOffset(take, outerOffset ? undefined : offset),
   );
 
   if (query.locking) {
@@ -521,35 +593,79 @@ const renderSelect = (
   }
 
   if (aggregates.inner.length || !paginatesRootFirst(query)) {
-    if (!nearest || !relaxed) {
+    if (!nearest || (!relaxed && !retry)) {
       return [projection, source, ...body, ...fragments].join("\n");
     }
 
+    // A row lock stays on the inner statement; the outer one only sorts.
     // The ordering keys travel as extra columns, named like no selected
     // field. PostgreSQL trusts the inner ORDER BY, so the first key is sorted
     // as `key + 0`, an order it has to establish itself.
     const columns = query.selection.map((expression) =>
       quoteIdentifier(keyAlias(expression.outputName)),
     );
-    const names = query.ordering.map((_ordering, position) => {
+    const values = query.ordering.map(({ expression }) =>
+      valueSql(compilation, expression.node, bindings),
+    );
+    const fields = [projection];
+    const names = query.ordering.map(({ expression }, position) => {
+      // A selected distance (in particular search()'s rank) can serve
+      // directly as the sort key without a second copy of the vector.
+      if (!position) {
+        const selected = query.selection.findIndex((field) =>
+          sameExpression(field.node, expression.node),
+        );
+        if (selected >= 0) {
+          return columns[selected]!;
+        }
+      }
       let name = quoteIdentifier(`__symmetria_order_${position}`);
 
       while (columns.includes(name)) {
         name = `${name.slice(0, -1)}_"`;
       }
 
+      fields.push(`${values[position]} AS ${name}`);
       return name;
     });
-    const keys = query.ordering.map(
-      (ordering, position) =>
-        `${valueSql(compilation, ordering.expression.node, bindings)} AS ${names[position]}`,
-    );
-    const inner = [
-      `${projection}, ${keys.join(", ")}`,
-      source,
-      ...body,
-      ...fragments,
-    ].join("\n");
+    const select = fields.join(", ");
+    let inner = [select, source, ...body, ...fragments].join("\n");
+    if (retry) {
+      // If the index ran out or returned undefined distances, take
+      // the page in exact order (NaN last).
+      // LIMIT 0 keeps the fallback scan entirely idle on a full page.
+      let prefix = "__symmetria_prefix";
+      let ordinal = 2;
+      while (inner.includes(quoteIdentifier(prefix))) {
+        prefix = numberedAlias("__symmetria_prefix", ordinal++);
+      }
+      const name = quoteIdentifier(prefix);
+      const full = `(SELECT count(*) FROM ${name} WHERE ${names[0]} < 'NaN'::float8) = ${take}`;
+      const exactOrder = query.ordering.map(
+        (ordering, position) =>
+          `${byDistance(ordering) ? `${values[position]} + 0` : names[position]} ${ordering.direction}${ordering.nulls ? ` NULLS ${ordering.nulls}` : ""}`,
+      );
+      // Reuse the rendered filters and their parameters, without running
+      // the index settings again in the exact branch.
+      body.splice(
+        whereAt,
+        1,
+        ...(filters.length ? [`WHERE ${filters.join(" AND ")}`] : []),
+      );
+      inner = [
+        `WITH ${name} AS MATERIALIZED (${inner})`,
+        `SELECT * FROM ${name} WHERE ${full}`,
+        `UNION ALL (${select}`,
+        source,
+        ...body,
+        `ORDER BY ${exactOrder.join(", ")}`,
+        ...compilation.renderer.limitOffset(
+          `CASE WHEN ${full} THEN 0 ELSE ${take} END`,
+          undefined,
+        ),
+        ")",
+      ].join("\n");
+    }
 
     return [
       `SELECT ${columns.join(", ")}`,
@@ -560,6 +676,7 @@ const renderSelect = (
             `${names[position]}${position ? "" : " + 0"} ${ordering.direction}${ordering.nulls ? ` NULLS ${ordering.nulls}` : ""}`,
         )
         .join(", ")}`,
+      ...compilation.renderer.limitOffset(undefined, outerOffset),
     ].join("\n");
   }
 

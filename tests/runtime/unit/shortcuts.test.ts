@@ -471,7 +471,7 @@ test("update() and delete() take their filter as an option", async () => {
       .where((post) => post.version.is(1))
       .toSQL().sql,
   ).toBe(
-    'DELETE FROM "posts" AS "posts"\nWHERE "posts"."id" IN (SELECT "posts"."id" AS "id"\nFROM "posts" AS "posts"\nINNER JOIN "users" AS "__symmetria_path_0" ON "posts"."author_id" = "__symmetria_path_0"."id"\nWHERE "__symmetria_path_0"."name" = $1) AND "posts"."version" = $2',
+    'DELETE FROM "posts" AS "posts"\nWHERE EXISTS (SELECT 1 AS "present"\nFROM "users" AS "__symmetria_path_0"\nWHERE "posts"."author_id" = "__symmetria_path_0"."id" AND "__symmetria_path_0"."name" = $1) AND "posts"."version" = $2',
   );
   // Lookups take the option as one more condition.
   expect(
@@ -529,6 +529,28 @@ test("upsert() inserts or overwrites the row with the same key", () => {
       .doUpdate("title", "body")
       .toSQL(),
   );
+  // The conflict key and inferred assignments must agree with the input
+  // even if a getter returns a different value the next time it is read.
+  let keys = 0;
+  let titles = 0;
+  const captured = documents
+    .upsert(
+      {
+        slug: "a",
+        get title() {
+          return `title ${++titles}`;
+        },
+      },
+      {
+        get by(): "slug" | "id" {
+          return ++keys === 1 ? "slug" : "id";
+        },
+      },
+    )
+    .toSQL();
+  expect(captured.sql).toContain('ON CONFLICT ("slug") DO UPDATE SET "title"');
+  expect(captured.parameters).toEqual(["a", "title 1"]);
+  expect([keys, titles]).toEqual([1, 1]);
   expect(
     documents
       .upsert(
@@ -852,6 +874,14 @@ test("get() and find() read one row by a unique key given as an object", async (
   // A table without a primary key is read by its unique column.
   await database.logs.find({ line: "started" });
   expect(where()).toBe('WHERE "logs"."line" = $1');
+  const statements = calls.length;
+  await expect(database.logs.find({} as never)).rejects.toThrow(
+    '{} is not the primary key or a unique key of "logs"',
+  );
+  await expect(
+    database.logs.get({} as never, (row) => ({ line: row.line })),
+  ).rejects.toThrow('{} is not the primary key or a unique key of "logs"');
+  expect(calls).toHaveLength(statements);
 
   await expect(
     database.accounts.get({ email: "ada@x.test" }),
@@ -864,6 +894,41 @@ test("get() and find() read one row by a unique key given as an object", async (
   await expect(
     database.accounts.find({ email: null } as never),
   ).rejects.toThrow('unique key "email" cannot be null or undefined');
+});
+
+test("whole-row lookups reuse the key written by a custom encoder", async () => {
+  let prefix = "first";
+  let encodings = 0;
+  const key = customType<string>("text", {
+    encode: (value) => {
+      encodings++;
+      return `${prefix}:${value}`;
+    },
+    decode: String,
+  });
+  const statements: CompiledQuery[] = [];
+  const db = schema(
+    { rows: table({ id: key, code: key.unique }) },
+    {
+      executor: async (query) => {
+        statements.push(query);
+        return [{ id: "a", code: "b" }];
+      },
+    },
+  );
+  const primary = db.rows.byId("a");
+  const unique = db.rows.by.code("b");
+  const found = db.rows.find({ code: "c" });
+  prefix = "next";
+  await primary.one();
+  await unique.maybeOne();
+  await found;
+  expect(statements.map((query) => query.parameters)).toEqual([
+    ["first:a"],
+    ["first:b"],
+    ["first:c"],
+  ]);
+  expect(encodings).toBe(3);
 });
 
 test("an aggregate has over() like the ranking functions", () => {

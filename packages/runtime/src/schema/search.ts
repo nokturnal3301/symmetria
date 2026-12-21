@@ -488,6 +488,12 @@ export const declaredSearches = (
     }
 
     for (const [name, entry] of Object.entries(declared)) {
+      if (name === "where" || name === "limit" || name === "candidates") {
+        throw new Error(
+          `symmetria: "${name}" is a search() option; choose another search name`,
+        );
+      }
+
       if (searches.some((search) => search.name === name)) {
         throw new Error(`symmetria: duplicate search "${name}"`);
       }
@@ -609,6 +615,7 @@ export const lowerSearch = (
     if (search.meaning) {
       if (
         names.has(search.name) ||
+        Object.hasOwn(columns, search.name) ||
         Object.hasOwn(state.slots, search.name) ||
         Object.hasOwn(state.throughs, search.name)
       ) {

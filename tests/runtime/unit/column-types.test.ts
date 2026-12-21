@@ -594,6 +594,9 @@ test("arrays accept Bun's typed arrays and reject NULL elements their type canno
     expect(() => codecFor(sqlType)!.encode([null] as never)).toThrow(
       /cannot store NULL elements/,
     );
+    expect(() => codecFor(sqlType)!.encode(new Array(2) as never)).toThrow(
+      /cannot store NULL elements/,
+    );
   }
 
   // JSON null is a value of a jsonb element.

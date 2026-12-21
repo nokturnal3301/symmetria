@@ -40,9 +40,11 @@ The core has no runtime dependencies. You can compile queries offline with just
 `symmetria`. Add the matching version of `symmetria-kit` when you need the
 migration CLI or interactive inspector.
 
-If you use pgvector, upgrade to 4.2.1 or later for complete distance-ordered
-reads, including window rankings and cursor pages. The fix changes generated SQL
-and needs no index rebuild.
+Version 4.2.2 fixes short pgvector result sets, duplicate search results and
+skipped rows when paging. It also keeps prepared values consistent across large
+writes. If you store `null` elements in `jsonb[]` or embed foreign keys that
+PostgreSQL can change, see the
+[upgrade notes](https://github.com/nokturnal3301/symmetria/blob/main/CHANGELOG.md#422--2026-12-21).
 
 ## Define a schema
 

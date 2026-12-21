@@ -6,7 +6,8 @@ import {
   type TableSnapshot,
 } from "../../schema/assembly";
 import { computedFields } from "../../schema/computed";
-import { cloneParameter, encodeValue } from "../codecs";
+import { embeddingColumns } from "../../schema/search-columns";
+import { cloneParameter, encodeValue, writesAsBuiltIn } from "../codecs";
 import {
   collectDataErrors,
   dataError,
@@ -27,6 +28,7 @@ import {
   type ValueNode,
 } from "../expressions";
 import { createMutation } from "../write/mutations";
+import { upsertFields, upsertKey } from "../write/upsert";
 import type { AtomicRunner, MutationOptions } from "../write/types";
 import { SHAPE_SOURCE } from "./projections";
 import type {
@@ -68,7 +70,11 @@ export {
 type WriteBuilder = {
   readonly where: (callback: (row: RuntimeScope[string]) => unknown) => object;
   readonly onConflict: (...columns: string[]) => {
-    readonly doUpdate: (...columns: string[]) => object;
+    readonly doUpdate: (
+      ...columns:
+        | string[]
+        | [(row: RuntimeScope[string]) => Record<string, unknown>]
+    ) => object;
   };
 };
 
@@ -132,6 +138,12 @@ type LookupQuery = {
   (shape: ShapeCallback): LookupQuery;
   readonly one: () => Promise<Record<string, unknown>>;
   readonly maybeOne: () => Promise<Record<string, unknown> | null>;
+};
+
+type LookupKey = {
+  readonly label: "primary key" | "unique key";
+  readonly keys: readonly ColumnSnapshot[];
+  readonly values: readonly unknown[];
 };
 
 /** A whole-row key lookup compiled once: its plan, SQL and where the key's values go. */
@@ -225,28 +237,22 @@ export const createQueryTables = (
     // `byId(7).one()` is `get(7)`: while the lookup is still the plan
     // keyLookup built (no shape, no options), its row comes from the statement
     // compiled once for the key.
-    const lookupKeys = new WeakMap<
-      SelectPlan,
-      {
-        readonly label: "primary key" | "unique key";
-        readonly keys: readonly ColumnSnapshot[];
-        readonly values: readonly unknown[];
-      }
-    >();
+    const lookupKeys = new WeakMap<SelectPlan, LookupKey>();
     // Starts when awaited, as the query's own one() does.
     const lookupRow = (handle: QueryHandle, required: boolean) => {
       const key = lookupKeys.get(handle[QUERY_STATE].plan);
 
       return deferredRead(
         () =>
-          (key && compiledRow(key, required)) ??
-          (
-            Reflect.get(
-              queryPrototype,
-              required ? "one" : "maybeOne",
-              handle,
-            ) as () => Promise<Record<string, unknown> | null>
-          )(),
+          key && canCompileRow(key)
+            ? compiledRow(key, required)
+            : (
+                Reflect.get(
+                  queryPrototype,
+                  required ? "one" : "maybeOne",
+                  handle,
+                ) as () => Promise<Record<string, unknown> | null>
+              )(),
         executor,
       );
     };
@@ -497,7 +503,9 @@ export const createQueryTables = (
       values: Record<string, unknown> | readonly Record<string, unknown>[],
       options: unknown,
     ) => {
-      if (!plainRecord(options) || options.by === undefined) {
+      const validOptions = plainRecord(options);
+      const target = validOptions ? options.by : undefined;
+      if (!validOptions || target === undefined) {
         throw new Error(
           `symmetria: upsert() on "${table.name}" needs the conflict key: upsert(values, { by: "column" })`,
         );
@@ -509,14 +517,7 @@ export const createQueryTables = (
         }
       }
 
-      // A key's name (`by: "identity"`, as by.identity) stands for its columns.
-      const by: readonly unknown[] = Array.isArray(options.by)
-        ? options.by
-        : typeof options.by === "string" &&
-            !table.columns.some((column) => column.name === options.by) &&
-            uniqueKeys.has(options.by)
-          ? uniqueKeys.get(options.by)!
-          : [options.by];
+      const by = upsertKey(table, uniqueKeys, target);
       const keys = [
         primaryKeyColumns(table).map((column) => column.name),
         ...uniqueKeys.values(),
@@ -546,20 +547,29 @@ export const createQueryTables = (
         );
       }
 
-      const rows = Array.isArray(values) ? values : [values];
+      const embedded = embeddingColumns.get(table)?.length;
       let update = options.update as readonly string[] | undefined;
 
       if (update === undefined) {
+        // Infer the assignments from the same values the INSERT will bind.
+        // A table with embeddings has already captured its rows for the model.
+        const input = Array.isArray(values) ? values : [values];
+        const rows = embedded
+          ? input
+          : input.map((row) =>
+              row && typeof row === "object" && !Array.isArray(row)
+                ? { ...row }
+                : row,
+            );
+        values = Array.isArray(values) ? rows : rows[0];
         const present = (row: Record<string, unknown>) =>
-          Object.keys(row).filter(
-            (name) => row[name] !== undefined && !by.includes(name),
-          );
+          upsertFields(table, by, row);
         const first = present(rows[0] ?? {});
         const shared = new Set(first);
         let uneven: string | undefined;
 
-        for (const row of rows) {
-          const names = present(row);
+        for (let i = 1; i < rows.length; i++) {
+          const names = present(rows[i]!);
 
           uneven ??=
             names.find((name) => !shared.has(name)) ??
@@ -582,35 +592,30 @@ export const createQueryTables = (
 
       const key = by as readonly string[];
 
-      return (
-        (
-          createMutation(
-            "insert",
-            root,
-            values,
-            executor,
-            mutationOptions,
-          ) as WriteBuilder
-        )
-          .onConflict(...key)
-          // Nothing to overwrite: the key assigns itself, so the row still comes back.
-          .doUpdate(...(update.length ? update : key))
-      );
+      const conflict = (
+        createMutation(
+          "insert",
+          root,
+          values,
+          executor,
+          mutationOptions,
+        ) as WriteBuilder
+      ).onConflict(...key);
+
+      // Nothing to overwrite: still return the row without replacing or
+      // invalidating embeddings that read the conflict key.
+      return !update.length && embedded
+        ? conflict.doUpdate((row) =>
+            Object.fromEntries(key.map((name) => [name, row[name]])),
+          )
+        : conflict.doUpdate(...(update.length ? update : key));
     };
 
     /**
      * `get({ email })`: an object names the columns of the primary key or of
      * one unique key; any other value is the primary key itself.
      */
-    const resolveKey = (
-      value: unknown,
-    ):
-      | {
-          label: "primary key" | "unique key";
-          keys: readonly ColumnSnapshot[];
-          values: readonly unknown[];
-        }
-      | undefined => {
+    const resolveKey = (value: unknown): LookupKey | undefined => {
       const primary = primaryKeyColumns(table);
 
       if (!plainRecord(value)) {
@@ -622,8 +627,9 @@ export const createQueryTables = (
 
       const names = Object.keys(value);
       const sameColumns = (columns: readonly string[]) =>
+        columns.length > 0 &&
         columns.length === names.length &&
-        columns.every((name) => Object.hasOwn(value, name));
+        columns.every((name) => names.includes(name));
 
       if (sameColumns(primary.map((column) => column.name))) {
         return {
@@ -655,58 +661,35 @@ export const createQueryTables = (
       };
     };
 
-    const keyLookupOf = (value: unknown): object => {
-      const key = resolveKey(value);
-
-      return key ? keyLookup(key.label, key.keys, key.values) : byId(value);
-    };
-
     /**
      * `get(7)` and `find({ email })` without a shape ask for the same statement
      * every time, so it is compiled once per table and key and only the key is
      * bound afterwards. A scope, a computed field, a batch, a profiler or a key
-     * that is not a plain value takes the ordinary path.
+     * that is not a plain value takes the ordinary path. A custom encoder
+     * must run once at build time, never again for byId().one().
      */
-    const wholeRow = (
-      value: unknown,
-      required: boolean,
-    ): Promise<Record<string, unknown> | null> | undefined => {
-      const key = resolveKey(value);
-
-      return key && compiledRow(key, required);
-    };
-
-    const compiledRow = (
-      key: {
-        readonly label: "primary key" | "unique key";
-        readonly keys: readonly ColumnSnapshot[];
-        readonly values: readonly unknown[];
-      },
-      required: boolean,
-    ): Promise<Record<string, unknown> | null> | undefined => {
-      if (
-        !executor ||
-        shapeFrame.bindings ||
-        registry.scopes[table.name] ||
-        computedFields.get(table)?.length ||
-        batchCollectors.has(executor) ||
-        profile
-      ) {
-        return undefined;
-      }
-
-      if (
-        !key.values.every(
-          (item) =>
-            typeof item === "string" ||
+    const canCompileRow = (key: LookupKey) =>
+      !!executor &&
+      !shapeFrame.bindings &&
+      !registry.scopes[table.name] &&
+      !computedFields.get(table)?.length &&
+      !batchCollectors.has(executor) &&
+      !profile &&
+      key.values.every((item, index) => {
+        const codec = root.codecs[key.keys[index]!.name];
+        return (
+          (!codec || writesAsBuiltIn(codec)) &&
+          (typeof item === "string" ||
             typeof item === "number" ||
             typeof item === "bigint" ||
-            typeof item === "boolean",
-        )
-      ) {
-        return undefined;
-      }
+            typeof item === "boolean")
+        );
+      });
 
+    const compiledRow = (
+      key: LookupKey,
+      required: boolean,
+    ): Promise<Record<string, unknown> | null> => {
       const name = key.keys.map((column) => column.name).join("\0");
       let template = lookupTemplates.get(name);
 
@@ -773,13 +756,6 @@ export const createQueryTables = (
       );
     };
 
-    /** The row with this key, whole or through a shape. */
-    const keyed = (value: unknown, shape?: ShapeCallback) => {
-      const lookup = keyLookupOf(value) as LookupQuery;
-
-      return shape === undefined ? lookup : lookup(shape);
-    };
-
     /**
      * `get()` and `find()`: a read that starts when it is awaited, as a
      * query does. A shape is applied now, as a query's is; a malformed key
@@ -790,19 +766,21 @@ export const createQueryTables = (
       shape: ShapeCallback | undefined,
       required: boolean,
     ): Promise<Record<string, unknown> | null> => {
-      if (shape === undefined) {
-        return deferredRead(
-          () =>
-            wholeRow(value, required) ??
-            (required ? keyed(value).one() : keyed(value).maybeOne()),
-          executor,
-        );
-      }
-
       let lookup: LookupQuery;
 
       try {
-        lookup = keyed(value, shape) as LookupQuery;
+        // Read the key once, before the caller can reuse it. Only immutable
+        // values can wait for the compiled lookup to bind them at execution.
+        const key = resolveKey(value);
+        if (shape === undefined && key && canCompileRow(key)) {
+          return deferredRead(() => compiledRow(key, required), executor);
+        }
+        lookup = (
+          key ? keyLookup(key.label, key.keys, key.values) : byId(value)
+        ) as LookupQuery;
+        if (shape !== undefined) {
+          lookup = lookup(shape);
+        }
       } catch (error) {
         return deferredRead(() => Promise.reject(error), executor);
       }

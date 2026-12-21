@@ -8,7 +8,8 @@ import {
   type TableBinding,
   type QueryExecutor,
   type SelectPlan,
-  type CompiledQuery,
+  type EmbeddedInsert,
+  WITH_EMBEDDINGS,
   WRITE_TAG,
 } from "../plan/types";
 import {
@@ -20,17 +21,17 @@ import {
 import { type MutationOptions } from "./types";
 import { executorProfiling } from "../../observability/profiling";
 import { freeze } from "../plan/freeze";
-import { type ColumnSnapshot, primaryKeyColumns } from "../../schema/assembly";
+import { primaryKeyColumns } from "../../schema/assembly";
 import {
-  type ValueNode,
   type Predicate,
   type PredicateDescription,
   and,
   readPredicate,
+  valueNode,
 } from "../expressions";
 import { shapeFrame } from "../select/scope";
 import { type PredicateList } from "../select/types";
-import { writeKeySubqueries } from "../compile/select";
+import { joinedFilter } from "../select/joins";
 import { truth } from "./safety/analysis";
 import { mutationValues } from "./values";
 import { collectDataErrors, dataError } from "../codecs/deferred";
@@ -45,7 +46,11 @@ import {
 import { returningProjection, returningSelector } from "../select/projections";
 import { conflictActions } from "./upsert";
 import { compileQuery } from "../compile";
-import { preparePlan, PREPARE_QUERY } from "../select/prepared";
+import {
+  preparePlan,
+  PREPARE_QUERY,
+  type MutationBinding,
+} from "../select/prepared";
 
 export const createMutation = (
   kind: MutationPlan["kind"],
@@ -60,12 +65,6 @@ export const createMutation = (
   const profile = executorProfiling(executor);
   const bindings = freeze({ [root.alias]: root });
   const scope = createScope(bindings);
-
-  const columnNode = (column: ColumnSnapshot): ValueNode =>
-    freeze({
-      kind: "column",
-      description: freeze({ binding: root, column }),
-    });
 
   /**
    * Runs a callback of the write as a query runs its option callbacks: a
@@ -92,7 +91,7 @@ export const createMutation = (
 
   /**
    * Predicates may follow relation paths; the resulting JOINs cannot live in an
-   * UPDATE or DELETE, so they move into a primary-key subquery. `filter` is
+   * UPDATE or DELETE, so they move into a correlated EXISTS. `filter` is
    * the condition as written, which the every-row guard reads.
    */
   const wherePredicate = (
@@ -128,45 +127,22 @@ export const createMutation = (
       return { description, filter: description };
     }
 
-    const keys = primaryKeyColumns(root.table);
-
-    if (!keys.length) {
+    if (!primaryKeyColumns(root.table).length) {
       throw new Error(
         `symmetria: relation paths in ${kind}().where() require a primary key on "${root.alias}"`,
       );
     }
 
-    const subquery: SelectPlan = freeze({
-      ...context.plan,
-      selection: freeze(
-        keys.map((column) =>
-          freeze({ outputName: column.name, node: columnNode(column) }),
-        ),
-      ),
-      predicates: freeze([...context.plan.predicates, description]),
-    });
-    const value: ValueNode =
-      keys.length === 1
-        ? columnNode(keys[0]!)
-        : freeze({
-            kind: "tuple",
-            values: freeze(keys.map(columnNode)),
-          });
-
-    writeKeySubqueries.add(subquery);
-
     return {
-      description: freeze({
-        kind: "membership",
-        value,
-        values: subquery,
-        negated: false,
+      description: joinedFilter({
+        ...context.plan,
+        predicates: freeze([...context.plan.predicates, description]),
       }),
       filter: description,
     };
   };
 
-  /** The where() filters moved into a primary-key subquery, by the predicate that carries them. */
+  /** The original where() filters, by the EXISTS predicate that carries them. */
   const movedFilters = new WeakMap<
     PredicateDescription,
     PredicateDescription
@@ -242,28 +218,57 @@ export const createMutation = (
   };
 
   const executeChunked = createExecution(root, executor, options);
-  const checkedPrepared = prepareGuard(root, movedFilters);
+  const guard = prepareGuard(root, movedFilters);
+  const executePlan = async (
+    state: MutationPlan,
+    run: typeof executeChunked,
+    binding?: MutationBinding,
+  ) => {
+    // `insert([])` is a no-op: nothing to write, nothing returned. Scope
+    // checks run inside each statement, which fails as a whole.
+    const result =
+      state.kind === "insert" && !state.values.length
+        ? { rows: [], affectedRows: 0 }
+        : await run(state, binding);
+
+    if (!state.selection.length) {
+      return { affectedRows: result.affectedRows };
+    }
+
+    return state.single ? (result.rows[0] ?? null) : result.rows;
+  };
+
   const build = (state: MutationPlan): object => {
-    const executeUsing = async (
-      compile?: (plan: MutationPlan) => CompiledQuery,
-    ) => {
-      // `insert([])` is a no-op: nothing to write, nothing returned. Scope
-      // checks run inside each statement, which fails as a whole.
-      const result =
-        state.kind === "insert" && !state.values.length
-          ? { rows: [], affectedRows: 0 }
-          : await executeChunked(state, compile);
-
-      if (!state.selection.length) {
-        return { affectedRows: result.affectedRows };
-      }
-
-      return state.single ? (result.rows[0] ?? null) : result.rows;
-    };
-
+    const executeUsing = (binding?: MutationBinding) =>
+      executePlan(state, executeChunked, binding);
     const execute = () => executeUsing();
 
+    // Only the missing vectors are new. Keep all values, conflict conditions
+    // and RETURNING expressions bound to the original plan, even in a savepoint.
+    const withEmbeddings: EmbeddedInsert[typeof WITH_EMBEDDINGS] = (
+      embeddings,
+      connection,
+    ) => {
+      const values = state.values.map((row, index) => {
+        const filled: Record<string, (typeof row)[string]> = Object.assign(
+          Object.create(null),
+          row,
+        );
+        for (const [name, value] of Object.entries(embeddings[index]!)) {
+          filled[name] = valueNode(value, root.codecs[name]);
+        }
+        return freeze(filled);
+      });
+      const run = connection
+        ? createExecution(root, connection.execute, {
+            atomic: (run) => connection.transaction((tx) => run(tx.execute)),
+          })
+        : executeChunked;
+      return executePlan(freeze({ ...state, values: freeze(values) }), run);
+    };
+
     const builder = freeze({
+      [WITH_EMBEDDINGS]: withEmbeddings,
       returning: (selector?: unknown, ...names: unknown[]) =>
         build(
           derive(() =>
@@ -367,10 +372,7 @@ export const createMutation = (
       toSQL: () => compileQuery(state),
       prepare: () => preparePlan(state, executor, undefined, [], executeUsing),
       [PREPARE_QUERY]: (scope: object, names: readonly string[]) =>
-        checkedPrepared(
-          state,
-          preparePlan(state, executor, scope, names, executeUsing),
-        ),
+        preparePlan(state, executor, scope, names, executeUsing, guard(state)),
       execute,
       [Symbol.toStringTag]: WRITE_TAG,
       then: (

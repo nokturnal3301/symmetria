@@ -35,6 +35,15 @@ export type Awaitable<Value> = Pick<
 export const QUERY_TAG = "SymmetriaQuery";
 export const WRITE_TAG = "SymmetriaWrite";
 
+/** Finish an already built INSERT with the vectors returned by its models. */
+export const WITH_EMBEDDINGS = Symbol("symmetria.withEmbeddings");
+export type EmbeddedInsert = {
+  readonly [WITH_EMBEDDINGS]: (
+    embeddings: readonly Record<string, unknown>[],
+    connection?: TransactionDriver,
+  ) => Promise<unknown>;
+};
+
 /**
  * A driver's way to count a connection a `stream()` reserves as held by the
  * code that iterates it. Called where the iterator is made, it marks that

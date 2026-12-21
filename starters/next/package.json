@@ -15,10 +15,10 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "pg": "^8.23.1",
-    "symmetria": "4.2.1"
+    "symmetria": "4.2.2"
   },
   "devDependencies": {
-    "symmetria-kit": "4.2.1",
+    "symmetria-kit": "4.2.2",
     "typescript": "^5.9.3",
     "@types/node": "^24",
     "@types/react": "^19"

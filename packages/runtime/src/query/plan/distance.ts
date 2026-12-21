@@ -2,7 +2,16 @@ import type { ExpressionDescription, ValueNode } from "../expressions";
 import { sameExpression } from "./equivalence";
 import type { OrderingDescription, SelectPlan } from "./types";
 
-const DISTANCES = new Set(["<->", "<=>", "<#>", "<+>"]);
+/** The metric in pgvector's index operator class, e.g. vector_l2_ops. */
+const METRICS = new Map([
+  ["<->", "l2"],
+  ["<=>", "cosine"],
+  ["<#>", "ip"],
+  ["<+>", "l1"],
+]);
+
+export const distanceMetric = (node: ValueNode) =>
+  node.kind === "binary" ? METRICS.get(node.operator) : undefined;
 
 // PostgreSQL can inline a derived table or CTE, turning ORDER BY its alias
 // back into an index scan. Follow only projections of the value itself.
@@ -19,11 +28,8 @@ export const projectedNode = (node: ValueNode): ValueNode => {
   return node;
 };
 
-export const isDistance = (value: ValueNode): boolean => {
-  const node = projectedNode(value);
-
-  return node.kind === "binary" && DISTANCES.has(node.operator);
-};
+export const isDistance = (value: ValueNode): boolean =>
+  distanceMetric(projectedNode(value)) !== undefined;
 
 export const byDistance = ({ expression }: OrderingDescription) =>
   isDistance(expression.node);

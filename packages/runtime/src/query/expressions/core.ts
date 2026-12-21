@@ -6,6 +6,7 @@ import {
   codecFor,
   encodeValue,
   cloneParameter,
+  stringifyJson,
   writesAsBuiltIn,
   type RuntimeCodec,
 } from "../codecs";
@@ -1100,7 +1101,7 @@ export const jsonPathKeys = (
 export const jsonSetCodec: RuntimeCodec = freeze({
   parameterCast: "jsonb",
   encode: (value: unknown) => {
-    const text = jsonValueCodec(undefined).encode(value as never);
+    const text = stringifyJson(value);
 
     if (typeof text !== "string") {
       throw new Error("symmetria: set() needs a JSON value");
@@ -1243,7 +1244,8 @@ export class ColumnHandle {
       );
     }
 
-    const keys = jsonPathKeys(Array.isArray(path) ? path : [path]);
+    // Validate the exact keys we bind, including any gaps in the path.
+    const keys = jsonPathKeys(Array.isArray(path) ? [...path] : [path]);
     const earlier = earlierSet(description.node);
 
     // `COALESCE(jsonb_set(NULLIF(document, 'null'::jsonb), …), document)`:

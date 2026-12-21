@@ -92,31 +92,117 @@ test("scoped chunked inserts use one transaction and roll back every chunk", asy
   }
 }, 10000);
 
+test("prepared reads and writes use one value for each named parameter", async () => {
+  const driver = isolatedDriver();
+  const db = createDatabase({
+    schema: schema({
+      notes: {
+        id: int,
+        name: text,
+        before: jsonb<{ n: number }>(),
+        after: jsonb<{ n: number }>(),
+      },
+    }),
+    driver,
+  });
+  driver.createTables(db);
+  try {
+    await db.notes.insert(
+      ["ada", "lin"].map((name, i) => ({
+        id: i + 1,
+        name,
+        before: { n: 0 },
+        after: { n: 0 },
+      })),
+    );
+    const byId = prepare({ id: int }, (p) => db.notes.byId(p.id));
+    let reads = 0;
+    expect(
+      (
+        await byId.one({
+          get id() {
+            return ++reads;
+          },
+        })
+      ).name,
+    ).toBe("ada");
+    expect(reads).toBe(1);
+
+    const change = prepare(
+      { pattern: text, doc: jsonb<{ n: number }>() },
+      (p) =>
+        db.notes
+          .update({ before: p.doc, after: p.doc })
+          .where((note) => note.name.like(p.pattern))
+          .returning("id", "before", "after"),
+    );
+    let patterns = 0;
+    let documents = 0;
+    const input = {
+      get pattern() {
+        return ++patterns === 1 ? "ada" : "lin";
+      },
+      doc: { n: 0, toJSON: () => ({ n: ++documents }) },
+    };
+    expect(await change(input)).toEqual([
+      { id: 1, before: { n: 1 }, after: { n: 1 } },
+    ]);
+    expect(await change.execute(input)).toEqual([
+      { id: 2, before: { n: 2 }, after: { n: 2 } },
+    ]);
+    expect([patterns, documents]).toEqual([2, 2]);
+  } finally {
+    await db.$close();
+  }
+});
+
 test("prepared chunk templates rebind parameters on every execution", async () => {
   const driver = isolatedDriver();
   const db = createDatabase({
-    schema: schema({ rows: { id: int, value: text } }),
+    schema: schema({
+      rows: { id: int, value: text, doc: jsonb<{ value: string }>() },
+    }),
     driver,
   });
   driver.createTables(db);
 
   try {
-    const query = prepare({ value: text }, (p) =>
-      db.rows
-        .insert(
-          Array.from({ length: 34000 }, (_, id) => ({ id, value: p.value })),
-        )
-        .onConflict("id")
-        .doUpdate("value")
-        .returning((r) => ({ id: r.id, value: r.value })),
+    const query = prepare(
+      { first: int, last: int, value: text, doc: jsonb<{ value: string }>() },
+      (p) =>
+        db.rows
+          .insert(
+            Array.from({ length: 34000 }, (_, id) => ({
+              id: id === 0 ? p.first : id === 33999 ? p.last : id,
+              value: p.value,
+              doc: p.doc,
+            })),
+          )
+          .onConflict("id")
+          .doUpdate("value", "doc")
+          .returning((r) => ({ id: r.id, value: r.value })),
     );
 
+    // Keys in separate statements still belong to the same upsert.
+    for (const last of [0, 1]) {
+      await expect(
+        query.execute({ first: 0, last, value: "x", doc: { value: "x" } }),
+      ).rejects.toMatchObject({ code: "SYMMETRIA_DUPLICATE_CONFLICT_KEY" });
+      expect(await db.rows.count()).toBe(0);
+    }
     for (const value of ["first", "second"]) {
-      const rows = await query.execute({ value });
+      const doc = { value };
+      const pending = query.execute({ first: 0, last: 33999, value, doc });
+      doc.value = "changed";
+      const rows = await pending;
       expect(rows).toHaveLength(34000);
       expect(new Set(rows.map((r) => r.id)).size).toBe(34000);
       expect(new Set(rows.map((r) => r.value))).toEqual(new Set([value]));
-      expect(await db.rows.byId(33999).one()).toEqual({ id: 33999, value });
+      expect(await db.rows.byId(33999).one()).toEqual({
+        id: 33999,
+        value,
+        doc: { value },
+      });
     }
   } finally {
     await db.$close();

@@ -30,7 +30,12 @@ export type MigrationColumn = {
   /** `GENERATED ALWAYS AS (…) STORED`: the expression the column is computed from. */
   generated?: string;
   /** A search's embedding: the model and the columns (SQL names) whose text it embeds. */
-  embedding?: { model: string; sources: string[] };
+  embedding?: {
+    model: string;
+    sources: string[];
+    /** Foreign keys watched by the cascade trigger. Absent in older snapshots. */
+    cascade?: string[];
+  };
   references?: {
     table: string;
     column: string;
@@ -293,6 +298,12 @@ export const migrationSnapshot = (
   const tables: MigrationTable[] = schema.tables.map((table) => ({
     name: table.sqlName,
     columns: table.columns.map((column): MigrationColumn => {
+      const cascade = column.embedding?.sources.filter((source) => {
+        const key = table.columns.find(
+          (entry) => entry.sqlName === source,
+        )?.references;
+        return key?.onUpdate === "cascade" || key?.onDelete === "set null";
+      });
       const identityByDefault =
         column.default?.kind === "sql" &&
         column.default.sql === IDENTITY_BY_DEFAULT;
@@ -333,6 +344,7 @@ export const migrationSnapshot = (
               embedding: {
                 model: column.embedding.model,
                 sources: [...column.embedding.sources],
+                ...(cascade?.length ? { cascade } : {}),
               },
             }
           : {}),
@@ -539,6 +551,15 @@ export const parseMigrationSnapshot = (input: unknown): MigrationSnapshot => {
                   sources: Array.isArray(column.embedding.sources)
                     ? column.embedding.sources.map(identifier)
                     : fail(),
+                  ...(column.embedding.cascade === undefined
+                    ? {}
+                    : {
+                        cascade:
+                          Array.isArray(column.embedding.cascade) &&
+                          column.embedding.cascade.length
+                            ? column.embedding.cascade.map(identifier)
+                            : fail(),
+                      }),
                 },
               }),
           ...(column.references

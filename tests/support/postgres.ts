@@ -6,6 +6,7 @@ import {
 } from "../../packages/kit/src/testing";
 import type { BindableSchema } from "../../packages/runtime/src/schema/binding";
 import type { SchemaSnapshot } from "../../packages/runtime/src";
+import type { PostgresDriver } from "../../packages/runtime/src/entries/driver";
 export type {
   Driver,
   SessionDriver,
@@ -73,3 +74,31 @@ export const testDatabase = <
 >(
   options: TestDatabaseOptions<Model>,
 ) => isolated({ ...options, driver: postgres });
+
+/** Commit the competing change only once the second connection is waiting
+ * on our row. A delay alone could let the second statement start too late. */
+export const afterLockWait = async <Result>(
+  driver: PostgresDriver,
+  change: string,
+  write: () => Promise<Result>,
+): Promise<Result> => {
+  let pending: Promise<Result>;
+  await driver.transaction(async (transaction) => {
+    await transaction.execute({ sql: change, parameters: [] });
+    pending = write();
+    // A query failure can arrive before the observer sees a lock.
+    pending.catch(() => {});
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const result = await transaction.execute({
+        sql: "SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        parameters: [],
+      });
+      if ((Array.isArray(result) ? result : result.rows).length) {
+        return;
+      }
+      await Bun.sleep(5);
+    }
+    throw new Error("The second writer did not wait for the row lock");
+  });
+  return pending!;
+};

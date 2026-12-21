@@ -10,6 +10,7 @@ import {
   date,
   numeric,
   inet,
+  customType,
   jsonb,
   oneOf,
   sql,
@@ -22,6 +23,7 @@ import {
 } from "../../../packages/runtime/src/entries/search";
 import { voyage } from "../../../packages/runtime/src/entries/voyage";
 import { testDatabase } from "../../../packages/kit/src/testing";
+import { postgres } from "../../support/postgres";
 import { hasExtension } from "../../support/extensions";
 
 /**
@@ -325,10 +327,12 @@ describe.skipIf(!withBm25)(
 
 /** A model that answers with the length of each text, and records what it was asked. */
 const lengthsAsked: string[] = [];
+const lengthBatches: number[] = [];
 const lengths = embedder(
   2,
   async (texts) => {
     lengthsAsked.push(...texts);
+    lengthBatches.push(texts.length);
 
     return texts.map((value) => [value.length, 1]);
   },
@@ -417,6 +421,236 @@ describe.skipIf(!withVector)("embedded writes on PostgreSQL", () => {
     expect(await stored("e")).toMatchObject({ about: null });
   });
 
+  test("a complete conflict update keeps a supplied embedding without asking the model", async () => {
+    await database.docs.insert({ slug: "given", title: "old", content: null });
+    lengthsAsked.length = 0;
+    const row = { slug: "given", title: "new", content: "body", about: [9, 1] };
+    await database.docs.upsert(row, {
+      by: "slug",
+      update: ["title", "content"],
+    });
+    expect(await stored("given")).toMatchObject({ about: "[9,1]" });
+    await database.docs
+      .insert({ ...row, title: "more", about: [10, 1] })
+      .onConflict("slug")
+      .doUpdate("title", "content");
+    expect(await stored("given")).toMatchObject({ about: "[10,1]" });
+    await database.docs
+      .insert({ ...row, title: "copied", about: [11, 1] })
+      .onConflict("slug")
+      .doUpdate((_current, incoming) => ({
+        title: incoming.title,
+        content: incoming.content,
+      }));
+    expect(await stored("given")).toMatchObject({
+      title: "copied",
+      about: "[11,1]",
+    });
+    await database.docs
+      .insert({ ...row, title: "partial", content: "ignored" })
+      .onConflict("slug")
+      .doUpdate((current, incoming) => ({
+        title: incoming.title,
+        content: current.content,
+      }));
+    expect(await stored("given")).toEqual({
+      title: "partial",
+      content: "body",
+      about: null,
+    });
+    await database.docs.upsert(
+      { ...row, content: "ignored" },
+      { by: "slug", update: ["title"] },
+    );
+    expect(await stored("given")).toMatchObject({
+      content: "body",
+      about: null,
+    });
+    expect(lengthsAsked).toEqual([]);
+  });
+
+  test("conditional conflict updates and returning are captured once, before the model answers", async () => {
+    await database.docs.insert({ slug: "snapshot", title: "old" });
+    for (const transaction of [false, true]) {
+      const run = async (docs: typeof database.docs) => {
+        let title = "other";
+        let content = "saved";
+        const calls: string[] = [];
+        const conflict = docs
+          .insert({ slug: "snapshot", title: "new" })
+          .onConflict("slug");
+        const skip = conflict
+          .doUpdate((_row, incoming) => ({ title: incoming.title }), {
+            where: (row) => row.title.is(title),
+          })
+          .returning("title");
+        title = "old";
+        const write = conflict
+          .doUpdate(
+            () => {
+              calls.push("values");
+              return { content };
+            },
+            {
+              where: (row) => {
+                calls.push("where");
+                return row.title.is(title);
+              },
+            },
+          )
+          .returning((row) => {
+            calls.push("returning");
+            return {
+              content: row.content,
+              snapshot: sql<string>`${content}::text`,
+            };
+          });
+        expect(await skip).toBeNull();
+        title = "other";
+        content = "late";
+        for (let i = 0; i < 2; i++) {
+          expect(await write).toEqual({ content: "saved", snapshot: "saved" });
+        }
+        expect(calls.sort()).toEqual(["returning", "values", "where"]);
+      };
+      if (transaction) {
+        await database.$transaction((tx) => run(tx.docs));
+      } else {
+        await run(database.docs);
+      }
+    }
+    expect(await stored("snapshot")).toEqual({
+      title: "old",
+      content: "saved",
+      about: null,
+    });
+    await database.docs.delete({ where: { slug: "snapshot" } });
+  });
+
+  test("zero vectors get no cosine rank, but a word match still counts", async () => {
+    const zero = embedder(2, async () => [[0, 0]]);
+    const pages = table({ id: int.auto, body: text }).search((page) => ({
+      topic: { words: fullText(page.body), meaning: zero(page.body) },
+      related: { meaning: zero(page.body).half },
+    }));
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ pages }),
+      driver: postgres,
+      searchPath: ["public"],
+      max: 1,
+    });
+    try {
+      const { pages } = fixture.database;
+      await pages.insert([
+        { body: "garage", topic: [0, 0], related: [1e-9, 0] },
+        { body: "other", topic: [1, 0], related: [1, 0] },
+      ]);
+      for (const input of [{ topic: [1, 0] }, { related: [1, 0] }]) {
+        const all = await pages.search(input);
+        const filtered = await pages.search({
+          ...input,
+          where: (page) => page.id.above(0),
+        });
+        expect(all.map((row) => row.id)).toEqual([2]);
+        expect(filtered).toEqual(all);
+      }
+      const words = await pages.search({ topic: "garage" });
+      expect(words.partial?.search).toBe("topic");
+      expect(words.map((row) => row.id)).toEqual([1]);
+      expect(
+        (await pages.search({ topic: { text: "garage", vector: [1, 0] } })).map(
+          (row) => row.id,
+        ),
+      ).toEqual([1, 2]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("a partial upsert keeps independent embeddings and embeds the insert branch", async () => {
+    const pages = table({
+      id: int.auto,
+      slug: text.unique,
+      title: text.nullable,
+      body: text.nullable,
+    }).search((page) => ({
+      headline: { meaning: lengths(page.title) },
+      content: { meaning: lengths(page.body) },
+      combined: { meaning: lengths(page.title, page.body) },
+      handle: { meaning: lengths(page.slug) },
+    }));
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ pages }),
+      driver: postgres,
+      searchPath: ["public"],
+      max: 1,
+    });
+    try {
+      const { database: db } = fixture;
+      const vectors = async () => {
+        const result = await fixture.driver.execute({
+          sql: `SELECT slug, headline::text, content::text, combined::text, handle::text FROM pages ORDER BY slug`,
+          parameters: [],
+        });
+        return Array.isArray(result) ? result : result.rows;
+      };
+      await db.pages.insert({
+        slug: "a",
+        title: "old",
+        body: "kept",
+        handle: [8, 9],
+      });
+      await db.$transaction(async (tx) => {
+        await tx.pages.upsert(
+          [
+            { slug: "a", title: "new", headline: [7, 8] },
+            { slug: "b", title: "fresh" },
+          ],
+          { by: "slug" },
+        );
+      });
+      const expected = [
+        {
+          slug: "a",
+          headline: "[7,8]",
+          content: "[4,1]",
+          combined: null,
+          handle: "[8,9]",
+        },
+        {
+          slug: "b",
+          headline: "[5,1]",
+          content: null,
+          combined: "[5,1]",
+          handle: "[1,1]",
+        },
+      ];
+      expect(await vectors()).toEqual(expected);
+      await db.pages.upsert(
+        { slug: "a", title: "ignored" },
+        { by: "slug", update: [] },
+      );
+      await db.pages.upsert({ slug: "a" }, { by: "slug" });
+      expect(await vectors()).toEqual(expected);
+      await db.pages.upsert({ slug: "a", title: "longer" }, { by: "slug" });
+      expect((await vectors())[0]).toEqual({
+        ...expected[0],
+        headline: "[6,1]",
+      });
+      await db.pages
+        .insert({ slug: "c", body: "hello" })
+        .onConflict("slug")
+        .doNothing();
+      expect((await vectors())[2]).toMatchObject({ combined: "[5,1]" });
+      expect(await db.pages.search.reindex()).toBe(1);
+      expect((await vectors())[0]).toMatchObject({ combined: "[12,1]" });
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("a row with an SQL expression in its text is written without an embedding", async () => {
     lengthsAsked.length = 0;
     await database.docs.insert({
@@ -431,6 +665,232 @@ describe.skipIf(!withVector)("embedded writes on PostgreSQL", () => {
       content: "keys are in the blue box",
       about: null,
     });
+  });
+
+  test("two searches, SQL and reindex use the same JSON input even with getters and read transforms", async () => {
+    const label = jsonb({
+      "~standard": {
+        vendor: "test",
+        version: 1 as const,
+        validate: (value: unknown) =>
+          typeof value === "string"
+            ? { value: value.split(" ")[0]! }
+            : { issues: [{ message: "expected a label" }] },
+      },
+    });
+    const cards = table({
+      id: int,
+      title: text,
+      meta: jsonb<{ value: string }>(),
+      label,
+      tags: label.array,
+    }).search((row) => ({
+      heading: { meaning: lengths(row.title, row.label) },
+      detail: { meaning: lengths(row.title, row.meta, row.tags) },
+    }));
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ cards }),
+      driver: postgres,
+      searchPath: ["public"],
+    });
+    try {
+      const { cards } = fixture.database;
+      let titles = 0;
+      let fields = 0;
+      const row = {
+        id: 1,
+        get title() {
+          return `version ${++titles}`;
+        },
+        meta: {
+          get value() {
+            return `meta ${++fields}`;
+          },
+        },
+        label: "blue car",
+        tags: ["red chair", "green apple"],
+      };
+      lengthsAsked.length = 0;
+      await cards.upsert(row, { by: "id" });
+      expect([titles, fields]).toEqual([1, 1]);
+      const expected = [
+        "version 1\n\nblue car",
+        'version 1\n\n{"value":"meta 1"}\n\n["red chair","green apple"]',
+      ];
+      expect(lengthsAsked).toEqual(expected);
+      expect(await cards.get(1)).toEqual({
+        id: 1,
+        title: "version 1",
+        meta: { value: "meta 1" },
+        label: "blue",
+        tags: ["red", "green"],
+      });
+      await fixture.driver.execute({
+        sql: "UPDATE cards SET heading = NULL, detail = NULL",
+        parameters: [],
+      });
+      lengthsAsked.length = 0;
+      let filters = 0;
+      expect(
+        await cards.search.reindex({
+          where: {
+            get id() {
+              return ++filters;
+            },
+          },
+        }),
+      ).toBe(2);
+      expect(filters).toBe(1);
+      expect(lengthsAsked).toEqual(expected);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("ordinary and nested writes embed exactly the JSON and array values sent to PostgreSQL", async () => {
+    const groups = table({ id: int, entries: many });
+    const entries = table({
+      id: int,
+      group: one(groups.entries),
+      meta: jsonb<unknown>(),
+      details: jsonb<unknown>().array,
+      tags: text.array,
+    }).search((r) => ({
+      first: { meaning: lengths(r.meta, r.tags) },
+      second: { meaning: lengths(r.details, r.meta) },
+    }));
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ groups, entries }),
+      driver: postgres,
+      searchPath: ["public"],
+    });
+    try {
+      const { groups, entries } = fixture.database;
+      await groups.insert({ id: 1 });
+      for (const id of [1, 2]) {
+        let version = 0;
+        let tag = 0;
+        const input = {
+          id,
+          meta: { toJSON: () => `version ${++version}` },
+          details: [
+            Buffer.from([7, 8]),
+            { toJSON: (key: string) => key || "root" },
+          ],
+          tags: Object.defineProperty([""], 0, { get: () => `tag ${++tag}` }),
+        };
+        lengthsAsked.length = 0;
+        if (id === 1) {
+          await entries.insert({ ...input, groupId: 1 });
+        } else {
+          await entries.insert({ ...input, group: { connect: 1 } });
+        }
+        expect(await entries.get(id)).toEqual({
+          id,
+          groupId: 1,
+          meta: "version 1",
+          tags: ["tag 1"],
+          details: [{ type: "Buffer", data: [7, 8] }, "root"],
+        });
+        const expected = [
+          'version 1\n\n["tag 1"]',
+          '[{"data":[7,8],"type":"Buffer"},"root"]\n\nversion 1',
+        ];
+        expect(lengthsAsked).toEqual(expected);
+        await fixture.driver.execute({
+          sql: 'UPDATE entries SET "first" = NULL, "second" = NULL WHERE id = $1',
+          parameters: [id],
+        });
+        lengthsAsked.length = 0;
+        expect(await entries.search.reindex()).toBe(2);
+        expect(lengthsAsked).toEqual(expected);
+      }
+      lengthsAsked.length = 0;
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      for (const meta of [circular, { toJSON: () => NaN }]) {
+        const row = { id: 3, meta, details: [], tags: ["tag"] };
+        const flat = entries.insert({ ...row, groupId: 1 });
+        const nested = entries.insert({ ...row, group: { connect: 1 } });
+        await expect(flat.execute()).rejects.toThrow(/cyclic|NaN/);
+        await expect(nested.execute()).rejects.toThrow(/cyclic|NaN/);
+      }
+      expect(lengthsAsked).toEqual([]);
+      expect(await entries.find(3)).toBeNull();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("nested inserts keep the model text of encoded values, and conflict updates capture them once", async () => {
+    class Label {
+      #value: string;
+      constructor(value: string) {
+        this.#value = value;
+      }
+      change() {
+        this.#value = "edited";
+      }
+      toString() {
+        return this.#value;
+      }
+    }
+    const label = customType<Label>("text", {
+      encode: (value) => `stored:${value.toString()}`,
+      decode: (value) => new Label(String(value).slice(7)),
+    });
+    const pages = table({
+      id: int.auto,
+      slug: text.unique,
+      title: label,
+      notes: many,
+    }).search((r) => ({ about: { meaning: lengths(r.title as never) } }));
+    const notes = table({
+      id: int.auto,
+      page: one(pages.notes),
+      title: label,
+      meta: jsonb<{ tags: string[] }>(),
+    }).search((r) => ({
+      about: { meaning: lengths(r.title as never, r.meta as never) },
+    }));
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ pages, notes }),
+      driver: postgres,
+      searchPath: ["public"],
+    });
+    try {
+      const { pages, notes } = fixture.database;
+      lengthsAsked.length = 0;
+      const title = new Label("child");
+      const meta = { tags: ["a"] };
+      const insert = pages.insert({
+        slug: "one",
+        title: new Label("parent"),
+        notes: { create: [{ title, meta }] },
+      });
+      title.change();
+      meta.tags.push("b");
+      await insert;
+      expect(lengthsAsked).toEqual(["parent", 'child\n\n{"tags":["a"]}']);
+      expect(await notes.search.missing()).toBe(0);
+      const update = new Label("updated");
+      const write = pages
+        .insert({ slug: "one", title: new Label("incoming") })
+        .onConflict("slug")
+        .doUpdate({ title: update });
+      update.change();
+      await write;
+      expect((await pages.by.slug("one").one()).title.toString()).toBe(
+        "updated",
+      );
+      expect(await pages.search.reindex()).toBe(1);
+      expect(lengthsAsked.at(-1)).toBe("updated");
+    } finally {
+      await fixture.close();
+    }
   });
 
   test("a key that a nested operation fills is part of the text embedded", async () => {
@@ -503,14 +963,16 @@ describe.skipIf(!withVector)("embedded writes on PostgreSQL", () => {
 
       // Several rows: those that only connect are one INSERT and one request.
       lengthsAsked.length = 0;
+      lengthBatches.length = 0;
       await database.tickets.insert([
         { category: { connect: "billing" }, subject: "one" },
         { categoryId: "shipping", subject: "two" },
         { category: { connect: "returns" }, subject: "three" },
       ]);
+      expect(lengthBatches).toEqual([3]);
       expect(lengthsAsked).toEqual([
-        "shipping\n\ntwo",
         "billing\n\none",
+        "shipping\n\ntwo",
         "returns\n\nthree",
       ]);
       await database.$transaction(async (transaction) => {

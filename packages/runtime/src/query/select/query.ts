@@ -893,9 +893,10 @@ export const createQueryFactory = (
           },
         ) {
           const plan = runnable(this[QUERY_STATE]);
+          const { size, after, before } = options;
 
           return deferredRead(
-            () => executePage(plan, options, executor),
+            () => executePage(plan, { size, after, before }, executor),
             executor,
           );
         },
@@ -903,28 +904,19 @@ export const createQueryFactory = (
           this: QueryHandle,
           options: { size: number; after?: string | null | undefined },
         ) {
-          const state = runnable(this[QUERY_STATE]);
+          const plan = runnable(this[QUERY_STATE]);
+          const { size, after: start } = options;
 
           return {
-            [Symbol.asyncIterator]: () => {
-              let after: string | null | undefined = options.after ?? null;
-
-              return {
-                next: async () => {
-                  if (after === undefined) {
-                    return { done: true as const, value: undefined };
-                  }
-
-                  const page = await executePage(
-                    state,
-                    { size: options.size, after },
-                    executor,
-                  );
-                  after = page.nextCursor ?? undefined;
-
-                  return { done: false as const, value: page };
-                },
-              };
+            // A generator queues overlapping next() calls: the following
+            // page needs the cursor returned by the preceding one.
+            async *[Symbol.asyncIterator]() {
+              let after = start;
+              do {
+                const page = await executePage(plan, { size, after }, executor);
+                after = page.nextCursor;
+                yield page;
+              } while (after !== null);
             },
           };
         },

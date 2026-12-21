@@ -260,7 +260,7 @@ export const queryJsonSemanticsTests = (): void => {
   });
 
   test("native JSONB-array membership uses structural equality and preserves SQL unknown", async () => {
-    const { database, close } = await fixture();
+    const { database, driver, close } = await fixture();
 
     try {
       const matching = prepare(
@@ -292,6 +292,15 @@ export const queryJsonSemanticsTests = (): void => {
       expect(await matching.execute({ member: reordered })).toEqual([
         { id: 1 },
       ]);
+      // The JSON document null compares unequal to the object. An SQL
+      // NULL element, as in older data, makes a failed search unknown.
+      expect(await missing.execute({ member: reordered })).toEqual(
+        [3, 4, 5, 6, 7, 8].map((id) => ({ id })),
+      );
+      await driver.execute({
+        sql: `UPDATE records SET documents = array_replace(documents, 'null'::jsonb, NULL) WHERE id IN (3, 7)`,
+        parameters: [],
+      });
       expect(await missing.execute({ member: reordered })).toEqual([
         { id: 4 },
         { id: 5 },

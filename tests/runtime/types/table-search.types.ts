@@ -132,6 +132,10 @@ database.notes.search;
 // @ts-expect-error the embedding is not a field of the row
 rows[0]?.about;
 table({ id: int.auto, body: text }).search((row) => ({
+  // @ts-expect-error "limit" is an option, not a usable search name
+  limit: { words: fullText(row.body) },
+}));
+table({ id: int.auto, body: text }).search((row) => ({
   // @ts-expect-error search() declares words with bm25() or fullText()
   x: { words: row.body },
 }));

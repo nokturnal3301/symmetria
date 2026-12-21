@@ -262,6 +262,7 @@ test("array and Standard Schema JSON defaults become typed literals", () => {
       counters: bigint.array.default([9007199254740993n]),
       seen: timestamptz.array.default([new Date("2026-01-01T00:00:00Z")]),
       settings: jsonb(settings).default({ theme: "dark" }),
+      documents: jsonb<unknown>().array.default([null, [1, 2]]),
     },
   });
   const defaults = Object.fromEntries(
@@ -276,14 +277,19 @@ test("array and Standard Schema JSON defaults become typed literals", () => {
     counters: `E'{"9007199254740993"}'::bigint[]`,
     seen: `E'{"2026-01-01T00:00:00.000Z"}'::timestamptz[]`,
     settings: `E'{"theme":"dark"}'::jsonb`,
+    documents: `E'{"null","[1,2]"}'::jsonb[]`,
   });
   expect(() =>
-    migrationSnapshot(
-      schema({
-        grid: { id: int, cells: int.array.default([[1]] as never) },
-      }).$snapshot(),
-    ),
-  ).toThrow(/unsupported default for "grid.cells"/);
+    schema({
+      grid: { id: int, cells: int.array.default([[1]] as never) },
+    }),
+  ).toThrow(/default of "grid.cells".*multidimensional arrays/);
+  // The kit still checks snapshots created before schema validation.
+  const old = schema({ grid: { id: int, cells: int.array } }).$snapshot();
+  old.tables[0]!.columns[1]!.default = { kind: "value", value: [[1]] };
+  expect(() => migrationSnapshot(old)).toThrow(
+    /unsupported default for "grid.cells"/,
+  );
 });
 
 test("a float array default keeps the sign of zero, and a snapshot saved without it gets it once", () => {

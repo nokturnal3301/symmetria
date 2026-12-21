@@ -10,6 +10,8 @@ export type Codec<Value, Input = Value> = {
 export type RuntimeCodec = {
   readonly encode: (value: never) => unknown;
   readonly decode: (value: unknown) => unknown;
+  /** Shared by separately built codecs that encode a parameter identically. */
+  readonly encoding?: string | object;
   /** SQL type for `$n::text::<cast>` parameters, such as jsonb or text[]. */
   readonly parameterCast?: string;
   /** Declared SQL type the codec decodes, such as `numeric(12,2)`; typed expressions follow it. */
@@ -22,6 +24,8 @@ export type RuntimeCodec = {
   readonly base?: string;
   /** Element codec of an array column. */
   readonly element?: RuntimeCodec;
+  /** jsonb(schema) stores the input even when validation transforms it on read. */
+  readonly storedJson?: true;
   /** Decoding returns the value as it came; row decoders skip the call. */
   readonly passthrough?: boolean;
   /**
@@ -138,11 +142,11 @@ const readNumber = (value: unknown): number =>
   typeof value === "number" ? value : Number(value);
 
 /** Double-precision floats. */
-const numberCodec = (sqlType: string): RuntimeCodec => ({
-  sqlType,
+const numberCodec: RuntimeCodec = {
+  sqlType: "double precision",
   encode: (value) => value,
   decode: readNumber,
-});
+};
 
 const single = new Float32Array(1);
 const singleBits = new Uint32Array(single.buffer);
@@ -464,6 +468,8 @@ const isArrayEntry = (entry: unknown): boolean =>
 export const arrayCodec = (
   elementType: string,
   element?: RuntimeCodec,
+  /** A validated jsonb[] cast to text[] at the statement boundary. */
+  jsonTexts = false,
 ): RuntimeCodec => {
   const type = element?.base ?? canonicalType(elementType);
   const nullable = type === "jsonb" || type === "json";
@@ -486,7 +492,7 @@ export const arrayCodec = (
             : text === "f" || text === "false"
               ? false
               : text
-      : nullable
+      : nullable && !jsonTexts
         ? (text: string): unknown => JSON.parse(text)
         : undefined;
 
@@ -503,13 +509,31 @@ export const arrayCodec = (
         throw new Error("symmetria: array columns accept arrays");
       }
 
-      const encoded = values.map((value) => {
-        if (value == null && !nullable) {
+      // map() skips holes; the driver would send a malformed literal or a
+      // NULL element that a subsequent read of this column must reject.
+      const encoded = new Array<unknown>(values.length);
+      for (let i = 0; i < encoded.length; i++) {
+        const value = values[i];
+        // A jsonb[] holds documents. SQL NULL is not the document `null`:
+        // it never matches array containment, and bypasses schema validation.
+        const entry =
+          value === null && nullable
+            ? element
+              ? element.encode(null as never)
+              : "null"
+            : encodeValue(value, element);
+        if (entry == null) {
           throw nullElement("store");
         }
-
-        return encodeValue(value, element);
-      });
+        // A custom encoder may turn an array (e.g. range bounds) into
+        // one scalar. Only a further dimension on the wire is invalid.
+        if (scalar && isArrayEntry(entry)) {
+          throw new Error(
+            "symmetria: multidimensional arrays are not supported",
+          );
+        }
+        encoded[i] = entry;
+      }
 
       // The drivers write an array with commas; this one goes as its text.
       return delimiter === ","
@@ -558,7 +582,12 @@ export const arrayCodec = (
           );
         }
 
-        return decodeValue(entry, element);
+        if (jsonTexts) {
+          return entry === null ? null : element!.decode(JSON.parse(entry));
+        }
+        return entry === null && element?.storedJson
+          ? element.decode(entry)
+          : decodeValue(entry, element);
       });
     },
     parameterCast: `${elementType}[]`,
@@ -778,7 +807,7 @@ const builtInCodec = (declared: string): RuntimeCodec | undefined => {
   }
 
   if (sqlType === "double precision") {
-    return numberCodec(sqlType);
+    return numberCodec;
   }
 
   if (sqlType === "date") {
@@ -814,6 +843,7 @@ const builtInCodec = (declared: string): RuntimeCodec | undefined => {
     return {
       // A Date is sent as its UTC ISO text; without a time zone, PostgreSQL
       // stores that wall-clock time, so those values are UTC as well.
+      encoding: sqlType,
       encode: timestampParameter(sqlType),
       decode: (value) => {
         const date =
@@ -861,10 +891,19 @@ export const codecFor = (declared: string): RuntimeCodec | undefined => {
  * them: it sees each value as written, after its `toJSON(key)`, under its key.
  */
 const refuseNonFinite = (key: string, value: unknown): unknown => {
-  if (
-    (typeof value === "number" || value instanceof Number) &&
-    !Number.isFinite(Number(value))
-  ) {
+  if (value && typeof value === "object") {
+    // JSON.stringify unboxes a Number. A proxy may hide its prototype
+    // but cannot itself be a boxed number.
+    try {
+      if (!(value instanceof Number)) {
+        return value;
+      }
+    } catch {
+      return value;
+    }
+    value = Number(value);
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
     throw new Error(
       `symmetria: a json or jsonb value cannot hold NaN or Infinity${key === "" ? "" : ` (at ${JSON.stringify(key)})`}: JSON has neither, and JSON.stringify would write null`,
     );
@@ -873,100 +912,25 @@ const refuseNonFinite = (key: string, value: unknown): unknown => {
   return value;
 };
 
-const dateToJSON = Date.prototype.toJSON;
-
 /**
- * Whether a value may hold NaN or ±Infinity where JSON.stringify writes it:
- * a quick walk of what JSON.stringify writes, calling each `toJSON(key)` as
- * it does, that may answer yes for a value that does not (a key from the
- * prototype, a getter that answers differently the second time), never no
- * for one that does. A Date's own `toJSON()` writes its text or null, never a
- * number.
+ * Check numbers as JSON.stringify writes them. A second walk cannot tell
+ * a real null from NaN if a getter or toJSON() answers differently then.
  */
-const mayHoldNonFinite = (
-  value: unknown,
-  key: string | number,
-  written = false,
-): boolean => {
-  if (typeof value === "number") {
-    return !Number.isFinite(value);
-  }
+export const stringifyJson = (value: unknown): string | undefined =>
+  JSON.stringify(value, refuseNonFinite);
 
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
-
-  if (!written) {
-    const toJSON = (value as { toJSON?: unknown }).toJSON;
-
-    if (typeof toJSON === "function") {
-      return toJSON === dateToJSON
-        ? false
-        : mayHoldNonFinite(toJSON.call(value, String(key)), key, true);
-    }
-  }
-
-  if (value instanceof Number) {
-    return !Number.isFinite(Number(value));
-  }
-
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index += 1) {
-      const item: unknown = value[index];
-
-      if (
-        typeof item === "number"
-          ? !Number.isFinite(item)
-          : typeof item === "object" &&
-            item !== null &&
-            mayHoldNonFinite(item, index)
-      ) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-  for (const name in value) {
-    const item: unknown = (value as Record<string, unknown>)[name];
-
-    if (
-      typeof item === "number"
-        ? !Number.isFinite(item)
-        : typeof item === "object" &&
-          item !== null &&
-          mayHoldNonFinite(item, name)
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-};
-
-/**
- * Matches every `null` JSON.stringify writes as a value, and a few inside
- * strings (`"a,null]"` does, `"nullable"` does not): a match is only a reason
- * to look closer.
- */
-const NULL_TOKEN = /(?:^|[[,:])null(?=[,\]}]|$)/;
-
-/**
- * A value as JSON text, refusing NaN and ±Infinity at any depth:
- * JSON.stringify writes them as null, which would store or compare JSON null.
- * Only a text that holds a `null` value can hide one, so others need no
- * second look; one that may is written again, checking each value as it is
- * written, and that text is the one returned.
- */
 export const jsonText = (value: unknown): string => {
-  const text = JSON.stringify(value);
+  const text = stringifyJson(value);
+  if (text === undefined) {
+    if (typeof value === "function" || typeof value === "symbol") {
+      cloneParameter(value); // Report the unbindable type as for other columns.
+    }
+    throw new TypeError(
+      "symmetria: a json or jsonb value must serialize to a JSON document",
+    );
+  }
 
-  return text?.includes("null") &&
-    NULL_TOKEN.test(text) &&
-    mayHoldNonFinite(value, "")
-    ? JSON.stringify(value, refuseNonFinite)
-    : text;
+  return text;
 };
 
 /**

@@ -10,8 +10,14 @@ import {
   type MetadataTraits,
 } from "../../schema/column";
 import type { WriteValue } from "../../schema/infer";
-import { codecFor, encodeValue, cloneParameter } from "../codecs";
+import {
+  codecFor,
+  encodeValue,
+  cloneParameter,
+  type RuntimeCodec,
+} from "../codecs";
 import { throwDataErrors } from "../codecs/deferred";
+import type { BoundValue } from "../write/safety/values";
 import {
   compileTemplate,
   currentScopes,
@@ -183,8 +189,52 @@ export const prepare = <
 
   return query[PREPARE_QUERY](
     scope,
-    Object.keys(definitions),
+    Object.keys(parameters),
   ) as unknown as PreparedQuery<Result, ParameterValues<Definitions>, Kind>;
+};
+
+const encoding = (codec: RuntimeCodec | undefined) =>
+  codec?.encoding ?? codec?.encode;
+
+/** One name may have several uses: different target codecs, or a LIMIT
+ * capped by first() alongside the original value in a comparison. */
+const sameEncoding = (a: PlaceholderNode, b: PlaceholderNode): boolean =>
+  a === b ||
+  (a.cap === b.cap &&
+    a.count === b.count &&
+    (encoding(a.codec) === encoding(b.codec) ||
+      (!!a.codec?.parameterCast?.endsWith("[]") &&
+        a.codec.parameterCast === b.codec?.parameterCast &&
+        !a.codec.sqlType &&
+        !b.codec.sqlType &&
+        encoding(a.codec.element) === encoding(b.codec.element))));
+
+const encodeParameter = (node: PlaceholderNode, value: unknown) => {
+  if (value === null && !node.nullable) {
+    // A non-nullable JSON parameter binds JSON null, just like a write.
+    if (node.sqlType === "jsonb" || node.sqlType === "json") {
+      return node.codec ? node.codec.encode(null as never) : "null";
+    }
+    throw new Error(`symmetria: parameter "${node.name}" cannot be null`);
+  }
+  if (
+    node.count &&
+    (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+  ) {
+    throw new Error(
+      `symmetria: parameter "${node.name}" must be a nonnegative safe integer`,
+    );
+  }
+  return encodeValue(
+    node.cap === undefined ? value : Math.min(value as number, node.cap),
+    node.codec,
+  );
+};
+
+/** One execution, shared by the split-insert key check and all its statements. */
+export type MutationBinding = {
+  readonly compile: (plan: MutationPlan) => CompiledQuery;
+  readonly bound: BoundValue;
 };
 
 export const preparePlan = (
@@ -192,7 +242,8 @@ export const preparePlan = (
   executor?: QueryExecutor,
   scope?: object,
   names: readonly string[] = [],
-  run?: (compile: (plan: MutationPlan) => CompiledQuery) => Promise<unknown>,
+  run?: (binding: MutationBinding) => Promise<unknown>,
+  check?: (bound: BoundValue) => void,
 ): PreparedQuery<unknown, Record<string, unknown>, PreparedKind> => {
   const slots = new Set<unknown>();
 
@@ -224,7 +275,9 @@ export const preparePlan = (
   const primary =
     plan.kind !== "insert" || plan.values.length ? template(plan) : undefined;
 
-  const validate = (values: Record<string, unknown>) => {
+  // Capture each input once per call. The write check, any repeated uses
+  // and every chunk of a large insert share the same encoded parameters.
+  const capture = (values: Record<string, unknown>) => {
     if (
       !values ||
       typeof values !== "object" ||
@@ -237,16 +290,36 @@ export const preparePlan = (
       );
     }
 
+    type Form = { node: PlaceholderNode; value: unknown };
+    const inputs = new Map<string, { input: unknown; forms: Form[] }>();
     for (const name of names) {
-      if (values[name] === undefined) {
+      const input = values[name];
+      if (input === undefined) {
         throw new Error(`symmetria: parameter "${name}" cannot be undefined`);
       }
+      inputs.set(name, { input, forms: [] });
     }
+    const bound = (node: PlaceholderNode): Form => {
+      const { input, forms } = inputs.get(node.name)!;
+      for (const form of forms) {
+        if (sameEncoding(form.node, node)) {
+          return form;
+        }
+      }
+      const value = throwDataErrors(() =>
+        cloneParameter(encodeParameter(node, input)),
+      );
+      const form = { node, value };
+      forms.push(form);
+      return form;
+    };
+    check?.(bound);
+    return bound;
   };
 
-  const bindValues = (
+  const bind = (
     state: SelectPlan | MutationPlan,
-    values: Record<string, unknown>,
+    bound: ReturnType<typeof capture>,
   ): CompiledQuery => {
     const statement = state === plan && primary ? primary : template(state);
     // $scope() filters bind the values current at this execution.
@@ -266,57 +339,26 @@ export const preparePlan = (
           return cloneParameter(value);
         }
 
-        const node = value as PlaceholderNode;
-        const bound = values[node.name];
-
-        if (bound === null && !node.nullable) {
-          // A JSON value that may be null (jsonb<T | null>()) binds JSON null,
-          // as a write of the same column stores it.
-          if (node.sqlType === "jsonb" || node.sqlType === "json") {
-            return node.codec ? node.codec.encode(null as never) : "null";
-          }
-
-          throw new Error(`symmetria: parameter "${node.name}" cannot be null`);
-        }
-
-        if (
-          node.count &&
-          (typeof bound !== "number" ||
-            !Number.isSafeInteger(bound) ||
-            bound < 0)
-        ) {
-          throw new Error(
-            `symmetria: parameter "${node.name}" must be a nonnegative safe integer`,
-          );
-        }
-
-        return cloneParameter(
-          encodeValue(
-            node.cap === undefined
-              ? bound
-              : Math.min(bound as number, node.cap),
-            node.codec,
-          ),
-        );
+        return cloneParameter(bound(value as PlaceholderNode).value);
       }),
     };
   };
 
-  const bind = (
-    state: SelectPlan | MutationPlan,
-    values: Record<string, unknown>,
-  ): CompiledQuery =>
-    // Values bound at execution fail it, even when bound inside a builder.
-    throwDataErrors(() => bindValues(state, values));
-
   const execute = async (values: Record<string, unknown> = {}) => {
-    validate(values);
+    const bound = capture(values);
 
     if (run) {
-      return run((state) => bind(state, values));
+      // A split INSERT may start its transaction before compiling the
+      // first cached chunk. Bind mutable inputs before that first await.
+      if (plan.kind === "insert" && plan.values.length > 1) {
+        for (const slot of slots) {
+          bound(slot as PlaceholderNode);
+        }
+      }
+      return run({ compile: (state) => bind(state, bound), bound });
     }
 
-    const result = await executeCompiled(plan, bind(plan, values), executor);
+    const result = await executeCompiled(plan, bind(plan, bound), executor);
 
     if (plan.kind === "select") {
       return result.rows;
@@ -329,11 +371,8 @@ export const preparePlan = (
     return plan.single ? (result.rows[0] ?? null) : result.rows;
   };
 
-  const toSQL = (values: Record<string, unknown> = {}) => {
-    validate(values);
-
-    return bind(plan, values);
-  };
+  const toSQL = (values: Record<string, unknown> = {}) =>
+    bind(plan, capture(values));
 
   if (plan.kind !== "select" || run) {
     return Object.freeze(Object.assign(execute, { execute, toSQL }));
@@ -344,9 +383,9 @@ export const preparePlan = (
     state: SelectPlan,
     values: Record<string, unknown>,
   ): Promise<Record<string, unknown>[]> => {
-    validate(values);
-
-    return (await executeCompiled(state, bind(state, values), executor)).rows;
+    return (
+      await executeCompiled(state, bind(state, capture(values)), executor)
+    ).rows;
   };
   // A parameterized root LIMIT keeps its SQL and binds min(value, cap), so a
   // LIMIT of 1 still reads at most one row and one() never sees a false second.
@@ -388,13 +427,13 @@ export const preparePlan = (
         const [values, options] = names.length
           ? [argumentsList[0] as Record<string, unknown>, argumentsList[1]]
           : [{}, argumentsList[0]];
-        validate(values ?? {});
+        const compiled = toSQL(values ?? {});
 
         return (await import("../../observability/inspection")).inspectQuery(
           plan,
           executor,
           options as InspectQueryOptions | undefined,
-          bind(plan, values ?? {}),
+          compiled,
         );
       },
     }),

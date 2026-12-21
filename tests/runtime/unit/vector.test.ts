@@ -11,7 +11,7 @@ import {
   coalesce,
   lag,
 } from "../../../packages/runtime/src";
-import { vector } from "../../../packages/runtime/src/entries/vector";
+import { vector, halfvec } from "../../../packages/runtime/src/entries/vector";
 import { migrationSnapshot } from "../../../packages/kit/src";
 
 const documents = table({
@@ -78,6 +78,41 @@ test("distance operators compile with a cast vector parameter and no array metho
   expect(query.parameters[1]).toBe(0.5);
 });
 
+test("a repeated vector parameter shares components only across matching declarations", () => {
+  const db = schema({
+    points: {
+      id: int,
+      a: vector(2),
+      b: vector(2),
+      c: halfvec(2),
+      d: halfvec(2),
+      e: vector(3),
+    },
+  });
+  const write = prepare({ v: vector(2), h: halfvec(2) }, (p) =>
+    db.points.byId(1).update({ a: p.v, b: p.v, c: p.h, d: p.h }),
+  );
+  let reads = 0;
+  const input = () => Object.defineProperty([0, 0], 0, { get: () => ++reads });
+  expect(write.toSQL({ v: input(), h: input() }).parameters).toEqual([
+    "[1,0]",
+    "[1,0]",
+    "[2,0]",
+    "[2,0]",
+    1,
+  ]);
+  const dimensions = prepare({ v: vector(2) }, (p) =>
+    db.points.byId(1).update({ a: p.v, e: p.v }),
+  );
+  expect(() => dimensions.toSQL({ v: [1, 2] })).toThrow(
+    "vector(3) expects 3 numbers",
+  );
+  const range = prepare({ v: vector(2) }, (p) =>
+    db.points.byId(1).update({ a: p.v, c: p.v }),
+  );
+  expect(() => range.toSQL({ v: [1, 1e10] })).toThrow("range for halfvec");
+});
+
 test("prepared vector parameters and writes encode embeddings as pgvector text", () => {
   const nearest = prepare({ query: vector(3), size: int }, (parameters) =>
     model.documents((doc) => ({ id: doc.id }), {
@@ -101,6 +136,15 @@ test("prepared vector parameters and writes encode embeddings as pgvector text",
       .insert({ content: "bad", embedding: [1, Number.NaN, 3] })
       .toSQL(),
   ).toThrow(/finite numbers/);
+  expect(() => nearest.toSQL({ query: new Array<number>(3), size: 2 })).toThrow(
+    /finite numbers/,
+  );
+  expect(() => nearest.toSQL({ query: [1, 2, 1e90], size: 2 })).toThrow(
+    /in range/,
+  );
+  expect(() => nearest.toSQL({ query: [1, 2], size: 2 })).toThrow(
+    /expects 3 numbers/,
+  );
 });
 
 test("vector indexes render operator classes, access methods and storage options", () => {
@@ -286,7 +330,7 @@ test("the order columns of an IVFFlat scan are named like no selected field", ()
     .toSQL();
 
   expect(sql).toContain(
-    '"places"."id" AS "__symmetria_order_0", ("places"."at" <-> (SELECT $2::text::vector)) AS "__symmetria_order_0_"',
+    '"places"."id" AS "__symmetria_order_0", ("places"."at" <-> (SELECT $1::text::vector)) AS "__symmetria_order_0_"',
   );
   expect(sql).toStartWith('SELECT "__symmetria_order_0"\n');
   expect(sql).toEndWith('ORDER BY "__symmetria_order_0_" + 0 ASC');

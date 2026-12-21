@@ -525,7 +525,9 @@ primary key or of one unique key: `get({ name: "Ada" })` for the table above, or
 `find({ tenant: "team", handle: "ada" })` for a unique index over two columns.
 
 Both take a shape as a second argument and reject (rather than throw) for a
-malformed key or an object that is not a key of the table.
+malformed key or an object that is not a key of the table. They read the key
+when called, so reusing the key object before `await` cannot change the lookup.
+An empty object is never a key, even on a table without a primary key.
 
 `get(42)` is `byId(42).one()` and `find(42)` is `byId(42).maybeOne()`; the
 longer form is a query like any other, for a lock, a write or another terminal.
@@ -1522,12 +1524,17 @@ for await (const page of pageQuery.pages({ size: 500 })) {
 
 Instead of skipping rows with `OFFSET`, PostgreSQL compares the ordering keys
 with the last row of the previous page. Symmetria requests one extra row to tell
-whether another page exists.
+whether another page exists. `page()` and `pages()` capture the size and cursor
+when called. Each iterator starts at that cursor. Overlapping `next()` calls on
+the same iterator run in order, each using the preceding page's cursor.
 
 ORDER BY must use root columns, computed fields or raw SQL over root columns,
 and include a full PK or a non-null unique column. Both directions and NULLS
 FIRST/LAST work; ordering keys can be omitted from the projection. Cursor values
 preserve PostgreSQL timestamp microseconds, array bounds and storage precision.
+Dates and timestamps use ISO form, and floating-point keys keep enough digits to
+recover the original value even if the session prints fewer. Negative intervals
+keep the sign of their time component across changes to `IntervalStyle`.
 
 Long text sort keys produce proportionally long cursors. Cursors are checked
 against the query, its parameters (including distinct `NaN`, `Infinity` and
@@ -1972,6 +1979,10 @@ and 1, and `one()` / `maybeOne()` the smaller of the limit and 2 to detect a
 second row: a limit of 1 therefore reads at most one row and never reports two,
 and a limit of 0 finds none.
 
+Each execution reads a named parameter once. A repeated parameter uses the same
+encoded value in the filter, in assignments and across the statements of a split
+insert. Different column codecs still encode the input separately.
+
 `$scope()` values are not frozen into a prepared query: each execution binds the
 current ones (see [scoped databases](#scoped-databases)).
 
@@ -2098,8 +2109,9 @@ With `returning()`, `insert(object)` resolves to one row (`null` when
 resolve to arrays.
 
 `bigint` columns accept safe integers on write and in comparisons. Relation
-paths in `where()` compile to a primary-key subquery
-(`WHERE "posts"."id" IN (SELECT ... JOIN ...)`), so they need a primary key.
+paths in `where()` require a primary key and compile to `WHERE EXISTS (…)`. At
+PostgreSQL's default isolation level, if a write waits for another writer to
+change a post's author, the filter checks the post's current `authorId`.
 
 ### Whole-table writes
 
@@ -2235,8 +2247,9 @@ Generated and computed fields cannot be written through the shorthand.
 PostgreSQL refuses to `DO UPDATE` the same row twice in one statement, and a
 large insert split into several statements would otherwise let the later
 duplicate win silently, so two rows with the same conflict key reject with code
-`SYMMETRIA_DUPLICATE_CONFLICT_KEY` before anything is sent, whatever the size;
-merge or remove the duplicates first.
+`SYMMETRIA_DUPLICATE_CONFLICT_KEY`, whatever the size. For a split upsert,
+Symmetria checks the keys, including bound `prepare()` parameters, before
+writing the first row. Merge or remove the duplicates first.
 
 PostgreSQL's column type and sorting rules determine what counts as a duplicate.
 Two different inputs can still represent **one key**:
@@ -3031,7 +3044,8 @@ a JSON path. Both representations read back as null and follow the same
 
 JSON has no representation for non-finite numbers. Symmetria rejects them at any
 depth in a document, path value or parameter instead of silently substituting
-null as `JSON.stringify` would.
+null as `JSON.stringify` would. A top-level `toJSON()` must return a value that
+serializes to a JSON document; returning `undefined` fails the write.
 
 Defaults are checked like writes when you build the schema. A function, a
 fractional integer, an invalid JSON number or null for a required non-JSON
@@ -3073,7 +3087,9 @@ as text. Bun.SQL first converts a date to a JavaScript Date, whose range ends on
 
 `jsonb(schema)` accepts [Standard Schema](https://standardschema.dev) validators
 such as Zod, Valibot and ArkType. The database stores the **input**. A read
-returns the validated **output**.
+returns the validated **output**. When serialization changes the input, for
+example through `toJSON()`, both the original and the serialized document must
+pass validation.
 
 For example, this schema accepts a timestamp string and returns a Date:
 
@@ -3099,6 +3115,15 @@ const payload = jsonb(
 with `log.history.path(0)` runs the schema, just like reading the column. Going
 one level deeper with `path(0, "at")` returns the string. Comparison values
 still use the input type.
+
+A JSON `null` in a validated field or array element goes through the schema. SQL
+NULL and a missing array element read as `null`. For example, if the schema
+converts `null` to `"nil"`, the first element of `[null]` reads as `"nil"` and
+the missing second element reads as `null`. This also works for plain columns
+nested in an object in a CTE or derived table. If an intermediate query has
+already combined the two nulls into a single JSON value (for example in a
+recursive CTE or a custom SQL expression), select the validated column
+separately to retain the distinction.
 
 This distinction also applies to a nested object returned through a relation,
 selected query or CTE. For example, `audit.path("entry")` reads the validated
@@ -3546,12 +3571,16 @@ write too.
 
 Drop them in SQL where such data exists, for example
 ``sql.of(bigint.array)`array_remove(${post.scores}, NULL)` ``. `jsonb` arrays
-are the exception: JSON `null` is one of their values.
+are the exception: an explicit `null` element is the JSON document `null`,
+checked by the element schema if there is one. A gap in the array is invalid.
+Earlier versions wrote a SQL NULL element instead. If existing elements were
+intended as JSON null, `array_replace(docs, NULL, 'null'::jsonb)` converts them
+so `contains([null])` and `overlaps([null])` can match them.
 
-An array column also has one dimension: a value of two or more, which only SQL
-written outside Symmetria stores, throws when it is read
-(`multidimensional arrays are not supported`) rather than come back as wrong
-elements.
+An array column has one dimension. Symmetria rejects additional dimensions on
+write and read (`multidimensional arrays are not supported`). A JSON document
+can itself be an array, as can the input to a custom codec that writes one
+scalar per element.
 
 ## Full-text search
 
@@ -3802,11 +3831,14 @@ An HNSW index is approximate in a way that can silently lose rows: it picks
 filters afterwards, so `limit: 100`, or a `where` that most neighbours fail,
 would return fewer rows than exist.
 
-Every query ordered by an ascending distance with a `limit` therefore widens the
-index scan for its own statement: the index returns as many rows as `limit` and
-`offset` ask for (1000 is pgvector's ceiling) and, from pgvector 0.8, keeps
-scanning in exact order until enough rows pass the filters
-(`hnsw.iterative_scan = strict_order`).
+When the first sort key is an ascending distance and the query has a `limit`,
+Symmetria widens the index scan for that statement. It asks for enough rows to
+cover `limit` and `offset` (up to 1,000 initially). From pgvector 0.8 the scan
+can continue in distance order until enough rows pass the filters
+(`hnsw.iterative_scan = strict_order`). Even then, HNSW can run out of reachable
+rows, especially when many vectors are identical. For a declared HNSW index,
+Symmetria retries a short page with an exact sort in the same statement, before
+applying `offset`. A full page of defined distances needs no second scan.
 
 The settings are made with `set_config(…, true)`, which lasts for the
 transaction; outside `$transaction()` that is the one statement. A filter that
@@ -3828,9 +3860,27 @@ what `await` returns. Inside `$transaction()` the setting is back to its earlier
 value once the cursor is declared.
 
 The same rules apply when you select the distance in a CTE or derived table and
-order by it outside. A window ordered by distance ranks the full input unless it
-shares a limited nearest-neighbour scan with the surrounding `SELECT`, as in
-`table.search()`.
+order by it outside. A distance after another sort key uses an exact sort, even
+if a filter fixes that first key to a single value. `minimum()` of a distance,
+`groupBy` and `distinct` also use exact distances: PostgreSQL could otherwise
+use the approximate index even without an explicit `orderBy`.
+
+Neither index stores `NULL`. A distance sort on a nullable vector column uses an
+exact sort unless a filter such as `row.embedding.isNot(null)` excludes those
+rows. `table.search()` supplies that filter. Cosine indexes also omit zero
+vectors, which have no direction. For an ordinary `cosineDistance()` sort with a
+declared cosine index, Symmetria falls back to an exact sort if the index cannot
+fill the requested page with defined distances. This includes zero vectors in
+their PostgreSQL order (`NaN` sorts after all finite distances in ascending
+order). If repeating the scan could take a lock or run a user-provided SQL
+expression twice, Symmetria uses one exact sort instead. This includes SQL
+inside a join condition, a subquery or a derived table.
+
+Window aggregates, `lead()` and `lag()` use the full input, even with a `limit`.
+Window positions over a declared HNSW or IVFFlat index use an exact sort.
+Sorting rows after the scan would be too late to correct their positions.
+Symmetria also protects a distance expression interpolated into a `sql`
+template, for example in a custom `MIN` or a window's `ORDER BY`.
 
 `schema(defs, { extensions: ["vector"] })` records the extension in the
 snapshot: generated migrations start with `CREATE EXTENSION IF NOT EXISTS`,
@@ -3889,8 +3939,9 @@ const found = await db.chunks.search(
 
 ### Word and vector indexes
 
-Choose any name for a search. You can declare several together or call
-`.search()` more than once.
+Choose a name other than `where`, `limit` or `candidates`: these are options of
+`search()`. You can declare several searches together or call `.search()` more
+than once.
 
 The `pg_search` extension allows one BM25 index per table. To search more
 columns, include them in that index or use PostgreSQL's built-in full-text
@@ -4035,11 +4086,10 @@ A row whose embedded column is a foreign key that a nested operation fills
 embedded the same way, when the nested write inserts it with the key in place,
 so its text holds the key.
 
-Where the nested write sends that key, or another embedded column of the row, as
-PostgreSQL stores it rather than as a value (a column that is not an integer,
-text, uuid, boolean or enum, such as a `numeric`, a `timestamptz` or an array,
-or one with a `customType()`), the text is not known and the row is written
-without an embedding for `reindex()` to compute.
+If the nested write copies a key as a SQL expression to preserve its exact
+stored value (for example, a `timestamptz` with microseconds), the row is
+written without that embedding for `reindex()` to compute. A value you supply
+directly, including a `customType()` value, is available to the model.
 
 A row that brings its own (`{ ...row, about: vector }`) is written as it is.
 
@@ -4055,21 +4105,36 @@ listed the columns in the search.
 | Bytes                           | PostgreSQL hexadecimal notation, such as `\x0102`                                                                                   |
 | Array or object                 | JSON with sorted object keys, including in JSON columns. Arrays of bytes or `real` use the same conversions as individual elements. |
 
+For a JSON column the model reads the JSON sent to PostgreSQL, including the
+result of a custom `toJSON()` method. In a `jsonb[]` column each element is a
+separate JSON document.
+
 A row whose text is empty or only spaces (as JavaScript's `\s` counts them,
 no-break spaces and byte order marks included), or not known before PostgreSQL
 writes it, is written without an embedding (`NULL`) for `reindex()` to compute:
-a column given as a SQL expression, a column left out that has a default, and a
-column an upsert leaves out, which the existing row keeps.
+a column given as a SQL expression or a column left out that has a default. An
+upsert that inserts a new row embeds it just like an insert, including when you
+omit a nullable source with no default.
 
 An upsert's update list (`update: [...]`, `doUpdate(...)`) that names every
-embedded column updates the embedding with them; one that names only some of
-them clears it, since the stored text is partly unknown.
+source column updates the embedding with them, whether you supplied it or the
+model computed it. A `doUpdate()` callback can also copy every source directly
+from its second argument (`excluded`). A list that names only some of the
+sources clears the embedding, since the stored text is partly unknown. If none
+of its sources are updated, the existing embedding stays in place unless
+explicitly replaced. These rules apply separately to each search on the table.
+
+Build the write with the values you want to store. A write that waits for a
+model captures the row, supplied vectors and update list when you build it.
+Editing those inputs later cannot change the text the model sees or the values
+that go with it. For a single-statement insert or upsert, `doUpdate()`, its
+`where` condition and `returning()` callbacks run once when you build the write.
+Reusing it asks the model again without rebuilding those expressions.
 
 If the model fails, the write is rejected and nothing is sent. A write the rows
 already fail (a missing required column, a value its column cannot hold, an
 unknown column, a chained call that cannot be made) is rejected before the model
-is asked: the write is built once to check it, so the callbacks of its chained
-calls (`where`, `doUpdate`, `returning`) run twice.
+is asked.
 
 A nested insert checks each level's rows when that level is written, so a
 mistake in a child row is found after the model answered for the rows above it.
@@ -4097,6 +4162,13 @@ An `UPDATE` that changes one of the embedded columns sets the embedding to
 `NULL` in the same statement, because it would describe the old text; an
 `UPDATE` that sets the embedding itself keeps what it sets.
 
+If an embedding includes a foreign key with `onUpdate.cascade` or `setNull`,
+PostgreSQL can change that key when the parent changes. Kit generates a trigger
+on the referencing table that clears the affected embeddings in the same
+operation. On an existing schema, generate and apply the migration to install
+it. The migration preserves existing vectors. If earlier cascades left stale
+vectors, set those embeddings to `NULL` before running `reindex()`.
+
 The row is found by its words meanwhile. `await db.chunks.search.reindex()`
 computes every missing embedding and resolves to the number of rows it embedded.
 Use it after adding a search to a table that already contains data:
@@ -4118,8 +4190,11 @@ The available options are:
 - `order: "desc"` starts from the highest primary key instead of the lowest:
   with increasing keys (`int.auto`, `uuid.v7`) the newest rows come first.
 
-`reindex()` reads each row's values through their codecs, as a query reads them,
-and builds the text as an insert does.
+`reindex()` reads each row's values through their codecs and builds the text as
+an insert does. For `jsonb(schema)` and its arrays, it validates and embeds the
+stored input, before any read transform. It uses a consistent spelling across
+connections: UTC for timestamps with time zones, hex for bytes and ISO 8601 for
+intervals. It compares floating-point values at full precision.
 
 So a row gets the text an insert of the values read gets; where PostgreSQL
 stores a value in its own form (a uuid's letter case, a `numeric`'s scale, an
@@ -4137,7 +4212,8 @@ and is read again by each call.
 
 A row whose embedded columns change while the model is answering keeps no
 embedding of the old values: it is skipped and embedded by the next call. A row
-that got an embedding in the meantime keeps it.
+that got an embedding in the meantime keeps it. `reindex()` checks `where` again
+when writing, so a row that no longer matches is skipped too.
 
 Rows are found and paged by their primary key as stored, so a key that reads in
 another form (a `timestamptz` with microseconds, which a `Date` does not hold, a
@@ -4163,6 +4239,11 @@ A string is matched by words where the search declares them and embedded by the
 model where it declares a meaning. An array is an embedding you computed
 yourself, and `{ text, vector }` gives both without a call to the model. Any
 word of the question may match: a question shares few words with its answer.
+
+Give `search()` a nonzero vector whose cosine distance is defined at the
+column's precision. A stored zero vector gets no rank by meaning; its row can
+still match by words. If `where` joins several matching children, their parent
+counts once in the ranking, in `missing()` and in each `reindex()` batch.
 
 PostgreSQL's parser makes the words of a full-text question as it made the
 document's. Each word is asked bare and, where characters surround it that the
@@ -4191,9 +4272,10 @@ that pass the filter, up to 10,001.
 
 Up to 10,000 of them are ranked exactly, one by one, which a filter on an
 indexed column (a tenant, an owner, a note) makes a matter of milliseconds; more
-than that are ranked through the vector index, which then keeps scanning until
-`candidates` rows have passed the filter. An empty question finds nothing and
-asks no model.
+than that use the vector index. If it runs out before finding `candidates`
+matches, the statement retries with an exact sort. It assigns positions to the
+final candidates after excluding zero vectors. An empty question finds nothing
+and asks no model.
 
 Each way of searching is a ranked list of primary keys in a CTE, limited to
 `candidates`; several lists are merged by reciprocal rank fusion, where a row
@@ -4207,6 +4289,8 @@ primary key.
 If the model fails at search time and the search also declares words, the rows
 are found by words alone and the result says so: `rows.partial` is
 `{ search: "about", error }`. A search that has only a meaning rejects instead.
+An answer with missing components, the wrong number of vectors, a zero vector or
+numbers too large or small for cosine distance counts as a model failure.
 
 ### Change an existing search
 
@@ -4372,7 +4456,7 @@ await tenant.posts.byId(7).update({ tenantId: otherTenantId });
 
 Scope callbacks, UPDATE values and RETURNING callbacks see the table's columns
 only; a relation path there is reported as such. Filter through relations in
-`where()`, which compiles to a primary-key subquery.
+`where()`, which checks related rows with `EXISTS`.
 
 `$scope()` returns a database with the same type whose reads, updates and
 deletes of the scoped tables carry the predicate: root queries, `byId()`, unique
@@ -4722,10 +4806,11 @@ both are checked against the column's JSON type, as for `path()`, and the value
 must be what that type holds there (`null` only where the type allows it, stored
 as JSON `null`).
 
-The value is bound as JSON text, the keys as text parameters. A column or
-expression is accepted as the value too and stored in its JSON form
-(`to_jsonb`), SQL NULL as JSON `null`. Calls chain, and the result is a jsonb
-expression like the column: it can be assigned in `update()` or selected.
+The path is read once and cannot contain gaps. The value is bound as JSON text,
+the keys as text parameters. A column or expression is accepted as the value too
+and stored in its JSON form (`to_jsonb`), SQL NULL as JSON `null`. Calls chain,
+and the result is a jsonb expression like the column: it can be assigned in
+`update()` or selected.
 
 `set()` compiles to `jsonb_set(…, true)` and behaves like it, except for a
 document that is JSON `null`:
