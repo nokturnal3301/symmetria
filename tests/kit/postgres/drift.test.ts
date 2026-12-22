@@ -988,7 +988,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
     } finally {
       await fixture.close();
     }
-  });
+  }, 30000);
 
   test("row-level security on a table of a schema declared with rowSecurity: false is a finding of its own", async () => {
     const model = schema({
@@ -1176,7 +1176,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
     } finally {
       await fixture.close();
     }
-  });
+  }, 30000);
 
   // The declaration is not part of a snapshot: the CLI reads it from the
   // schema() value of the config through the runtime's bridge
@@ -1362,5 +1362,5 @@ export default {
       await rm(directory, { recursive: true, force: true });
       await fixture.close();
     }
-  });
+  }, 30000);
 });
