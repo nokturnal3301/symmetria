@@ -20,6 +20,7 @@ import {
   maximum,
   over,
   sql,
+  and,
   type CompiledQuery,
   type InferSource,
 } from "../../../packages/runtime/src";
@@ -657,6 +658,52 @@ test("update() and delete() take their filter as an option", async () => {
   );
   expect(() => database.posts.delete({ wher: {} } as never)).toThrow(
     'unknown delete() option "wher"',
+  );
+  // A write's filter callback may ask an object of the application through
+  // a method named like a comparison (a role helper's is(), Express's
+  // req.is()) and leave a condition out on one branch: the rows are the
+  // ones the returned condition names, and nothing is refused. Only the
+  // lost condition's own call, by its column's key and its method, is.
+  const user = {
+    roles: ["editor"],
+    is(role: string) {
+      return this.roles.includes(role);
+    },
+  };
+  const written = (source: string) =>
+    new Function("user", "and", `return (${source});`)(user, and) as never;
+
+  for (const [where, sent] of [
+    [
+      'p=>{const own=p.authorId.is(7);const fresh=p.version.above(1);if(!user.is("editor"))return and(own,fresh);return fresh}',
+      'WHERE "posts"."version" > $1',
+    ],
+    [
+      'p=>{const own=p.authorId.is(7);const fresh=p.version.above(1);if(user.is("admin")&&own)return undefined;return user.is("editor")?fresh:and(own,fresh)}',
+      'WHERE "posts"."version" > $1',
+    ],
+    [
+      'p=>{const own=p.authorId.is(7),fresh=p.version.above(1),list=[fresh];return user.is("author")&&list.push(own),list}',
+      'WHERE ("posts"."version" > $1)',
+    ],
+  ] as const) {
+    expect([
+      where,
+      database.posts.delete({ where: written(where) }).toSQL().sql,
+    ]).toEqual([where, `DELETE FROM "posts"\n${sent}`]);
+    expect(
+      database.posts.update({ title: "x" }).where(written(where)).toSQL().sql,
+    ).toEndWith(sent.replace("$1", "$2"));
+  }
+
+  expect(() =>
+    database.posts.delete({
+      where: written(
+        'p=>user.is("editor")&&p.authorId.is(7)&&p.version.above(1)',
+      ),
+    }),
+  ).toThrow(
+    "symmetria: delete() where: the condition authorId.is(…) was built in the callback and is not part of what it returned",
   );
 });
 

@@ -16,6 +16,7 @@ import {
 } from "../query/codecs";
 import { canonicalType } from "../query/codecs/type-names";
 import type { Decimal } from "../query/expressions/column-types";
+import { COLUMN_EXPRESSION } from "../query/expressions/nodes";
 
 export const COLUMN_CODEC = Symbol("symmetria.column.codec");
 
@@ -358,6 +359,23 @@ const refuseSqlText = (
   );
 };
 
+/**
+ * `timestamptz.default(now())`, `date.default(today())`: an expression of a
+ * query, which lives in a query, where a default is a value or SQL written
+ * with the `sql` tag.
+ */
+const refuseExpressionDefault = (definition: ColumnDefinition): never => {
+  throw new Error(
+    `symmetria: default() takes a value, and it is given an expression of a query, such as now() or today(). Write ${
+      /^timestamp/.test(definition.sqlType)
+        ? `${builderName(definition.sqlType)}.now for DEFAULT now(), or default(sql\`…\`) for another SQL expression`
+        : definition.sqlType === "date"
+          ? "default(sql`CURRENT_DATE`) for the current date, or default(sql`…`) for another SQL expression"
+          : "default(sql`…`) for a SQL expression"
+    }`,
+  );
+};
+
 /** How each builder is written, where it is not its SQL type's name. */
 const BUILDER_NAMES: Readonly<Record<string, string>> = Object.freeze({
   integer: "int",
@@ -615,6 +633,16 @@ const makeColumn = (
 
       if (typeof value === "string") {
         refuseSqlText(definition, codec, value);
+      }
+
+      // A `sql` template is an expression too; its brand makes it a default.
+      if (
+        !isSql &&
+        typeof value === "object" &&
+        value !== null &&
+        COLUMN_EXPRESSION in value
+      ) {
+        refuseExpressionDefault(definition);
       }
 
       return chain(

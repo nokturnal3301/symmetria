@@ -10,7 +10,7 @@ import {
   rm,
   symlink,
 } from "node:fs/promises";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import { schema, table, int, text, index } from "../../../packages/runtime/src";
 import { embedder } from "../../../packages/runtime/src/entries/search";
 import {
@@ -22,6 +22,7 @@ import {
 import {
   exportsValue,
   importClause,
+  importSpelling,
   initializeProject,
 } from "../../../packages/kit/src/cli/scaffold";
 import {
@@ -32,7 +33,9 @@ import {
 } from "../../../packages/kit/src/cli/agents";
 import {
   configLoadError,
+  fallbackSpecifiers,
   loadErrorLocation,
+  typescriptSiblings,
 } from "../../../packages/kit/src/cli/context";
 import { renameHint } from "../../../packages/kit/src/migrations/files";
 import {
@@ -439,7 +442,7 @@ test("init wires the config to an existing schema module's export, or creates no
     expect(
       await readFile(join(wired, "symmetria.config.ts"), "utf8"),
     ).toContain(
-      'import { schemaV1 as appSchema } from "./src/database/schema";',
+      'import { schemaV1 as appSchema } from "./src/database/schema.ts";',
     );
     expect(await readFile(join(wired, "src/database/schema.ts"), "utf8")).toBe(
       own,
@@ -1333,6 +1336,373 @@ test("init prints portable commands for the official CLI package", () =>
     );
   }));
 
+test("init spells the imports between its files as the project's tsconfig takes them: each spelling type-checks and loads", () =>
+  withMigrationDirectory(async (directory) => {
+    const root = JSON.parse(await readFile("tsconfig.json", "utf8"));
+    // The packages by their sources, as this repository's tsconfig maps them:
+    // what lets Bun load the generated modules without a build.
+    const paths = Object.fromEntries(
+      Object.entries(
+        root.compilerOptions.paths as Record<string, string[]>,
+      ).map(([name, targets]) => [
+        name,
+        targets.map((target) => resolve(target)),
+      ]),
+    );
+    // For the type check the packages are a few declarations: the sources
+    // are written for another module setting than the one under test.
+    const declarations = `declare module "symmetria" {
+  export const table: (columns: Record<string, unknown>) => { readonly kind: "table" };
+  export const uuid: { v4: { brand(name: string): unknown } };
+  export const text: { unique: unknown };
+  export const schema: (tables: Record<string, unknown>) => { readonly kind: "schema" };
+  export const createDatabase: (options: { schema: unknown; driver: unknown }) => unknown;
+}
+declare module "symmetria/driver" {
+  export const postgres: (options: { url: string }) => unknown;
+}
+declare module "symmetria-kit" {
+  export const defineMigrationConfig: <Config>(config: Config) => Config;
+}
+declare const process: { env: Record<string, string | undefined> };
+`;
+    const imports = async (project: string) =>
+      (
+        await Promise.all(
+          [
+            "symmetria.config.ts",
+            "src/database/index.ts",
+            "src/database/schema.ts",
+          ].map((file) => readFile(join(project, file), "utf8")),
+        )
+      )
+        .join("")
+        .match(/from "\.[^"]*"/g);
+    /** The errors tsc reports for the project, and whether generate loads its config and schema. */
+    const checked = async (project: string) => {
+      await writeFile(join(project, "packages.d.ts"), declarations);
+      await writeFile(
+        join(project, "tsconfig.check.json"),
+        JSON.stringify({
+          extends: "./tsconfig.json",
+          compilerOptions: { paths: {}, types: [] },
+        }),
+      );
+      const child = Bun.spawn(
+        [
+          resolve("node_modules/.bin/tsc"),
+          "-p",
+          join(project, "tsconfig.check.json"),
+          "--pretty",
+          "false",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [errors] = await Promise.all([
+        new Response(child.stdout).text(),
+        child.exited,
+      ]);
+      const generated = await run(project, "generate", "initial");
+
+      return [errors.trim(), generated.exitCode, generated.stderr];
+    };
+    const tsconfig = (compilerOptions: Record<string, unknown>) =>
+      // With a comment and a trailing comma, as tsconfig.json may have them.
+      `{\n  // written by the test\n  "compilerOptions": ${JSON.stringify({ target: "esnext", strict: true, noEmit: true, skipLibCheck: true, paths, ...compilerOptions })},\n  "include": ["**/*.ts"], /* every file */\n}\n`;
+    const node = { module: "nodenext", moduleResolution: "nodenext" };
+    const bundler = { module: "esnext", moduleResolution: "bundler" };
+
+    for (const [name, compilerOptions, extension] of [
+      // What `tsc --init` writes: the file that will run is named.
+      ["nodenext", node, ".js"],
+      ["node16", { module: "node16", moduleResolution: "node16" }, ".js"],
+      ["nodenext-module-only", { module: "NodeNext" }, ".js"],
+      // What Next.js writes, and a bundler's `module: preserve`.
+      ["bundler", bundler, ""],
+      ["preserve", { module: "preserve" }, ""],
+      // Either flag lets a TypeScript file be named as it is.
+      ["nodenext-allow", { ...node, allowImportingTsExtensions: true }, ".ts"],
+      [
+        "nodenext-rewrite",
+        { ...node, rewriteRelativeImportExtensions: true },
+        ".ts",
+      ],
+      [
+        "node16-allow",
+        {
+          module: "node16",
+          moduleResolution: "node16",
+          allowImportingTsExtensions: true,
+        },
+        ".ts",
+      ],
+      [
+        "bundler-allow",
+        { ...bundler, allowImportingTsExtensions: true },
+        ".ts",
+      ],
+    ] as const) {
+      const project = join(directory, name);
+      await mkdir(project);
+      await writeFile(join(project, "package.json"), '{ "type": "module" }\n');
+      await writeFile(
+        join(project, "tsconfig.json"),
+        tsconfig(compilerOptions),
+      );
+
+      const result = await run(project, "init", "--no-ai", "--json");
+
+      expect([name, JSON.parse(result.stdout).importExtension]).toEqual([
+        name,
+        extension,
+      ]);
+      // One spelling for every import between the files.
+      expect([name, await imports(project)]).toEqual([
+        name,
+        [
+          `from "./src/database/schema${extension}"`,
+          `from "./schema${extension}"`,
+          `from "./tables/users${extension}"`,
+        ],
+      ]);
+      expect([name, ...(await checked(project))]).toEqual([name, "", 0, ""]);
+    }
+
+    // The settings of a file the project's tsconfig extends count, its own
+    // over them; so does a tsconfig above the project's directory.
+    const extended = join(directory, "extended/app");
+    await mkdir(extended, { recursive: true });
+    await writeFile(
+      join(directory, "base.json"),
+      tsconfig({ ...node, allowImportingTsExtensions: true }),
+    );
+    await writeFile(
+      join(directory, "extended/tsconfig.json"),
+      '{ "extends": ["../base"], "compilerOptions": { "allowImportingTsExtensions": false } }',
+    );
+    expect(await importSpelling(extended)).toEqual({
+      extension: ".js",
+      tsconfig: join(directory, "extended/tsconfig.json"),
+    });
+    await writeFile(
+      join(directory, "extended/tsconfig.json"),
+      '{ "extends": "../base.json" }',
+    );
+    expect((await importSpelling(extended)).extension).toBe(".ts");
+
+    // A package is found as TypeScript finds it: in node_modules at or above
+    // the extending file, by the `tsconfig` field of its package.json or the
+    // tsconfig.json at its root, never by its `main`; a path inside it as
+    // written, with `.json` added, or as a directory with a tsconfig.json.
+    const put = async (path: string, value: unknown) => {
+      await mkdir(dirname(join(directory, path)), { recursive: true });
+      await writeFile(
+        join(directory, path),
+        typeof value === "string" ? value : JSON.stringify(value),
+      );
+    };
+    const base = { compilerOptions: node };
+
+    await put("node_modules/with-main/package.json", { main: "index.js" });
+    await put("node_modules/with-main/index.js", "module.exports = {};\n");
+    await put("node_modules/with-main/tsconfig.json", base);
+    await put("node_modules/with-field/package.json", {
+      main: "index.js",
+      tsconfig: "./configs/base",
+    });
+    await put("node_modules/with-field/index.js", "module.exports = {};\n");
+    await put("node_modules/with-field/configs/base.json", base);
+    await put("node_modules/@scope/base/package.json", {});
+    await put("node_modules/@scope/base/tsconfig.json", base);
+    await put("node_modules/@scope/base/strict.json", {
+      extends: "./tsconfig.json",
+      compilerOptions: { allowImportingTsExtensions: true },
+    });
+    await put("node_modules/@scope/base/next/tsconfig.json", {
+      compilerOptions: bundler,
+    });
+
+    for (const [name, extension] of [
+      ["with-main", ".js"],
+      ["with-field", ".js"],
+      ["@scope/base", ".js"],
+      ["@scope/base/tsconfig.json", ".js"],
+      ["@scope/base/tsconfig", ".js"],
+      ["@scope/base/strict", ".ts"],
+      ["@scope/base/next", ""],
+      // Without `./` a name is a package, even with such a file beside.
+      ["base.json", ""],
+      ["not-installed", ""],
+      ["@scope/base/absent.json", ""],
+    ] as const) {
+      await put("extended/tsconfig.json", { extends: name });
+      expect([name, (await importSpelling(extended)).extension]).toEqual([
+        name,
+        extension,
+      ]);
+    }
+
+    // A base that is not found does not stop init: what the file itself
+    // says is left.
+    await put("extended/tsconfig.json", {
+      extends: ["not-installed", "./absent"],
+      compilerOptions: { module: "node20" },
+    });
+    await put("extended/app/package.json", { type: "module" });
+    expect(
+      JSON.parse((await run(extended, "init", "--no-ai", "--json")).stdout)
+        .importExtension,
+    ).toBe(".js");
+
+    // Without a tsconfig nothing is known: the files name each other as
+    // they are, which Node and Bun run, and init says which flag that needs.
+    const bare = join(directory, "bare");
+    await mkdir(bare);
+    const first = await run(bare, "init", "--no-ai");
+
+    expect(first.stdout).toEndWith(
+      [
+        "",
+        "  No tsconfig.json was found: the new files import each other with .ts extensions.",
+        '  When you add one, set "allowImportingTsExtensions": true (with "noEmit": true)',
+        '  or "rewriteRelativeImportExtensions": true, which that spelling needs.',
+        "",
+      ].join("\n"),
+    );
+    expect(await imports(bare)).toEqual([
+      'from "./src/database/schema.ts"',
+      'from "./schema.ts"',
+      'from "./tables/users.ts"',
+    ]);
+    // With the flag the note names, under either way of resolving modules.
+    for (const compilerOptions of [node, bundler]) {
+      await writeFile(
+        join(bare, "tsconfig.json"),
+        tsconfig({ ...compilerOptions, allowImportingTsExtensions: true }),
+      );
+      await rm(join(bare, "migrations"), { recursive: true, force: true });
+      expect(await checked(bare)).toEqual(["", 0, ""]);
+    }
+
+    // How Kit's loader reads a JavaScript name written in a TypeScript
+    // file, under both runtimes: as TypeScript does, the TypeScript file
+    // first. Not in a JavaScript file or under node_modules, and not for a
+    // package or another extension.
+    expect(
+      typescriptSiblings(
+        "./src/database/schema.js",
+        "/app/symmetria.config.ts",
+      ),
+    ).toEqual(["./src/database/schema.ts", "./src/database/schema.tsx"]);
+    expect(
+      typescriptSiblings("../tables/users.mjs", "file:///app/src/schema.mts"),
+    ).toEqual(["../tables/users.mts"]);
+    expect(typescriptSiblings("./x.cjs", "/app/a.cts")).toEqual(["./x.cts"]);
+    expect(typescriptSiblings("./view.jsx", "/app/a.tsx")).toEqual([
+      "./view.tsx",
+    ]);
+
+    for (const [specifier, importer] of [
+      ["./schema.js", "/app/symmetria.config.js"],
+      ["./schema.js", "/app/node_modules/shared/index.ts"],
+      ["./schema.js", undefined],
+      ["pg/lib/index.js", "/app/a.ts"],
+      ["/app/schema.js", "/app/a.ts"],
+      ["./data.json", "/app/a.ts"],
+      ["./schema.ts", "/app/a.ts"],
+      ["./schema", "/app/a.ts"],
+    ] as const) {
+      expect([specifier, typescriptSiblings(specifier, importer)]).toEqual([
+        specifier,
+        [],
+      ]);
+    }
+
+    // What it tries under Node for a specifier Node did not find: the
+    // extensions an extensionless one may mean, and nothing else.
+    expect(fallbackSpecifiers("./schema")).toEqual([
+      "./schema.ts",
+      "./schema.mts",
+      "./schema.js",
+      "./schema.mjs",
+      "./schema/index.ts",
+      "./schema/index.js",
+    ]);
+    expect(fallbackSpecifiers("./schema.js")).toEqual([]);
+    expect(fallbackSpecifiers("./schema.ts")).toEqual([]);
+    expect(fallbackSpecifiers("./data.json")).toEqual([]);
+    expect(fallbackSpecifiers("pg.js")).toEqual([]);
+  }));
+
+test("a compiled .js beside its TypeScript source is not what generate reads: the import names the TypeScript file", () =>
+  withMigrationDirectory(async (directory) => {
+    const root = JSON.parse(await readFile("tsconfig.json", "utf8"));
+    const paths = Object.fromEntries(
+      Object.entries(
+        root.compilerOptions.paths as Record<string, string[]>,
+      ).map(([name, targets]) => [
+        name,
+        targets.map((target) => resolve(target)),
+      ]),
+    );
+
+    // What `tsc --init` writes has no outDir: `tsc` then leaves each
+    // compiled file beside its source, and init's imports end in `.js`.
+    await writeFile(join(directory, "package.json"), '{ "type": "module" }\n');
+    await writeFile(
+      join(directory, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { module: "nodenext", paths } }),
+    );
+    expect((await run(directory, "init", "--no-ai")).exitCode).toBe(0);
+    expect(
+      await readFile(join(directory, "symmetria.config.ts"), "utf8"),
+    ).toContain('from "./src/database/schema.js"');
+
+    const tables = join(directory, "src/database/tables");
+    const compiled =
+      'import { table, uuid, text } from "symmetria";\nexport const users = table({ id: uuid.v4.brand("UserId"), email: text.unique, name: text });\n';
+
+    // The compiled copies of an earlier state, beside the sources.
+    await writeFile(join(tables, "users.js"), compiled);
+    await writeFile(
+      join(directory, "src/database/schema.js"),
+      'import { schema } from "symmetria";\nimport { users } from "./tables/users.js";\nexport const appSchema = schema({ users });\n',
+    );
+    // The sources move on: a column, and a default read from a module that
+    // exists as JavaScript only. That module's own import is written in a
+    // JavaScript file, so it names the JavaScript file.
+    await writeFile(
+      join(tables, "suffix.ts"),
+      'export const suffix = "the TypeScript file";\n',
+    );
+    await writeFile(
+      join(tables, "suffix.js"),
+      'export const suffix = "the JavaScript file";\n',
+    );
+    await writeFile(
+      join(tables, "labels.js"),
+      'import { suffix } from "./suffix.js";\nexport const label = "label of " + suffix;\n',
+    );
+    await writeFile(
+      join(tables, "users.ts"),
+      'import { table, uuid, text } from "symmetria";\n// @ts-ignore: no declarations\nimport { label } from "./labels.js";\n\nexport const users = table({\n  id: uuid.v4.brand("UserId"),\n  email: text.unique,\n  name: text.default(label),\n  addedToday: text.nullable,\n});\n',
+    );
+
+    const generated = await run(directory, "generate", "initial");
+    const up = await readFile(
+      join(directory, "migrations/000001_initial/up.sql"),
+      "utf8",
+    ).catch(() => "");
+
+    expect([generated.exitCode, generated.stderr]).toEqual([0, ""]);
+    // The schema of the sources, through the config's import and through
+    // the schema's own: the new column is there.
+    expect(up).toContain('"added_today" text');
+    // A JavaScript file without a TypeScript one beside it is still read,
+    // and its own imports are left as the runtime resolves them.
+    expect(up).toContain("label of the JavaScript file");
+  }));
+
 test("init writes the rules for coding agents into AGENTS.md and the agent files a project has", () =>
   withMigrationDirectory(async (directory) => {
     const text = (root: string, file: string) =>
@@ -2124,7 +2494,7 @@ test("init uses the schema module pull wrote: at its default path, at ./schema.t
     });
     expect(
       await readFile(join(legacy, "symmetria.config.ts"), "utf8"),
-    ).toContain('import { appSchema } from "./schema";');
+    ).toContain('import { appSchema } from "./schema.ts";');
     expect(
       await readFile(join(legacy, "src/database/index.ts"), "utf8"),
     ).toContain('import { appSchema } from "../../schema.ts";');
@@ -2157,7 +2527,7 @@ test("init uses the schema module pull wrote: at its default path, at ./schema.t
 
     expect((await run(listed, "init")).exitCode).toBe(0);
     expect(await readFile(join(listed, "symmetria.config.ts"), "utf8")).toBe(
-      'import { defineMigrationConfig } from "symmetria-kit";\nimport { appSchema, unmanaged } from "./src/database/schema";\n\nexport default defineMigrationConfig({\n  schema: appSchema,\n  unmanaged,\n  directory: "./migrations",\n  databaseUrl: process.env.DATABASE_URL,\n});\n',
+      'import { defineMigrationConfig } from "symmetria-kit";\nimport { appSchema, unmanaged } from "./src/database/schema.ts";\n\nexport default defineMigrationConfig({\n  schema: appSchema,\n  unmanaged,\n  directory: "./migrations",\n  databaseUrl: process.env.DATABASE_URL,\n});\n',
     );
     // Read as code: a comment or a string that mentions it exports nothing.
     expect(exportsValue("export const unmanaged = [];", "unmanaged")).toBe(

@@ -75,7 +75,7 @@ import {
   replaceText,
   textFunction,
 } from "./text";
-import { moved, movedType } from "./time";
+import { moved, movedType, timeMeeting, utcValue } from "./time";
 import {
   FOREIGN_COLUMN_METHODS,
   foreignMethods,
@@ -83,6 +83,7 @@ import {
   operatorOnColumn,
   operatorOnCondition,
   callbackEvidence,
+  type ConditionCall,
   variadicList,
 } from "./idioms";
 
@@ -270,6 +271,46 @@ const writtenCondition = (description: PredicateDescription): string => {
   }
 };
 
+/**
+ * The calls that build a condition, as the text of a callback can name
+ * them: the column's key and the method, for a comparison, a list, a range
+ * and a null check. For a relation's path the key is its last step
+ * (`author.name.is("x")` is `name` and `is`); for a JSON path, a JSON null
+ * guard and a cast it is the column they read. A group and a not() are the
+ * calls of what they hold. A condition on an expression, an aggregate, a
+ * selected field, a relation or a subquery has no key and gives none.
+ */
+const conditionCalls = (description: PredicateDescription): ConditionCall[] => {
+  const call = (
+    node: ValueNode,
+    method: string | undefined,
+  ): ConditionCall[] => {
+    const subject = conditionSubject(node);
+
+    return subject && method
+      ? [[subject.slice(0, subject.indexOf(".")), method]]
+      : [];
+  };
+
+  switch (description.kind) {
+    case "comparison":
+      return call(description.left, COMPARISON_METHODS[description.operator]);
+    case "membership":
+      return call(description.value, description.negated ? "notIn" : "in");
+    case "between":
+      return call(description.value, "between");
+    case "nullCheck":
+      return call(description.value, description.negated ? "isNot" : "is");
+    case "group":
+      return description.predicates.flatMap(conditionCalls);
+    case "not":
+    case "notTrue":
+      return conditionCalls(description.predicate);
+    default:
+      return [];
+  }
+};
+
 /** The comparison that holds where another does not, among those a column has. */
 const OPPOSITE_METHODS: Readonly<Record<string, string>> = Object.freeze({
   "=": "isNot",
@@ -320,15 +361,17 @@ const oppositeCondition = (
  * That alone is no mistake: a callback may build two conditions and return
  * one (a ternary, an early return, a filter picked from a map). So the
  * second is read from the callback's own text (`callbackEvidence`), and
- * only what the text makes certain counts: an `&&` whose left side is,
- * literally, a call that builds a condition (`p.id.is(1) && …`), a `!`
- * applied to such a call, or braces with no `return` and no result. A
- * condition kept in a variable is not followed (`a && b` of two variables
- * is sent as `b`, as before): a variable is tested for presence like any
- * value, and names mean nothing in minified text. Without evidence nothing
- * is refused and the returned condition is sent; a bound or native function
- * has no text and is never refused. The text is read only when a condition
- * was dropped.
+ * the text must name the lost condition itself: an `&&` after, or a `!`
+ * before, a call `<key>.<method>(` of that condition's own column and
+ * method (`p.authorId.is(7) && …` for a lost `authorId.is(…)`, see
+ * `conditionCalls`), or braces with no `return` and no result. A method
+ * name alone is no evidence: `user.is("admin") && …` asks an object of the
+ * application. A condition kept in a variable is not followed (`a && b` of
+ * two variables is sent as `b`, as before), nor is a column renamed in a
+ * destructuring or by a minifier. Without evidence nothing is refused and
+ * the returned condition is sent; a bound or native function has no text
+ * and is never refused. The text is read only when a condition was
+ * dropped.
  *
  * `where` names the callback (`where`, `update() where`).
  */
@@ -373,7 +416,10 @@ const droppedConditions = (
   returned: unknown,
   callback: unknown,
 ): Error | undefined => {
-  const evidence = callbackEvidence(callback);
+  const evidence = callbackEvidence(
+    callback,
+    dropped.map((condition) => conditionCalls(condition[PREDICATE_EXPRESSION])),
+  );
 
   if (!evidence) {
     return undefined;
@@ -390,21 +436,23 @@ const droppedConditions = (
   // `!condition` is the boolean false: the callback returned it, or a list
   // that holds it, in place of the condition.
   if (
-    evidence.negation &&
-    (!evidence.conjunction ||
+    evidence.negation !== -1 &&
+    (evidence.conjunction === -1 ||
       returned === false ||
       (Array.isArray(returned) && returned.includes(false)))
   ) {
-    const opposite = oppositeCondition(dropped[0]![PREDICATE_EXPRESSION]);
-    // A condition with no short spelling is "condition" in the example.
-    const negated = names[0]!.endsWith(")") ? names[0] : "condition";
+    // The condition the `!` stands before.
+    const opposite = oppositeCondition(
+      dropped[evidence.negation]![PREDICATE_EXPRESSION],
+    );
+    const negated = names[evidence.negation]!;
 
     return new Error(
       `${lost}, ${nothing}. !condition is JavaScript: it is the boolean false, which a filter reads as "no condition here" (what flag && condition gives when the flag is off), never SQL's NOT. Write not(${negated})${opposite ? `, or the opposite comparison, ${opposite}` : ""}; to leave a condition out on purpose write flag && condition or when(value, () => condition)`,
     );
   }
 
-  if (evidence.conjunction) {
+  if (evidence.conjunction !== -1) {
     return new Error(
       `${lost}, ${nothing}. JavaScript's && and || keep one of two conditions and drop the other: combine conditions with and(a, b) and or(a, b), or return a list, which is AND, as in ({ id, title }) => [id.is(1), title.is("x")]`,
     );
@@ -885,6 +933,7 @@ export type ComparisonOperator = Extract<
 const comparedNode = (
   value: unknown,
   description: ExpressionDescription,
+  utc?: boolean,
 ): ValueNode => {
   const { node } = description;
   const source =
@@ -919,6 +968,14 @@ const comparedNode = (
     }
   }
 
+  // now() beside a timestamp without time zone is the UTC time, which the
+  // column holds; PostgreSQL would read it in the session's zone.
+  const time = utc ? utcValue(value) : undefined;
+
+  if (time) {
+    return time;
+  }
+
   if (!source) {
     return valueNode(value, description.codec);
   }
@@ -935,7 +992,7 @@ const comparedNode = (
 };
 
 export const compare = (
-  description: ExpressionDescription,
+  subject: ExpressionDescription,
   operator: ComparisonOperator,
   value: unknown,
 ): Predicate => {
@@ -948,7 +1005,12 @@ export const compare = (
     );
   }
 
-  let right = comparedNode(value, description);
+  // Where now() meets a timestamp without time zone it is the UTC time, on
+  // whichever side it stands; one value is never compared apart.
+  const meeting = timeMeeting(subject, [value]);
+  const time = meeting === "apart" ? undefined : meeting;
+  const description = time?.subject ?? subject;
+  let right = comparedNode(value, description, time?.utc[0]);
   let left = description;
   // A text column compared with an enum, uuid or date column: PostgreSQL has
   // no operator for the pair, so the other one compares as text.
@@ -1074,15 +1136,37 @@ export const membership = (
     );
   }
 
+  const meeting = timeMeeting(description, values);
+
+  // now() listed with a timestamp and a timestamptz is the UTC time for the
+  // one and a moment for the other: each item is compared on its own, which
+  // is what IN means.
+  if (meeting === "apart") {
+    return predicate({
+      kind: "group",
+      operator: negated ? "AND" : "OR",
+      predicates: freeze(
+        values.map((value) =>
+          readPredicate(compare(description, negated ? "<>" : "=", value)),
+        ),
+      ),
+    });
+  }
+
+  const subject = meeting?.subject ?? description;
   const list = {
     kind: "membership" as const,
-    value: negated ? jsonNullAsNull(description) : description.node,
-    values: freeze(values.map((value) => comparedNode(value, description))),
+    value: negated ? jsonNullAsNull(subject) : subject.node,
+    values: freeze(
+      values.map((value, index) =>
+        comparedNode(value, subject, meeting?.utc[index]),
+      ),
+    ),
     negated,
   };
 
   return predicate(
-    !negated && comparedBare(description)
+    !negated && comparedBare(subject)
       ? { ...list, bareJson: "compared" as const }
       : list,
   );
@@ -1975,15 +2059,32 @@ export class ColumnHandle {
   }
 
   between(lower: unknown, upper: unknown) {
-    const description = this[COLUMN_EXPRESSION];
-
     // `between([1, 5])` or one bound alone: the other would be undefined.
     if (arguments.length < 2 || upper === undefined) {
       throw new Error(
         `symmetria: between() takes two bounds, between(lower, upper)${Array.isArray(lower) ? ", not a list: write between(1, 5)" : ""}; for one bound use atLeast(value) or atMost(value)`,
       );
     }
-    const bound = comparedNode(lower, description);
+
+    const subject = this[COLUMN_EXPRESSION];
+    const meeting = timeMeeting(subject, [lower, upper]);
+
+    // now() between a timestamp and a timestamptz is the UTC time for the
+    // one and a moment for the other: the two bounds are compared on their
+    // own, which is what BETWEEN means.
+    if (meeting === "apart") {
+      return predicate({
+        kind: "group",
+        operator: "AND",
+        predicates: freeze([
+          readPredicate(compare(subject, ">=", lower)),
+          readPredicate(compare(subject, "<=", upper)),
+        ]),
+      });
+    }
+
+    const description = meeting?.subject ?? subject;
+    const bound = comparedNode(lower, description, meeting?.utc[0]);
     // Only from a bound above JSON null does it answer FALSE for JSON null.
     const json = isJsonValue(description) && !sortsAboveJsonNull(bound);
     const value = json ? jsonNullAsNull(description, true) : description.node;
@@ -1996,7 +2097,7 @@ export class ColumnHandle {
       kind: "between",
       value,
       lower: bound,
-      upper: comparedNode(upper, description),
+      upper: comparedNode(upper, description, meeting?.utc[1]),
       ...(bare
         ? { bareJson: json ? ("excluded" as const) : ("compared" as const) }
         : {}),

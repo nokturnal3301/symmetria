@@ -35,6 +35,7 @@ export type PullWarningCode =
   | "unlogged"
   | "storage-parameters"
   | "exclusion"
+  | "temporal-key"
   | "extension"
   | "inheritance"
   | "row-security"

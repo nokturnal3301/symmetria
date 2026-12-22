@@ -702,25 +702,33 @@ export const FOREIGN_CONFLICT_METHODS: Readonly<
 });
 
 /**
- * What the text of a callback says about a condition it built and did not
- * return. At run time `a && b` between two conditions cannot be told from a
- * callback that built two conditions and returned one of them on purpose
- * (a ternary, an early return, a filter picked from a map): only the
- * callback's own text tells them apart, and only what is certain from the
- * text alone counts. A name means nothing there: a minifier renames it, an
- * inner function reuses it, and a variable that holds an optional condition
- * is tested for presence like any other value.
+ * A call that builds a condition, as text can name it: the key of the column
+ * it compares and the method, `authorId` and `is` for `p.authorId.is(7)`.
+ */
+export type ConditionCall = readonly [key: string, method: string];
+
+/**
+ * What the text of a callback says about the conditions it built and did
+ * not return. At run time `a && b` between two conditions cannot be told
+ * from a callback that built two conditions and returned one of them on
+ * purpose (a ternary, an early return, a filter picked from a map): only
+ * the callback's own text tells them apart. And the text is evidence only
+ * where it names the lost condition itself: an `&&` or a `!` on a call
+ * `<key>.<method>(` of that very column and method. A method name alone
+ * says nothing, because an object of the application may have an `is()` or
+ * an `in()` of its own (`user.is("admin")`, Express's `req.is("json")`), and
+ * so may an inner function over plain values.
  */
 export type CallbackEvidence = {
-  /** `a && b` whose left side is, literally, a call that builds a condition: `p.id.is(1) && …`. */
-  readonly conjunction: boolean;
-  /** `!` applied, literally, to such a call: `!p.id.is(1)`. */
-  readonly negation: boolean;
+  /** The lost condition an `&&` stands after, as in `p.id.is(1) && …`: its position, or -1. */
+  readonly conjunction: number;
+  /** The lost condition a `!` stands before, as in `!p.id.is(1)`: its position, or -1. */
+  readonly negation: number;
   /** A body in braces that has no `return`. */
   readonly silent: boolean;
 };
 
-const REGEX_BEFORE = new Set("(,=:[!&|?{};+-*%<>~^");
+const REGEX_BEFORE = new Set("(,=:[!&|?{;*%<>~^");
 const REGEX_AFTER_WORD = new Set([
   "return",
   "typeof",
@@ -743,17 +751,56 @@ const WORD = /[\w$]/;
  * The code of a function's text: what strings, template literals (outside
  * `${…}`), regular expressions and comments hold is blanked, so that an
  * operator found in what is left is an operator. A scanner, not a parser:
- * where it cannot tell (a `/` after `}`), it blanks more, never less.
+ * a `/` is a division or the start of a regular expression by what stands
+ * before it, and where that does not settle it (after `}`), or a regular
+ * expression does not end on its line, there is no reading of the text at
+ * all: undefined, and the callback gives no evidence.
  */
-const codeOnly = (text: string): string => {
+const codeOnly = (text: string): string | undefined => {
   const out = text.split("");
   // The brace depth at which each open `${` of a template closes.
   const templates: number[] = [];
   let depth = 0;
   let index = 0;
-  // The last character of code, and the word it ends, for what a `/` is.
+  // The last character of code, where it stands, the word it ends and
+  // whether that word is a property's name (`stats.new`), for what a `/` is.
   let last = "";
+  let lastIndex = -1;
   let word = "";
+  let property = false;
+  const slash = (): "division" | "regex" | undefined => {
+    if (last === "") {
+      return "regex";
+    }
+
+    if (WORD.test(last)) {
+      return REGEX_AFTER_WORD.has(word) && !property ? "regex" : "division";
+    }
+
+    // After a value: a list, a string, a template, a regular expression.
+    if (last === "]" || last === '"' || last === "'" || last === "`") {
+      return "division";
+    }
+
+    // `(a + b) / 2` divides; `if (x) /re/.test(y)` does not.
+    if (last === ")") {
+      const code = out.slice(0, lastIndex + 1).join("");
+      const open = openingBracket(code, lastIndex);
+
+      return open === -1
+        ? undefined
+        : /(?:^|[^\w$.])(?:if|while|for|with)\s*$/.test(code.slice(0, open))
+          ? "regex"
+          : "division";
+    }
+
+    // `n++ / 2` divides; after a `+` or a `-` alone a value is due.
+    if (last === "+" || last === "-") {
+      return text[lastIndex - 1] === last ? "division" : "regex";
+    }
+
+    return REGEX_BEFORE.has(last) ? "regex" : undefined;
+  };
 
   const blank = (from: number, to: number): void => {
     for (let position = from; position < to; position += 1) {
@@ -827,13 +874,22 @@ const codeOnly = (text: string): string => {
       index = template(index + 1);
       last = "`";
       word = "";
-    } else if (
-      character === "/" &&
-      (last === "" ||
-        REGEX_BEFORE.has(last) ||
-        last === "}" ||
-        REGEX_AFTER_WORD.has(word))
-    ) {
+    } else if (character === "/") {
+      const kind = slash();
+
+      if (kind === undefined) {
+        return undefined;
+      }
+
+      if (kind === "division") {
+        last = character;
+        lastIndex = index;
+        word = "";
+        index += 1;
+
+        continue;
+      }
+
       let end = index + 1;
       let inClass = false;
 
@@ -853,6 +909,11 @@ const codeOnly = (text: string): string => {
         end += 1;
       }
 
+      // No end on its line: it was no regular expression.
+      if (text[end] !== "/") {
+        return undefined;
+      }
+
       blank(index + 1, end);
       index = end + 1;
 
@@ -870,13 +931,18 @@ const codeOnly = (text: string): string => {
       }
 
       if (WORD.test(character)) {
-        word =
-          WORD.test(last) && WORD.test(text[index - 1] ?? "")
-            ? word + character
-            : character;
+        if (WORD.test(last) && WORD.test(text[index - 1] ?? "")) {
+          word += character;
+        } else {
+          property = last === ".";
+          word = character;
+        }
+
         last = character;
+        lastIndex = index;
       } else if (!/\s/.test(character)) {
         last = character;
+        lastIndex = index;
         word = "";
       }
 
@@ -1000,12 +1066,11 @@ const operandAfter = (code: string, start: number): string => {
 };
 
 /**
- * The methods whose call can only be a condition: the comparisons of a
- * column that no ordinary JavaScript value has under the same name. Left
- * out on purpose, because a string, an array, a Set, a Map, a Date or a
- * common library object has them too and a call of theirs is a plain value
- * to test: `includes`, `startsWith`, `endsWith`, `contains`, `overlaps`,
- * `has`, `search`, and a relation's `some`, `none` and `every`.
+ * The comparisons of a column that text is searched for. Left out on
+ * purpose, because a string, an array, a Set or a Map has them too and the
+ * column's key often names a property of the application's own objects
+ * (`filters.title.startsWith("a")`): `includes`, `startsWith`, `endsWith`,
+ * `contains`, `overlaps`, `has`, `search`.
  */
 const CONDITION_METHODS: ReadonlySet<string> = new Set([
   "is",
@@ -1022,119 +1087,75 @@ const CONDITION_METHODS: ReadonlySet<string> = new Set([
   "isDistinctFrom",
 ]);
 
-/** The functions that combine conditions; a call counts when its arguments hold a condition call. */
-const CONDITION_HELPERS: ReadonlySet<string> = new Set([
-  "and",
-  "or",
-  "exists",
-  "notExists",
-]);
+/**
+ * Whether an operand's text holds the call `<key>.<method>(`: the key as a
+ * whole name directly before the dot (`p.authorId.is(`, `authorId.is(`),
+ * with nothing between them but the steps of a JSON path
+ * (`meta.path("a").is(`). An operand that is a group or a call of `and()`
+ * holds it in its text the same way.
+ */
+const namesCall = (operand: string, [key, method]: ConditionCall): boolean => {
+  if (!CONDITION_METHODS.has(method)) {
+    return false;
+  }
 
-const CONDITION_CALL = new RegExp(
-  `([\\w$]*)\\s*\\??\\.\\s*(${[...CONDITION_METHODS].join("|")})\\s*\\(`,
-  "g",
-);
+  for (
+    let at = operand.indexOf(key);
+    at !== -1;
+    at = operand.indexOf(key, at + 1)
+  ) {
+    let index = at + key.length;
 
-/** Whether a text holds a member call of a condition method: `x.is(`, never `Object.is(`. */
-const holdsConditionCall = (text: string): boolean => {
-  for (const match of text.matchAll(CONDITION_CALL)) {
-    if (!(match[1] === "Object" && match[2] === "is")) {
-      return true;
+    if (WORD.test(operand[at - 1] ?? "") || WORD.test(operand[index] ?? "")) {
+      continue;
+    }
+
+    for (;;) {
+      const member = /^\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\(/.exec(
+        operand.slice(index),
+      );
+
+      if (member?.[1] === method) {
+        return true;
+      }
+
+      const close =
+        member?.[1] === "path"
+          ? closingBracket(operand, index + member[0].length - 1)
+          : -1;
+
+      if (close === -1) {
+        break;
+      }
+
+      index = close + 1;
     }
   }
 
   return false;
 };
 
-/**
- * Whether an operand is, literally, a call that builds a condition: a chain
- * that ends in a call of a condition method (`p.id.is(1)`, `id.above(1)`),
- * `.and(…)` or `.or(…)` chained on one, or a call of `and(…)`, `or(…)`,
- * `exists(…)` or `notExists(…)` whose arguments hold such a call (a
- * function of that name over plain values is somebody else's). The
- * result of such a call is always an object, so it is never a value tested
- * for presence, whatever the names around it are.
- */
-const buildsCondition = (operand: string): boolean => {
-  let text = operand.trim();
-
-  // `(p.id.is(1))`.
-  while (text.startsWith("(") && closingBracket(text, 0) === text.length - 1) {
-    text = text.slice(1, -1).trim();
-  }
-
-  // One chain and nothing else: `a.is(1) || b` is no call.
-  if (!text || operandAfter(text, 0) !== text) {
-    return false;
-  }
-
-  // The calls of the chain, in order: each is certain or not.
-  const calls: { name: string; certain: boolean }[] = [];
-  let index = 0;
-
-  while (index < text.length) {
-    const character = text[index]!;
-
-    if (character === "[") {
-      const close = closingBracket(text, index);
-
-      if (close === -1) {
-        return false;
-      }
-
-      index = close + 1;
-    } else if (character === "(") {
-      const close = closingBracket(text, index);
-
-      if (close === -1) {
-        return false;
-      }
-
-      const before = text.slice(0, index).trimEnd();
-      const name = /[A-Za-z_$][\w$]*$/.exec(before)?.[0] ?? "";
-      const receiver = before.slice(0, before.length - name.length).trimEnd();
-      const member = receiver.endsWith(".");
-
-      calls.push({
-        name,
-        certain:
-          (member &&
-            CONDITION_METHODS.has(name) &&
-            !(name === "is" && /^Object\s*\??\.$/.test(receiver))) ||
-          // `and(…)`, also as `tools.and(…)`: what it is given says it.
-          ((member || receiver === "") &&
-            CONDITION_HELPERS.has(name) &&
-            holdsConditionCall(text.slice(index + 1, close))),
-      });
-      index = close + 1;
-    } else {
-      index += 1;
-    }
-  }
-
-  const last = calls.at(-1);
-
-  // The chain ends in the call, not in a member read from its result.
-  if (!last || !text.endsWith(")")) {
-    return false;
-  }
-
-  return (
-    last.certain ||
-    ((last.name === "and" || last.name === "or") &&
-      calls.slice(0, -1).some((call) => call.certain))
-  );
+/** What a callback's text holds: the calls an `&&` stands after and a `!` stands before. */
+type CallbackText = {
+  readonly conjunctions: readonly string[];
+  readonly negations: readonly string[];
+  readonly silent: boolean;
 };
 
-const analysed = new Map<string, CallbackEvidence | null>();
+const analysed = new Map<string, CallbackText | null>();
 
-const analyse = (text: string): CallbackEvidence | null => {
+const analyse = (text: string): CallbackText | null => {
   // A bound or a native function has no text of its own.
   if (/\{\s*\[native code\]\s*\}\s*$/.test(text)) {
     return null;
   }
 
   const code = codeOnly(text);
+
+  if (code === undefined) {
+    return null;
+  }
+
   // What follows the parameters: `=> …` or `{ … }`.
   const single = /^\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.exec(code);
   let body: string;
@@ -1152,61 +1173,75 @@ const analyse = (text: string): CallbackEvidence | null => {
     body = code.slice(close + 1);
   }
 
-  let conjunction = false;
-  let negation = false;
+  const conjunctions: string[] = [];
+  const negations: string[] = [];
 
   for (
     let index = body.indexOf("&&");
-    index !== -1 && !conjunction;
+    index !== -1;
     index = body.indexOf("&&", index + 2)
   ) {
-    // `a &&= b` assigns.
-    conjunction =
-      body[index + 2] !== "=" && buildsCondition(operandBefore(body, index));
+    const operand = operandBefore(body, index);
+
+    // `a &&= b` assigns; a call or a group ends in `)`.
+    if (body[index + 2] !== "=" && operand.endsWith(")")) {
+      conjunctions.push(operand);
+    }
   }
 
   for (
     let index = body.indexOf("!");
-    index !== -1 && !negation;
+    index !== -1;
     index = body.indexOf("!", index + 1)
   ) {
+    const operand = operandAfter(body, index + 1);
+
     // `!=`, `!==` and `!!value` are no negation of a condition.
-    negation =
+    if (
       body[index + 1] !== "=" &&
       body[index + 1] !== "!" &&
       body[index - 1] !== "!" &&
-      buildsCondition(operandAfter(body, index + 1));
+      operand.endsWith(")")
+    ) {
+      negations.push(operand);
+    }
   }
 
   return {
-    conjunction,
-    negation,
+    conjunctions,
+    negations,
     silent:
       /^\s*(?:=>\s*)?\{/.test(body) && !/(?<![.\w$])return(?![\w$])/.test(body),
   };
 };
 
 /**
- * What a callback's own text says about a condition it dropped, or
- * undefined for a function without text (bound, native, a proxy). Several
- * callbacks that built one filter together (`$scope()` narrowed again) are
- * read as one. Read only once a condition was built and not returned; the
- * same text is read once.
+ * What a callback's own text says about the conditions it dropped, or
+ * undefined for a function without text (bound, native, a proxy) and for a
+ * text that cannot be read with certainty. `lost` holds, for each dropped
+ * condition, the calls that build it. Several callbacks that built one
+ * filter together (`$scope()` narrowed again) are read as one. Read only
+ * once a condition was built and not returned; the same text is read once.
  */
 export const callbackEvidence = (
   callback: unknown,
+  lost: readonly (readonly ConditionCall[])[],
 ): CallbackEvidence | undefined => {
   if (Array.isArray(callback)) {
     let merged: CallbackEvidence | undefined;
 
     for (const part of callback) {
-      const evidence = callbackEvidence(part);
+      const evidence = callbackEvidence(part, lost);
 
       if (evidence) {
         merged = merged
           ? {
-              conjunction: merged.conjunction || evidence.conjunction,
-              negation: merged.negation || evidence.negation,
+              conjunction:
+                merged.conjunction === -1
+                  ? evidence.conjunction
+                  : merged.conjunction,
+              negation:
+                merged.negation === -1 ? evidence.negation : merged.negation,
               silent: merged.silent && evidence.silent,
             }
           : evidence;
@@ -1228,21 +1263,37 @@ export const callbackEvidence = (
     return undefined;
   }
 
-  let evidence = analysed.get(text);
+  let read = analysed.get(text);
 
-  if (evidence === undefined) {
+  if (read === undefined) {
     if (analysed.size >= 512) {
       analysed.clear();
     }
 
     try {
-      evidence = analyse(text);
+      read = analyse(text);
     } catch {
-      evidence = null;
+      read = null;
     }
 
-    analysed.set(text, evidence);
+    analysed.set(text, read);
   }
 
-  return evidence ?? undefined;
+  if (!read) {
+    return undefined;
+  }
+
+  /** The first lost condition that one of the operands names. */
+  const named = (operands: readonly string[]): number =>
+    lost.findIndex((calls) =>
+      calls.some((call) =>
+        operands.some((operand) => namesCall(operand, call)),
+      ),
+    );
+
+  return {
+    conjunction: named(read.conjunctions),
+    negation: named(read.negations),
+    silent: read.silent,
+  };
 };

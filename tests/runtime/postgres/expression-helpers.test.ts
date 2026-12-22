@@ -5,6 +5,7 @@ import {
   many,
   maybe,
   int,
+  numeric,
   text,
   varchar,
   oneOf,
@@ -18,8 +19,9 @@ import {
   now,
   today,
   prepare,
+  CheckViolation,
 } from "../../../packages/runtime/src";
-import { testDatabase } from "../../support/postgres";
+import { testDatabase, transactionPooling } from "../../support/postgres";
 
 type Settings = {
   theme: "dark" | "light";
@@ -422,6 +424,7 @@ const notesModel = schema({
     kind: oneOf("memo", "todo").default("memo"),
     author: maybe(authors.notes),
     dueOn: date.nullable,
+    price: numeric(10, 2).nullable,
     createdAt: timestamptz.now,
     seenAt: timestamp.nullable,
   }),
@@ -875,6 +878,53 @@ describe.skipIf(!databaseUrl)(
       ).toEqual({ affectedRows: 3 });
     });
 
+    test("a numeric, a date and an enum column as the argument are read as their text", async () => {
+      const { id } = await database.notes
+        .insert({
+          title: "costs 12.50 on 2026-01-12 (todo)",
+          price: "12.50",
+          dueOn: "2026-01-12",
+          kind: "todo",
+        })
+        .returning("id");
+
+      try {
+        const found = ["costs 12.50 on 2026-01-12 (todo)"];
+
+        expect(
+          await titles({ where: ({ title, price }) => title.includes(price) }),
+        ).toEqual(found);
+        expect(
+          await titles({
+            where: ({ title, price }) => title.startsWith(price),
+          }),
+        ).toEqual([]);
+        expect(
+          await titles({ where: ({ title, dueOn }) => title.includes(dueOn) }),
+        ).toEqual(found);
+        expect(
+          await titles({ where: ({ title, kind }) => title.includes(kind) }),
+        ).toEqual(found);
+
+        expect(
+          await database.notes(
+            ({ title, price, dueOn }) => ({
+              masked: title.replaceAll(price, "#").replaceAll(dueOn, "a day"),
+              joined: title.concat(" = ", price),
+            }),
+            { where: { id } },
+          ),
+        ).toEqual([
+          {
+            masked: "costs # on a day (todo)",
+            joined: "costs 12.50 on 2026-01-12 (todo) = 12.50",
+          },
+        ]);
+      } finally {
+        await database.notes.delete({ where: { id } });
+      }
+    });
+
     test("now() and today() compare, select and write, and an interval moves them", async () => {
       await isolated.driver.execute({
         sql: `UPDATE notes SET due_on = CURRENT_DATE - 1, created_at = now() - interval '10 days' WHERE title = '100% sure'`,
@@ -986,3 +1036,412 @@ describe.skipIf(!databaseUrl)(
     });
   },
 );
+
+const owners = table({ id: int.auto, name: text, events: many });
+const zonedModel = schema({
+  owners,
+  events: table({
+    id: int.auto,
+    label: text,
+    owner: maybe(owners.events),
+    at: timestamp.nullable,
+    atZ: timestamptz.nullable,
+  }),
+  marks: table({ code: text.primaryKey, at: timestamp.nullable }),
+  stamps: table({ id: int.auto, at: timestamp }).checks(({ at }) => ({
+    notAhead: at.atMost(now().plus("1 minute")),
+  })),
+});
+
+/**
+ * A `timestamp` column holds UTC, as a bound `Date` is written. PostgreSQL
+ * converts `now()` to a `timestamp` in the session's time zone, so beside
+ * such a column the library sends the time in UTC. Each connection of these
+ * tests starts in a zone hours away from UTC; the server's own is untouched.
+ */
+for (const zone of ["America/New_York", "Asia/Tokyo"]) {
+  // A start-up option belongs to a session, which transaction pooling has none of.
+  describe.skipIf(!databaseUrl || transactionPooling)(
+    `now() beside a timestamp column under TimeZone=${zone}`,
+    () => {
+      let isolated: Awaited<ReturnType<typeof testDatabase<typeof zonedModel>>>;
+      let database: typeof isolated.database;
+      const HOUR = 3_600_000;
+      // The two clocks, the server's and this process's, may differ a little.
+      const near = (value: Date | null | undefined, expected = Date.now()) => {
+        expect(value).toBeInstanceOf(Date);
+        expect(Math.abs(value!.getTime() - expected)).toBeLessThan(300_000);
+      };
+
+      beforeAll(async () => {
+        const url = new URL(databaseUrl!);
+        const given = url.searchParams.get("options");
+
+        url.searchParams.set(
+          "options",
+          `${given ? `${given} ` : ""}-c TimeZone=${zone}`,
+        );
+        isolated = await testDatabase({
+          url: url.toString(),
+          schema: zonedModel,
+          prefix: "symmetria_zoned",
+          max: 1,
+        });
+        database = isolated.database;
+      });
+
+      afterAll(async () => {
+        await isolated?.close();
+      });
+
+      const labels = async (
+        where: Parameters<typeof database.events>[1] & object,
+      ): Promise<string[]> =>
+        (
+          await database.events(({ label }) => ({ label }), {
+            ...where,
+            orderBy: ({ id }) => id.asc,
+          })
+        ).map(({ label }) => label);
+
+      test("the session is in that zone", async () => {
+        expect(
+          rawRows<{ TimeZone: string }>(
+            await isolated.driver.execute({
+              sql: "SHOW TimeZone",
+              parameters: [],
+            }),
+          ),
+        ).toEqual([{ TimeZone: zone }]);
+      });
+
+      test("written by insert, update, upsert, onConflict and a nested insert, now() is the moment a bound Date is", async () => {
+        await database.events.insert([
+          { label: "date", at: new Date(), atZ: new Date() },
+          { label: "now", at: now(), atZ: now() },
+          { label: "later", at: now().plus("2 hours") },
+          { label: "update" },
+          { label: "fallback" },
+        ]);
+        await database.events.update(
+          { at: now(), atZ: now() },
+          { where: { label: "update" } },
+        );
+        await database.events
+          .update(({ at }) => ({ at: coalesce(at, now()) }))
+          .where(({ label }) => label.is("fallback"));
+        // The types give the rows of a nested insert plain values; an
+        // expression passed anyway is written as in any insert.
+        await database.owners.insert({
+          name: "parent",
+          events: {
+            create: [
+              { label: "nested", at: now() as never, atZ: now() as never },
+            ],
+          },
+        });
+        await database.events.insert({
+          label: "child",
+          at: now() as never,
+          owner: { create: { name: "created" } },
+        });
+
+        const rows = await database.events({ orderBy: { id: "asc" } });
+
+        expect(rows.map(({ label }) => label)).toEqual([
+          "date",
+          "now",
+          "later",
+          "update",
+          "fallback",
+          "nested",
+          "child",
+        ]);
+
+        for (const { label, at, atZ } of rows) {
+          near(at, Date.now() + (label === "later" ? 2 * HOUR : 0));
+
+          if (atZ) {
+            near(atZ);
+          }
+        }
+
+        // What is stored is the UTC time of day, as for the bound Date.
+        const stored = rawRows<{ label: string; hour: string }>(
+          await isolated.driver.execute({
+            sql: `SELECT label, to_char(at, 'YYYY-MM-DD"T"HH24') AS hour FROM events WHERE label IN ('date', 'now') ORDER BY id`,
+            parameters: [],
+          }),
+        );
+
+        expect(stored[1]!.hour).toBe(stored[0]!.hour);
+
+        // An upsert inserts and then updates; so does onConflict().doUpdate().
+        for (const _ of [1, 2]) {
+          await database.marks.upsert(
+            { code: "upsert", at: now() },
+            { by: "code" },
+          );
+          await database.marks
+            .insert({ code: "conflict", at: new Date(0) })
+            .onConflict("code")
+            .doUpdate({ at: now().minus("1 hour") });
+        }
+
+        const marks = await database.marks({ orderBy: { code: "asc" } });
+
+        near(marks[0]!.at, Date.now() - HOUR);
+        near(marks[1]!.at);
+      });
+
+      test("compared with now(), a timestamp column returns the rows a bound Date returns", async () => {
+        await database.events.delete().all();
+        await database.events.insert([
+          { label: "a minute ago", at: new Date(Date.now() - 60_000) },
+          { label: "in two hours", at: new Date(Date.now() + 2 * HOUR) },
+          { label: "three hours ago", at: new Date(Date.now() - 3 * HOUR) },
+          { label: "never" },
+        ]);
+        await database.events.update({ atZ: now() }).all();
+
+        const past = ["a minute ago", "three hours ago"];
+
+        expect(await labels({ where: ({ at }) => at.below(now()) })).toEqual(
+          past,
+        );
+        expect(
+          await labels({ where: ({ at }) => at.below(new Date()) }),
+        ).toEqual(past);
+        expect(await labels({ where: ({ at }) => now().above(at) })).toEqual(
+          past,
+        );
+        expect(
+          await labels({ where: ({ at }) => at.above(now().minus("1 hour")) }),
+        ).toEqual(["a minute ago", "in two hours"]);
+        expect(
+          await labels({
+            where: ({ at }) => at.above(new Date(Date.now() - HOUR)),
+          }),
+        ).toEqual(["a minute ago", "in two hours"]);
+        expect(
+          await labels({
+            where: ({ at }) => at.between(now().minus("2 hours"), now()),
+          }),
+        ).toEqual(["a minute ago"]);
+        expect(
+          await labels({
+            where: ({ at }) => now().between(at, at.plus("1 day")),
+          }),
+        ).toEqual(past);
+        expect(
+          await labels({
+            where: ({ at }) =>
+              now()
+                .minus("2 hours")
+                .between(at, new Date(Date.now() + HOUR)),
+          }),
+        ).toEqual(["three hours ago"]);
+        // A timestamp column moved by an interval, on the other side.
+        expect(
+          await labels({ where: ({ at }) => at.plus("1 hour").below(now()) }),
+        ).toEqual(["three hours ago"]);
+        expect(
+          await labels({
+            where: ({ at }) => at.plus("3 hours").in([now(), now().plus("1h")]),
+          }),
+        ).toEqual([]);
+        expect(
+          await labels({
+            where: ({ at }) => at.notIn([now(), now().plus("1 hour")]),
+          }),
+        ).toEqual(["a minute ago", "in two hours", "three hours ago"]);
+        // As the column's fallback, with now() on the other side as well.
+        expect(
+          await labels({
+            where: ({ at }) =>
+              coalesce(at, now()).atMost(now().plus("1 minute")),
+          }),
+        ).toEqual([...past, "never"]);
+        expect(
+          await labels({
+            where: ({ at }) => at.atLeast(dateTrunc("hour", now()).minus("3h")),
+          }),
+        ).toContain("a minute ago");
+        // A timestamptz column is a moment already.
+        expect(
+          await labels({ where: ({ atZ }) => atZ.atMost(now()) }),
+        ).toHaveLength(4);
+        expect(
+          await labels({
+            where: ({ atZ }) => atZ.below(now().minus("1 hour")),
+          }),
+        ).toEqual([]);
+
+        const [selected] = await database.events(
+          ({ at }) => ({ at: coalesce(at, now()), moment: now() }),
+          { where: { label: "never" } },
+        );
+
+        near(selected!.at);
+        near(selected!.moment);
+      });
+
+      test("a day, a month and an hour cut from now() are cut in UTC, as the column's are", async () => {
+        await database.events.delete().all();
+        // Inside a transaction now() stands still, so the rows can be told
+        // from it exactly: ten of them, a minute apart, the last one now.
+        await database.$transaction(async (tx) => {
+          const clock = await tx.owners
+            .insert({ name: "clock" })
+            .returning(() => ({ moment: now() }));
+          const moment = clock.moment.getTime();
+          const minutes = Array.from(
+            { length: 10 },
+            (_, index) => moment - index * 60_000,
+          );
+          const within = (start: (at: Date) => number): number =>
+            minutes.filter(
+              (at) => start(new Date(at)) === start(new Date(moment)),
+            ).length;
+          const days = within((at) => Math.floor(at.getTime() / (24 * HOUR)));
+
+          await tx.events.insert(
+            minutes.map((at, index) => ({
+              label: `n${index}`,
+              at: new Date(at),
+            })),
+          );
+
+          expect(
+            await tx
+              .events({
+                where: ({ at }) =>
+                  dateTrunc("day", at).is(dateTrunc("day", now())),
+              })
+              .count(),
+          ).toBe(days);
+          expect(
+            await tx
+              .events({
+                where: ({ at }) => at.atLeast(dateTrunc("day", now())),
+              })
+              .count(),
+          ).toBe(days);
+          expect(
+            await tx
+              .events({
+                where: ({ at }) =>
+                  dateTrunc("month", at).is(dateTrunc("month", now())),
+              })
+              .count(),
+          ).toBe(within((at) => at.getUTCFullYear() * 12 + at.getUTCMonth()));
+          expect(
+            await tx
+              .events({
+                where: ({ at }) =>
+                  dateTrunc("hour", at).is(dateTrunc("hour", now())),
+              })
+              .count(),
+          ).toBe(within((at) => Math.floor(at.getTime() / HOUR)));
+          expect(
+            await tx
+              .events({
+                where: ({ at }) =>
+                  dateTrunc("hour", now().minus("5 minutes")).is(
+                    dateTrunc("hour", at.minus("5 minutes")),
+                  ),
+              })
+              .count(),
+          ).toBe(within((at) => Math.floor((at.getTime() - 300_000) / HOUR)));
+        });
+      });
+
+      test("coalesce(timestampColumn, now()) is the UTC time beside a timestamp and a moment beside a timestamptz", async () => {
+        await database.events.delete().all();
+        await database.events.insert([
+          // Still running, due in two hours; done three hours ago; done just now.
+          { label: "running", atZ: new Date(Date.now() + 2 * HOUR) },
+          { label: "done", at: new Date(Date.now() - 3 * HOUR) },
+          { label: "fresh", at: new Date(Date.now() - 60_000) },
+        ]);
+
+        // Beside the timestamp column and its own now(): done within the
+        // last hour, or not done yet.
+        expect(
+          await labels({
+            where: ({ at }) => coalesce(at, now()).above(now().minus("1 hour")),
+          }),
+        ).toEqual(["running", "fresh"]);
+        expect(
+          await labels({
+            where: ({ at }) => at.plus("2 hours").below(coalesce(at, now())),
+          }),
+        ).toEqual([]);
+        // Beside the timestamptz column the statement is the one it always
+        // was: where the timestamp is NULL it is now() itself.
+        expect(
+          await labels({
+            where: ({ at, atZ, label }) => [
+              label.is("running"),
+              atZ.below(coalesce(at, now())),
+            ],
+          }),
+        ).toEqual([]);
+
+        const [closed] = await database.events
+          .update(({ at }) => ({ atZ: coalesce(at, now()) }))
+          .where(({ label }) => label.is("running"))
+          .returning(({ atZ }) => ({ atZ }));
+
+        near(closed!.atZ);
+      });
+
+      test("now() between a timestamp and a timestamptz column compares each as it is", async () => {
+        await database.events.delete().all();
+        await database.events.insert([
+          {
+            label: "open",
+            at: new Date(Date.now() - HOUR),
+            atZ: new Date(Date.now() + HOUR),
+          },
+          {
+            label: "not yet",
+            at: new Date(Date.now() + HOUR),
+            atZ: new Date(Date.now() + 2 * HOUR),
+          },
+          {
+            label: "closed",
+            at: new Date(Date.now() - 2 * HOUR),
+            atZ: new Date(Date.now() - HOUR),
+          },
+        ]);
+
+        expect(
+          await labels({ where: ({ at, atZ }) => now().between(at, atZ) }),
+        ).toEqual(["open"]);
+        expect(
+          await labels({
+            where: ({ at, atZ }) => now().plus("90 minutes").between(at, atZ),
+          }),
+        ).toEqual(["not yet"]);
+        expect(
+          await labels({ where: ({ at, atZ }) => now().in([at, atZ]) }),
+        ).toEqual([]);
+        expect(
+          await labels({ where: ({ at, atZ }) => now().notIn([at, atZ]) }),
+        ).toEqual(["open", "not yet", "closed"]);
+      });
+
+      test("a CHECK that compares a timestamp column with now() holds for a bound Date", async () => {
+        await database.stamps.insert([{ at: new Date() }, { at: now() }]);
+        await expect(
+          database.stamps.insert({ at: new Date(Date.now() + HOUR) }).execute(),
+        ).rejects.toBeInstanceOf(CheckViolation);
+        await expect(
+          database.stamps.insert({ at: now().plus("1 hour") }).execute(),
+        ).rejects.toBeInstanceOf(CheckViolation);
+        expect(await database.stamps.count()).toBe(2);
+      });
+    },
+  );
+}

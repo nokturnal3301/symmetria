@@ -25,6 +25,8 @@ import {
   bigint,
   bool,
   sql,
+  now,
+  today,
 } from "../../../packages/runtime/src";
 import { codecFor } from "../../../packages/runtime/src/query/codecs";
 import { ValueError } from "../../../packages/runtime/src/errors";
@@ -952,6 +954,35 @@ test("schema forms of other libraries are refused with the spelling a table has 
   expect(() => int.default("nextval('s')" as never)).toThrow(
     sqlText("nextval('s')", "integer", "default(sql`nextval('s')`)"),
   );
+  // now() and today() are expressions of a query; a default is a value or SQL.
+  const expression = (write: string) =>
+    `symmetria: default() takes a value, and it is given an expression of a query, such as now() or today(). Write ${write}`;
+
+  expect(() => timestamptz.default(now() as never)).toThrow(
+    expression(
+      "timestamptz.now for DEFAULT now(), or default(sql`…`) for another SQL expression",
+    ),
+  );
+  expect(() =>
+    timestamp(3).nullable.default(now().plus("1 day") as never),
+  ).toThrow(
+    expression(
+      "timestamp(3).now for DEFAULT now(), or default(sql`…`) for another SQL expression",
+    ),
+  );
+  expect(() => date.default(today() as never)).toThrow(
+    expression(
+      "default(sql`CURRENT_DATE`) for the current date, or default(sql`…`) for another SQL expression",
+    ),
+  );
+  expect(() => text.default(now() as never)).toThrow(
+    expression("default(sql`…`) for a SQL expression"),
+  );
+  expect(date.default(sql`CURRENT_DATE`).definition.default).toEqual({
+    kind: "sql",
+    sql: "CURRENT_DATE",
+  });
+
   // A value of the column, text that only looks like SQL in a text column,
   // a label, a document, and SQL written as SQL.
   for (const column of [

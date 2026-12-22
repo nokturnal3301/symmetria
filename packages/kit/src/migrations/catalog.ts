@@ -29,6 +29,12 @@ export type CatalogConstraint = {
   no_inherit: boolean;
   nulls_not_distinct: boolean;
   validated: boolean;
+  /**
+   * A temporal key of PostgreSQL 18: PRIMARY KEY or UNIQUE whose last column
+   * is `WITHOUT OVERLAPS` (pg_constraint.conperiod). Its index is GiST, and
+   * the schema cannot declare it.
+   */
+  period?: boolean;
   expression: string | null;
   definition: string;
 };
@@ -80,6 +86,8 @@ export const readCatalog = async (options: CatalogOptions) => {
     default: string | null;
     /** Whether `default` is the expression of a stored generated column. */
     generated: boolean;
+    /** A generated column PostgreSQL 18 computes when it is read, not stored. */
+    virtual?: boolean;
     /** The column's collation when it is not its type's default. */
     collation: string | null;
   }>(`
@@ -91,6 +99,7 @@ export const readCatalog = async (options: CatalogOptions) => {
       attribute.attidentity AS identity,
       pg_get_expr(definition.adbin, definition.adrelid) AS default,
       attribute.attgenerated <> '' AS generated,
+      attribute.attgenerated = 'v' AS virtual,
       CASE WHEN attribute.attcollation <> typ.typcollation THEN collation_entry.collname::text ELSE NULL END AS collation
     FROM pg_attribute attribute JOIN pg_class relation ON relation.oid = attribute.attrelid
     JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
@@ -100,7 +109,8 @@ export const readCatalog = async (options: CatalogOptions) => {
     LEFT JOIN pg_attrdef definition ON definition.adrelid = relation.oid AND definition.adnum = attribute.attnum
     WHERE ${filter} AND relation.relkind IN ('r', 'p') AND attribute.attnum > 0 AND NOT attribute.attisdropped
     ORDER BY relation.relname COLLATE "C", attribute.attname COLLATE "C"`);
-  // JSON lookup also works before PostgreSQL 15 added indnullsnotdistinct.
+  // JSON lookups also work before PostgreSQL 15 added indnullsnotdistinct
+  // and before 18 added conperiod.
   const constraints = await query<CatalogConstraint>(`
     SELECT relation.relname AS table_name, con.conname AS name, con.contype AS kind,
       ARRAY(SELECT att.attname FROM unnest(con.conkey) WITH ORDINALITY k(num, pos) JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.num ORDER BY pos) AS columns,
@@ -110,6 +120,7 @@ export const readCatalog = async (options: CatalogOptions) => {
       con.confdeltype AS on_delete, con.confupdtype AS on_update, con.confmatchtype AS match,
       con.condeferrable AS deferrable, con.condeferred AS initially_deferred, con.convalidated AS validated,
        con.connoinherit AS no_inherit, COALESCE((SELECT (to_jsonb(i)->>'indnullsnotdistinct')::boolean FROM pg_index i WHERE i.indexrelid = con.conindid), false) AS nulls_not_distinct,
+      COALESCE((to_jsonb(con)->>'conperiod')::boolean, false) AS period,
       pg_get_expr(con.conbin, con.conrelid) AS expression, pg_get_constraintdef(con.oid) AS definition
     FROM pg_constraint con JOIN pg_class relation ON relation.oid = con.conrelid
     JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace

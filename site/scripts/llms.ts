@@ -75,7 +75,7 @@ const essentials: [id: string, ...sections: string[]][] = [
   ],
 ];
 // What "fits comfortably in about 30k tokens" allows, cheat sheet included.
-const smallLimit = 118_000;
+const smallLimit = 122_000;
 
 // The reading order of the complete edition: setup, concepts, practice, then
 // the reference chapter by chapter.

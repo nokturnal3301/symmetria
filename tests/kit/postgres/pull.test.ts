@@ -927,6 +927,151 @@ describe.skipIf(!url)("pull", () => {
       }
     }));
 
+  test("PostgreSQL 18: a temporal key is listed as unmanaged, kept by adopt and verify, and reported by drift without the list", () =>
+    sandbox(async ({ driver, directory, namespace, run }) => {
+      const version = Number(
+        normalizeResult(
+          await driver.execute({
+            sql: "SHOW server_version_num",
+            parameters: [],
+          }),
+        ).rows[0]!.server_version_num,
+      );
+
+      // WITHOUT OVERLAPS, and the catalog column that tells of it, are new
+      // in 18. The catalog query itself runs on every server: the other
+      // tests of this file are that check.
+      if (version < 180000) {
+        return;
+      }
+
+      for (const statement of [
+        `CREATE TABLE rooms (room int4range, during tstzrange, PRIMARY KEY (room, during WITHOUT OVERLAPS))`,
+        `CREATE TABLE slots (id integer PRIMARY KEY, room int4range NOT NULL, during tstzrange NOT NULL, CONSTRAINT slots_room_during_key UNIQUE (room, during WITHOUT OVERLAPS))`,
+        `INSERT INTO rooms VALUES ('[1,2)', '[2026-01-01, 2026-01-10)')`,
+      ]) {
+        await run(statement);
+      }
+
+      const pulled = await pullSchema({
+        execute: driver.execute,
+        module: runtime,
+      });
+      const unmanaged = [
+        {
+          table: "rooms",
+          constraint: "rooms_pkey",
+          definition: "PRIMARY KEY (room, during WITHOUT OVERLAPS)",
+        },
+        {
+          table: "slots",
+          constraint: "slots_room_during_key",
+          definition: "UNIQUE (room, during WITHOUT OVERLAPS)",
+        },
+      ];
+      const temporal = pulled.warnings.filter(
+        (warning) => warning.code === "temporal-key",
+      );
+
+      expect(pulled.unmanaged).toEqual(unmanaged);
+      expect(temporal.map((warning) => warning.message)).toEqual([
+        'primary key "rooms_pkey" is temporal (PRIMARY KEY (room, during WITHOUT OVERLAPS)), which the schema cannot declare: its columns are declared as a plain primary key, so a database built from the migrations accepts overlapping ranges until a migration with custom SQL (generate --empty) replaces the key; it is listed in the module\'s `unmanaged` export, which the migration config takes, so drift and adopt leave it as it is',
+        'temporal key "slots_room_during_key" (UNIQUE (room, during WITHOUT OVERLAPS)) cannot be declared; it stays in the database as it is and is listed in the module\'s `unmanaged` export, which the migration config takes; migrations do not create it',
+      ]);
+      // Nothing advises to put a plain unique index in its place, and the
+      // key's GiST index is not taken for an index to declare.
+      expect(
+        pulled.warnings.filter(
+          (warning) =>
+            warning.fix !== undefined ||
+            ["unique-constraint", "index"].includes(warning.code),
+        ),
+      ).toEqual([]);
+      // The table keeps a key to be read and written by.
+      expect(pulled.source).toContain(
+        ".primaryKey((rooms) => [rooms.room, rooms.during])",
+      );
+      expect(pulled.source).not.toContain("slots_room_during_key:");
+
+      const path = join(directory, "schema.ts");
+      await writeFile(path, pulled.source);
+      const loaded = await import(pathToFileURL(path).href);
+      const snapshot = loaded.appSchema.$snapshot();
+
+      // Without the list drift names both keys, the primary key as one the
+      // schema declares as less than the database has; with it, neither.
+      expect(
+        (await detectDrift({ execute: driver.execute, snapshot })).map(
+          (finding) => [finding.kind, finding.actual, finding.note],
+        ),
+      ).toEqual([
+        [
+          "constraint-mismatch",
+          "PRIMARY KEY (room, during WITHOUT OVERLAPS)",
+          "the database has a temporal key (WITHOUT OVERLAPS) where the schema declares a plain one, which is all it can declare; `symmetria pull` lists the key in the module's `unmanaged` export, and with that entry in the config drift accepts it",
+        ],
+        ["extra-constraint", "slots_room_during_key", undefined],
+      ]);
+      expect(
+        await detectDrift({
+          execute: driver.execute,
+          snapshot,
+          unmanaged: loaded.unmanaged,
+        }),
+      ).toEqual([]);
+      // An entry that reads otherwise accepts nothing.
+      expect(
+        (
+          await detectDrift({
+            execute: driver.execute,
+            snapshot,
+            unmanaged: [
+              { ...unmanaged[0]!, definition: "PRIMARY KEY (room, during)" },
+              unmanaged[1]!,
+            ],
+          })
+        ).map((finding) => finding.kind),
+      ).toEqual(["constraint-mismatch"]);
+
+      const initial = (await generateMigration({
+        directory,
+        name: "initial",
+        snapshot,
+      }))!;
+      const runner = (options: { unmanaged?: typeof unmanaged } = {}) =>
+        migrator({
+          driver,
+          directory,
+          metadataSchema: namespace,
+          verificationDatabaseUrl: url!,
+          ...options,
+        });
+
+      await expect(runner().adopt()).rejects.toThrow(
+        /schema does not match the adoption\/recovery target\nconstraint-mismatch/,
+      );
+      expect(await runner({ unmanaged }).adopt()).toEqual([initial.id]);
+      // A replay of the migrations builds the plain key: the temporal one
+      // is read as that key, and the rows are untouched.
+      expect(
+        await verifyMigrations({
+          directory,
+          url: url!,
+          schemaName: namespace,
+          metadataSchema: namespace,
+          unmanaged,
+        }),
+      ).toMatchObject({ verified: true });
+      expect(
+        normalizeResult(
+          await driver.execute({
+            sql: "SELECT count(*)::integer AS rows FROM rooms",
+            parameters: [],
+          }),
+        ).rows,
+      ).toEqual([{ rows: 1 }]);
+    }));
+
   test("uuid.v7 needs PostgreSQL 18, where it generates, drifts clean and pulls back", () =>
     sandbox(async ({ driver, directory, run }) => {
       const appSchema = schema({
@@ -2104,6 +2249,36 @@ describe.skipIf(!url)("pull round trip", () => {
         "raw",
         "doc",
       ]);
+      expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
+      expect(diffSchemas(tables, declared.$snapshot()).up).toEqual([]);
+      expect(
+        await detectDrift({ execute: context.driver.execute, snapshot }),
+      ).toEqual([]);
+    }));
+
+  test("String methods on a char(n) column pull back to no migration, with the cast to text PostgreSQL adds", () =>
+    sandbox(async (context) => {
+      const declared = schema({
+        codes: table({
+          id: int.auto,
+          code: customType<string>("char(3)", { base: "text" }),
+        })
+          .indexes((t) => ({ upper: index(t.code.toUpperCase()) }))
+          .checks((t) => ({
+            shouted: t.code.toUpperCase().is(t.code),
+            trimmed: t.code.trim().isNot(""),
+          })),
+      });
+      const { pulled, tables, snapshot } = await roundTrip(
+        context,
+        declared,
+        "fixed",
+      );
+
+      // What the database stores names the cast, and pull writes that.
+      expect(pulled.source).toContain("::text");
+      // The schema that was migrated and the one pulled back are the same:
+      // neither way is there anything to generate.
       expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
       expect(diffSchemas(tables, declared.$snapshot()).up).toEqual([]);
       expect(

@@ -175,41 +175,149 @@ const RELATIVE_SPECIFIER = /^(\.\.?\/|\/|file:)/;
 const KNOWN_EXTENSION = /\.[cm]?[jt]sx?$|\.json$/;
 let hooksRegistered = false;
 
+/** A JavaScript extension, as TypeScript has it written for a file that is TypeScript: `./schema.js` for schema.ts. */
+const COMPILED_EXTENSION = /\.([cm]?)js(x?)$/;
+/** A TypeScript file, as a path or a file URL. */
+const TYPESCRIPT_FILE = /\.[cm]?tsx?(?:[?#]|$)/;
+
 /**
- * Node resolves `./src/schema` only with an extension, so the config and the
- * modules it imports get extension fallbacks. Bun resolves them natively and
- * has no registerHooks.
+ * The TypeScript files a relative import with a JavaScript extension stands
+ * for when it is written in a TypeScript file: `./schema.js` is schema.ts
+ * (or schema.tsx), `./x.mjs` is x.mts, `./x.cjs` is x.cts. That is how
+ * TypeScript reads the import when it type-checks it, and how the loader
+ * reads it: the TypeScript file wins over a `.js` file beside it, which is
+ * its compiled copy and may be older. `importer` is the importing file, as a
+ * path or a file URL. Nothing for an import written in a JavaScript file or
+ * in a file under node_modules, for a package, and for another extension:
+ * those resolve as the runtime resolves them.
+ */
+export const typescriptSiblings = (
+  specifier: string,
+  importer: string | undefined,
+): string[] => {
+  const compiled = COMPILED_EXTENSION.exec(specifier);
+
+  return !compiled ||
+    importer === undefined ||
+    !TYPESCRIPT_FILE.test(importer) ||
+    /[\\/]node_modules[\\/]/.test(importer) ||
+    !/^\.\.?\//.test(specifier)
+    ? []
+    : (compiled[1] || compiled[2] ? ["ts"] : ["ts", "tsx"]).map(
+        (extension) =>
+          `${specifier.slice(0, compiled.index)}.${compiled[1]}${extension}${extension === "ts" ? compiled[2] : ""}`,
+      );
+};
+
+/**
+ * What to try for a relative specifier Node did not find, in order: the
+ * extensions and index files an extensionless one may mean. Nothing for
+ * another kind of specifier.
+ */
+export const fallbackSpecifiers = (specifier: string): string[] =>
+  !RELATIVE_SPECIFIER.test(specifier) || KNOWN_EXTENSION.test(specifier)
+    ? []
+    : RESOLVE_EXTENSIONS.map((extension) => `${specifier}${extension}`);
+
+/**
+ * How the config and the modules it imports are resolved, the same under
+ * both runtimes. A JavaScript name written in a TypeScript file is the
+ * TypeScript file when there is one (typescriptSiblings); Node, which
+ * resolves `./src/schema` only with an extension, also gets the fallbacks of
+ * fallbackSpecifiers. Bun resolves an extensionless specifier natively, and
+ * would load schema.js when both files exist: a runtime plugin gives it the
+ * first rule.
  */
 const registerExtensionHooks = (): void => {
-  // Bun has no registerHooks and resolves extensionless specifiers itself.
-  const registerHooks = (
-    nodeModule as { registerHooks?: typeof nodeModule.registerHooks }
-  ).registerHooks;
-
-  if (hooksRegistered || typeof registerHooks !== "function") {
+  if (hooksRegistered) {
     return;
   }
 
   hooksRegistered = true;
+
+  const bun = (
+    globalThis as {
+      Bun?: {
+        plugin?: (plugin: {
+          name: string;
+          setup: (build: {
+            onResolve: (
+              options: { filter: RegExp },
+              callback: (args: {
+                path: string;
+                importer: string;
+              }) => { path: string } | undefined,
+            ) => void;
+          }) => void;
+        }) => unknown;
+      };
+    }
+  ).Bun;
+
+  if (typeof bun?.plugin === "function") {
+    bun.plugin({
+      name: "symmetria-typescript-first",
+      setup(build) {
+        build.onResolve({ filter: COMPILED_EXTENSION }, (args) => {
+          for (const candidate of typescriptSiblings(
+            args.path,
+            args.importer,
+          )) {
+            const path = resolve(dirname(args.importer), candidate);
+
+            if (existsSync(path)) {
+              return { path };
+            }
+          }
+
+          return undefined;
+        });
+      },
+    });
+  }
+
+  // Bun has no registerHooks.
+  const registerHooks = (
+    nodeModule as { registerHooks?: typeof nodeModule.registerHooks }
+  ).registerHooks;
+
+  if (typeof registerHooks !== "function") {
+    return;
+  }
+
   registerHooks({
     resolve(specifier, context, nextResolve) {
+      for (const candidate of typescriptSiblings(
+        specifier,
+        context.parentURL,
+      )) {
+        // Node cannot load a .tsx file: the .js beside it keeps loading.
+        if (candidate.endsWith(".tsx")) {
+          continue;
+        }
+
+        try {
+          return nextResolve(candidate, context);
+        } catch {
+          // No such file: the specifier as it is written.
+        }
+      }
+
       try {
         return nextResolve(specifier, context);
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
 
         if (
-          (code !== "ERR_MODULE_NOT_FOUND" &&
-            code !== "ERR_UNSUPPORTED_DIR_IMPORT") ||
-          !RELATIVE_SPECIFIER.test(specifier) ||
-          KNOWN_EXTENSION.test(specifier)
+          code !== "ERR_MODULE_NOT_FOUND" &&
+          code !== "ERR_UNSUPPORTED_DIR_IMPORT"
         ) {
           throw error;
         }
 
-        for (const extension of RESOLVE_EXTENSIONS) {
+        for (const candidate of fallbackSpecifiers(specifier)) {
           try {
-            return nextResolve(`${specifier}${extension}`, context);
+            return nextResolve(candidate, context);
           } catch {
             // try the next candidate
           }

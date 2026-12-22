@@ -240,9 +240,9 @@ db.posts({ limit: 10 }); // => no ORDER BY
   filter; an `update` or `delete` whose filter ends up empty throws.
 - `limit` without `orderBy` returns any rows: sort what you limit.
 - `db` inside `$transaction` runs outside it and survives its rollback: use `tx`.
-- `&&` and `!` throw only when written on a comparison (`p.id.is(1) && …`, `!p.id.is(1)`). On a
-  variable, on `startsWith()`/`includes()`/`has()`/`some()`, and as `===` or `!column`, they are
-  type errors at most: in plain JavaScript the filter is dropped. Write `and()`, `not()`, `isNot()`.
+- `&&` and `!` throw only when written on a column's comparison (`p.id.is(1) && …`, `!p.id.is(1)`).
+  On a variable, a renamed column, `startsWith()`/`has()`/`some()`, and as `===` or `!column`, they
+  are type errors at most: in plain JavaScript the filter is dropped. Write `and()`, `not()`, `isNot()`.
 
 ## Values that surprise
 

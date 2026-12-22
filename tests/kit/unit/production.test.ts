@@ -642,6 +642,133 @@ ALTER TABLE "users" ALTER COLUMN "age" SET NOT NULL;
     expect([sql, last(sql)]).toEqual([sql, level]);
   }
 
+  // A setting changes where names resolve unless lint can read which one
+  // it is: a name written with Unicode escapes may be search_path or role.
+  const fill = "UPDATE users SET age = 0;";
+  const required = "ALTER TABLE users ALTER COLUMN age SET NOT NULL;";
+
+  for (const [setting, level] of [
+    ["SET lock_timeout = '2s'", "caution"],
+    ['SET LOCAL "statement_timeout" TO 0', "caution"],
+    ["SET app.flag = 'on'", "caution"],
+    ["SET TIME ZONE 'UTC'", "caution"],
+    ["RESET lock_timeout", "caution"],
+    ['SET U&"search\\005fpath" = app', "blocking"],
+    ['SET LOCAL U&"\\0073earch_path" TO app', "blocking"],
+    ['SET U&"\\0072ole" = other', "blocking"],
+    ['SET "Search_Path" = app', "blocking"],
+    ["SET SCHEMA 'app'", "blocking"],
+    ["SET SESSION AUTHORIZATION other", "blocking"],
+    ["RESET ALL", "blocking"],
+    ["RESET SESSION AUTHORIZATION", "blocking"],
+    ["ALTER ROLE current_user SET search_path = app", "blocking"],
+  ] as const) {
+    const sql = `${fill}\n${setting};\n${required}`;
+
+    expect([sql, last(sql)]).toEqual([sql, level]);
+
+    // The same for the proof a validated CHECK gives.
+    const checked = `ALTER TABLE users ADD CONSTRAINT c CHECK (age IS NOT NULL);\n${setting};\n${required}`;
+
+    expect([checked, last(checked)]).toEqual([
+      checked,
+      level === "caution" ? "nothing" : "blocking",
+    ]);
+  }
+
+  expect(
+    last(
+      `ALTER TABLE users ADD CONSTRAINT c CHECK (age IS NOT NULL);\nSELECT U&"set\\005fconfig"('search_path', 'app', false);\n${required}`,
+    ),
+  ).toBe("blocking");
+
+  // Names are compared as PostgreSQL stores them: cut to 63 bytes, at the
+  // end of a character. A longer spelling is the same column.
+  const stored = "c".repeat(63);
+  const longer = "c".repeat(70);
+  const accented = `"${"c".repeat(62)}é"`;
+
+  for (const [sql, level] of [
+    [
+      `UPDATE users SET ${longer} = 'x'; ALTER TABLE users ALTER COLUMN ${stored} SET NOT NULL;`,
+      "caution",
+    ],
+    [
+      `UPDATE users SET ${accented} = 'x'; ALTER TABLE users ALTER COLUMN "${"c".repeat(62)}" SET NOT NULL;`,
+      "caution",
+    ],
+    [
+      `UPDATE users SET ${longer} = 'x'; ALTER TABLE users DROP COLUMN ${stored}, ADD COLUMN ${stored} text; ALTER TABLE users ALTER COLUMN ${longer} SET NOT NULL;`,
+      "blocking",
+    ],
+    [
+      `UPDATE users SET ${longer} = 'x'; ALTER TABLE users ALTER COLUMN ${stored}zz TYPE text USING NULL; ALTER TABLE users ALTER COLUMN ${longer} SET NOT NULL;`,
+      "blocking",
+    ],
+    [
+      `UPDATE ${"t".repeat(70)} SET age = 0; INSERT INTO ${"t".repeat(63)} (id) VALUES (1); ALTER TABLE ${"t".repeat(70)} ALTER COLUMN age SET NOT NULL;`,
+      "blocking",
+    ],
+    [
+      `ALTER TABLE users ADD CONSTRAINT c CHECK (${longer} IS NOT NULL); ALTER TABLE users DROP COLUMN ${stored} CASCADE, ADD COLUMN ${stored} text; ALTER TABLE users ALTER COLUMN ${longer} SET NOT NULL;`,
+      "blocking",
+    ],
+  ] as const) {
+    expect([sql, last(sql)]).toEqual([sql, level]);
+  }
+
+  // A rule, a trigger or row security decides what an UPDATE writes. Once
+  // the migration creates or switches one, on any table (a partition has
+  // those of its parent), or runs code that may, no UPDATE is a proof.
+  for (const hook of [
+    "CREATE RULE quiet AS ON UPDATE TO users DO INSTEAD NOTHING;",
+    "CREATE OR REPLACE RULE quiet AS ON UPDATE TO users DO INSTEAD NOTHING;",
+    "CREATE TRIGGER keep BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION keep();",
+    "CREATE TRIGGER keep BEFORE UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION keep();",
+    "CREATE CONSTRAINT TRIGGER late AFTER UPDATE ON users FOR EACH ROW EXECUTE FUNCTION keep();",
+    "ALTER TABLE users DISABLE TRIGGER ALL;",
+    "ALTER TABLE users ENABLE REPLICA TRIGGER keep;",
+    "ALTER TABLE users ENABLE RULE quiet;",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY own ON users USING (false);",
+    "DO $$ BEGIN EXECUTE 'CREATE RULE quiet AS ON UPDATE TO users DO INSTEAD NOTHING'; END $$;",
+  ]) {
+    for (const sql of [
+      `${hook}\n${fill}\n${required}`,
+      `CREATE INDEX users_name_idx ON users (name);\n${hook}\nCOMMENT ON TABLE users IS 'x';\n${fill}\n${required}`,
+      `${fill}\n${hook}\n${required}`,
+    ]) {
+      expect([sql, last(sql)]).toEqual([sql, "blocking"]);
+    }
+  }
+
+  // A table the migration creates is exempt only while it is surely empty:
+  // not once rows may have been written, or when it was created with them.
+  for (const [sql, level] of [
+    [
+      "CREATE TABLE fresh (id integer, age integer); CREATE INDEX fresh_age_idx ON fresh (age); ALTER TABLE fresh ALTER COLUMN age SET NOT NULL;",
+      "nothing",
+    ],
+    [
+      "CREATE TABLE fresh (id integer, age integer); INSERT INTO fresh (id) VALUES (1); ALTER TABLE fresh ALTER COLUMN age SET NOT NULL;",
+      "blocking",
+    ],
+    [
+      "CREATE TABLE fresh AS SELECT 1 AS id, NULL::integer AS age; ALTER TABLE fresh ALTER COLUMN age SET NOT NULL;",
+      "blocking",
+    ],
+    [
+      `CREATE TABLE ${"t".repeat(63)} (id integer, age integer); INSERT INTO ${"t".repeat(63)} (id) VALUES (1); ALTER TABLE ${"t".repeat(70)} ALTER COLUMN age SET NOT NULL;`,
+      "blocking",
+    ],
+    [
+      "CREATE TABLE fresh (id integer, age integer); INSERT INTO fresh (id) VALUES (1); UPDATE fresh SET age = 0; ALTER TABLE fresh ALTER COLUMN age SET NOT NULL;",
+      "caution",
+    ],
+  ] as const) {
+    expect([sql, last(sql)]).toEqual([sql, level]);
+  }
+
   // A text that only looks like an UPDATE fills nothing.
   expect(
     setNotNull("COMMENT ON TABLE users IS 'UPDATE users SET age = 0';"),

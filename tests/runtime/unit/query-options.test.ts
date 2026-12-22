@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import {
   schema,
@@ -616,9 +619,9 @@ test("a condition a filter callback built and did not return is refused", () => 
   expect(() =>
     library.notes(({ kind }, { count }) => ({ kind, n: count() }), {
       groupBy: ({ kind }) => [kind],
-      having: (_, { selected }) => selected.n.above(1) && selected.n.below(9),
+      having: ({ kind }) => kind.is("memo") && kind.isNot("todo"),
     }),
-  ).toThrow(dropped("having", "above(…)"));
+  ).toThrow(dropped("having", "kind.is(…)"));
   expect(() =>
     library.authors(({ id }) => ({ id }), {
       where: ({ notes }) =>
@@ -931,11 +934,121 @@ test("a condition a filter callback built and did not return is refused", () => 
       })
       .toSQL().sql,
   ).toEndWith('WHERE "notes"."author_id" = $2');
+  // The text is evidence only where it names the lost condition itself: a
+  // call of that column's key and that method. An object of the
+  // application has an is() of its own (a role helper, Express's
+  // req.is("json")), and so has an inner function over plain values.
+  const user = {
+    roles: ["editor"],
+    is(role: string) {
+      return this.roles.includes(role);
+    },
+  };
+  const request = { is: (kind: string) => kind === "json" };
+  const seen = { is: (value: number) => value === 2 };
+  const stats = { new: 4, total: 8, count: 0 };
+  const application = (source: string) =>
+    new Function("user", "req", "seen", "stats", "and", `return (${source});`)(
+      user,
+      request,
+      seen,
+      stats,
+      and,
+    ) as (note: Note) => unknown;
+
+  for (const [where, sent] of [
+    [
+      // A role helper under &&, beside a condition one branch leaves out.
+      'p=>{const own=p.authorId.is(7);const pub=p.pinned.is(true);if(user.is("admin")&&!stats.count)return undefined;return user.is("editor")?pub:and(own,pub)}',
+      '"notes"."pinned" = $1',
+    ],
+    [
+      // The same helper under !.
+      'p=>{const own=p.authorId.is(7);const pub=p.pinned.is(true);if(!user.is("editor"))return and(own,pub);return pub}',
+      '"notes"."pinned" = $1',
+    ],
+    [
+      // The documented flag && condition, with req.is("json") as the flag
+      // and a filter picked from a map.
+      'p=>{const filters={mine:p.authorId.is(7),drafts:p.title.is("a")};return[filters.mine,req.is("json")&&p.id.above(0)]}',
+      '"notes"."author_id" = $1 AND "notes"."id" > $2',
+    ],
+    [
+      // An inner function over plain numbers.
+      "p=>{const fresh=[1,2,3].filter(x=>!seen.is(x));const byId=p.id.in(fresh);const all=p.id.above(0);return fresh.length>5?all:byId}",
+      '"notes"."id" IN ($1, $2)',
+    ],
+    [
+      // What a minifier makes of `if (user.is("editor")) list.push(own)`.
+      'p=>{const own=p.authorId.is(7),pub=p.pinned.is(true),list=[pub];return user.is("author")&&list.push(own),list}',
+      '"notes"."pinned" = $1',
+    ],
+    [
+      // A column renamed in a destructuring, as a minifier does: no
+      // evidence, and the second condition is sent, as before.
+      '({id:i,title:t})=>i.above(1)&&t.is("x")',
+      '"notes"."title" = $1',
+    ],
+    [
+      // A division the reader must not take for a regular expression:
+      // after it a string would be read as code.
+      'p=>{let n=stats.count;const half=n++ / 2 + "a/b";const a=p.title.is("p.title.is(1) && y");const b=p.title.is(half);return stats.total?a:b}',
+      '"notes"."title" = $1',
+    ],
+    [
+      'p=>{const share=stats.new / stats.total + "/";const a=p.title.is("!p.title.is(1) ");const b=p.title.is(share);return stats.total?a:b}',
+      '"notes"."title" = $1',
+    ],
+  ] as const) {
+    expect([where, whereSql(application(where)).sql]).toEqual([where, sent]);
+  }
+
+  // Where the reader cannot tell a division from a regular expression
+  // (after a block's brace) it reads nothing at all: no evidence.
+  expect(
+    whereSql(
+      application(
+        'p=>{if(stats.total){}\n/x/.test("y");return p.id.is(1)&&p.title.is("x")}',
+      ),
+    ).sql,
+  ).toBe('"notes"."title" = $1');
+  // A condition on a selected field, an aggregate, an expression, a
+  // relation or a subquery has no column key to name: it is not followed.
+  expect(
+    library
+      .notes(({ kind }, { count }) => ({ kind, n: count() }), {
+        groupBy: ({ kind }) => [kind],
+        having: (_, { selected }) => selected.n.above(1) && selected.n.below(9),
+      })
+      .toSQL().sql,
+  ).toContain("HAVING");
+
   // The mistakes are found in minified text and in what a compiler for
-  // old browsers makes of a destructured parameter.
+  // old browsers makes of a destructured parameter, which keeps the keys.
   expect(noted(written('e=>e.id.is(1)&&e.title.is("x")'))).toThrow(
     dropped("where", "id.is(…)"),
   );
+  // The lost condition's own call, with the application's is() beside it.
+  expect(
+    noted(application('p=>user.is("editor")&&p.id.is(1)&&p.title.is("x")')),
+  ).toThrow(dropped("where", "id.is(…)"));
+  // A path of a relation is named by its last step, a JSON path by its
+  // column.
+  expect(
+    noted((note) => note.author.name.is("Ada") && note.title.is("x")),
+  ).toThrow(dropped("where", "name.is(…)"));
+  expect(
+    noted(
+      (note) =>
+        (
+          note.meta as unknown as {
+            path(key: string): { is(value: number): unknown };
+          }
+        )
+          .path("a")
+          .is(1) && note.title.is("x"),
+    ),
+  ).toThrow("symmetria: where: the condition meta.path(…).is(…) was built");
   expect(
     noted(
       written(
@@ -1071,19 +1184,30 @@ test("a negation written with ! names not() and the opposite comparison", () => 
     expect(noted(where)).toThrow(negated("where", condition, opposite));
   }
 
-  // A condition with no short spelling is "condition" in what to write.
+  // The ! names the condition it stands before, among several lost ones.
+  expect(
+    noted((note) => {
+      note.views.above(1n);
+
+      return !note.id.is(1);
+    }),
+  ).toThrow(
+    'symmetria: where: the conditions views.above(…) and id.is(…) were built in the callback and are not part of what it returned, so they would filter nothing. !condition is JavaScript: it is the boolean false, which a filter reads as "no condition here" (what flag && condition gives when the flag is off), never SQL\'s NOT. Write not(id.is(…)), or the opposite comparison, id.isNot(…);',
+  );
+  // A subquery and a relation have no column key to name: not followed.
   expect(() =>
     library.authors(({ id }) => ({ id }), {
       where: ({ notes }, { exists }) =>
-        !exists(
-          library.notes(({ id }) => ({ id }), {
-            where: (note) => note.id.in([1]),
-          }),
-        ) as never,
+        [
+          !exists(
+            library.notes(({ id }) => ({ id }), {
+              where: (note) => note.id.in([1]),
+            }),
+          ),
+          !notes.some(),
+        ] as never,
     }),
-  ).toThrow(
-    'symmetria: where: the condition a condition on a relation or a subquery was built in the callback and is not part of what it returned, so it would filter nothing. !condition is JavaScript: it is the boolean false, which a filter reads as "no condition here" (what flag && condition gives when the flag is off), never SQL\'s NOT. Write not(condition); to leave',
-  );
+  ).not.toThrow();
   // Every callback that returns conditions says it.
   expect(() =>
     library.notes.delete({ where: (note) => !note.id.is(1) as never }),
@@ -1107,9 +1231,9 @@ test("a negation written with ! names not() and the opposite comparison", () => 
   expect(() =>
     library.notes(({ kind }, { count }) => ({ kind, n: count() }), {
       groupBy: ({ kind }) => [kind],
-      having: (_, { selected }) => !selected.n.above(1) as never,
+      having: ({ kind }) => !kind.is("memo") as never,
     }),
-  ).toThrow(negated("having", "above(…)", "atMost(…)"));
+  ).toThrow(negated("having", "kind.is(…)", "kind.isNot(…)"));
 
   // A boolean where a condition is expected says what a boolean is: `true`
   // is refused, and so is a boolean given to not(), and() and or().
@@ -1421,3 +1545,115 @@ test("exists() of a query without fields says which fields to select", () => {
     'WHERE EXISTS (SELECT "notes"."id" AS "id"\nFROM "notes"\nWHERE "notes"."author_id" = "authors"."id")',
   );
 });
+
+/**
+ * What the repository's compiler says about a module, each error with the
+ * lines that explain it. The file is written below `.build/`, inside the
+ * repository, where the compiler finds its type packages.
+ */
+const compilerErrors = async (source: string): Promise<string[]> => {
+  const directory = resolve(`.build/query-options-typecheck-${randomUUID()}`);
+
+  await mkdir(directory, { recursive: true });
+
+  try {
+    await writeFile(join(directory, "module.ts"), source);
+    await writeFile(
+      join(directory, "tsconfig.json"),
+      JSON.stringify({
+        extends: "../../tsconfig.json",
+        compilerOptions: { noEmit: true },
+        include: ["module.ts"],
+        exclude: [],
+      }),
+    );
+
+    const child = Bun.spawn(
+      [resolve("node_modules/.bin/tsc"), "-p", directory, "--pretty", "false"],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [output, errors] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+
+    // An error starts at a line that names the file; its explanation is indented.
+    return `${output}${errors}`
+      .trim()
+      .split(/\n(?=\S)/)
+      .filter(Boolean);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+};
+
+test("the compiler names a mistake inside the options of a call without fields", async () => {
+  // TypeScript 7 explains a call that no signature takes by the last
+  // signature that takes that many arguments. While that was the fields
+  // callback, a wrong key or value inside `where` was reported as "'where'
+  // does not exist" in the callback's type, and the key was not named.
+  const source = `
+import { schema, table, one, many, int, text, oneOf } from ${JSON.stringify(resolve("packages/runtime/src/index.ts"))};
+
+const shops = table({ id: int.auto, name: text, products: many, orders: many });
+const products = table({ id: int.auto, shop: one(shops.products), title: text, items: many });
+const orders = table({
+  id: int.auto,
+  shop: one(shops.orders),
+  status: oneOf("cart", "paid").default("cart"),
+  items: many,
+});
+const items = table({ id: int.auto, order: one(orders.items), product: one(products.items), quantity: int });
+const db = schema({ shops, products, orders, items });
+
+/* 1 */ db.products({ where: { shopID: 3 } });
+/* 2 */ db.orders({ where: { status: "payed" } });
+/* 3 */ db.products({ where: { shopId: "3" } });
+/* 4 */ db.products({ where: { shopID: 3 } }).count();
+/* 5 */ db.orders(({ id, items }) => ({ id, items: items({ where: { quantty: 1 } }) }));
+/* 6 */ db.orders(({ id, items }) => ({ id, sold: items({ where: { quantty: 1 } }).count() }));
+/* 7 */ db.products(({ id }) => ({ id, total: 5 }));
+/* 8 */ db.products(({ id }) => ({ id }), { where: { shopID: 3 } });
+
+// Valid calls of every form still type-check, and helper types read the pair.
+db.products({ where: { shopId: 3 } }).count();
+db.orders(({ id, items }) => ({ id, sold: items({ where: { quantity: 1 } }).count() }));
+db.products(({ id, title }) => ({ id, title }), { where: { shopId: 3 }, limit: 1 });
+const options: Parameters<typeof db.products>[1] = { limit: 1 };
+db.products(({ id }) => ({ id }), options);
+`;
+  const errors = await compilerErrors(source);
+  /** The errors reported on the line of the module marked with this number. */
+  const of = (mark: number) => {
+    const line =
+      source.split("\n").findIndex((text) => text.startsWith(`/* ${mark} */`)) +
+      1;
+
+    return errors.filter(
+      (error) => /^[^(]*\((\d+),/.exec(error)?.[1] === String(line),
+    );
+  };
+  const [name, label, value, counted, nested, nestedCount, fields, both] = [
+    1, 2, 3, 4, 5, 6, 7, 8,
+  ].map(of);
+
+  expect(errors).toHaveLength(8);
+  expect(name).toHaveLength(1);
+  expect(name![0]).toContain("'shopID' does not exist");
+  expect(label![0]).toContain('"payed"');
+  expect(value![0]).toContain("Types of property 'shopId' are incompatible");
+  // One error, not a second one about count() on a failed call.
+  expect(counted).toHaveLength(1);
+  expect(counted![0]).toContain("'shopID' does not exist");
+  expect(nested![0]).toContain("'quantty' does not exist");
+  expect(nestedCount).toHaveLength(1);
+  expect(nestedCount![0]).toContain("'quantty' does not exist");
+  // A mistake inside the fields callback still names its field.
+  expect(fields![0]).toContain("total");
+  expect(both![0]).toContain("'shopID' does not exist");
+
+  for (const error of [name, label, value, counted, nested, nestedCount]) {
+    expect(error![0]).not.toContain("'where' does not exist");
+  }
+}, 30_000);

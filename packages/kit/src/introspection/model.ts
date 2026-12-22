@@ -465,9 +465,15 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
 
         return position(left) - position(right);
       });
-    const constraints = catalog.constraints.filter(
-      (entry) => entry.table_name === table.name,
-    );
+    const constraints = catalog.constraints
+      .filter((entry) => entry.table_name === table.name)
+      // A temporal unique key (UNIQUE … WITHOUT OVERLAPS, PostgreSQL 18)
+      // works as an exclusion constraint does, over a GiST index, and is
+      // read as one: left undeclared and listed, never taken for the plain
+      // unique key its columns would make.
+      .map((entry) =>
+        entry.kind === "u" && entry.period ? { ...entry, kind: "x" } : entry,
+      );
 
     if (details?.kind === "p") {
       warn({
@@ -1313,12 +1319,35 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
     for (const constraint of table.constraints.filter(
       (entry) => entry.kind === "x",
     )) {
+      warn(
+        constraint.period
+          ? {
+              code: "temporal-key",
+              table: table.sqlName,
+              object: constraint.name,
+              message: `temporal key "${constraint.name}" (${constraint.definition}) cannot be declared; ${UNMANAGED_NOTE}`,
+              unmanaged: unmanagedConstraint(constraint),
+            }
+          : {
+              code: "exclusion",
+              table: table.sqlName,
+              object: constraint.name,
+              message: `exclusion constraint "${constraint.name}" cannot be declared; ${UNMANAGED_NOTE}`,
+              unmanaged: unmanagedConstraint(constraint),
+            },
+      );
+    }
+
+    // A temporal primary key: the table needs a key to be read and written
+    // by, so its columns are declared as a plain one, and what the database
+    // enforces beyond that (no overlapping ranges) is listed.
+    if (table.primaryKey?.period) {
       warn({
-        code: "exclusion",
+        code: "temporal-key",
         table: table.sqlName,
-        object: constraint.name,
-        message: `exclusion constraint "${constraint.name}" cannot be declared; ${UNMANAGED_NOTE}`,
-        unmanaged: unmanagedConstraint(constraint),
+        object: table.primaryKey.name,
+        message: `primary key "${table.primaryKey.name}" is temporal (${table.primaryKey.definition}), which the schema cannot declare: its columns are declared as a plain primary key, so a database built from the migrations accepts overlapping ranges until a migration with custom SQL (generate --empty) replaces the key; ${UNMANAGED_LISTED}`,
+        unmanaged: unmanagedConstraint(table.primaryKey),
       });
     }
 

@@ -284,7 +284,94 @@ type RelationQuery<
         >
       >,
     ) => Shape & ValidShape<Shape>,
-    options?: QueryOptions<
+  ): keyof ShapeSelection<Shape> extends never
+    ? RelationQuery<
+        Rows,
+        Relations,
+        Target,
+        Alias,
+        Many,
+        never,
+        Paginated extends true
+          ? true
+          : Options extends { limit: unknown } | { offset: unknown }
+            ? true
+            : false
+      >
+    : NestedColumn<
+        Many extends true
+          ? ProjectionRow<ShapeSelection<Shape>>[]
+          : ProjectionRow<ShapeSelection<Shape>> | null,
+        Alias,
+        ProjectionTraits<ShapeSelection<Shape>>
+      >;
+  // For the compiler's message only, as on a table's call: the last signature
+  // that takes one argument takes both forms, so a mistake inside the options
+  // is reported as itself. A valid call is taken by a signature above.
+  <
+    const Shape extends Record<string, unknown>,
+    const Options extends QueryOptions<
+      RelatedColumns<Rows, Relations, Target>,
+      ShapeTools<Rows, Relations>,
+      SelectedFields<ShapeSelection<Shape>>
+    > = {},
+  >(
+    shape:
+      | ((
+          columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+          tools: NoInfer<
+            ProjectionTools<
+              Rows,
+              Relations,
+              RelatedColumns<Rows, Relations, Target>
+            >
+          >,
+        ) => Shape & ValidShape<Shape>)
+      | QueryOptions<
+          RelatedColumns<Rows, Relations, Target>,
+          ShapeTools<Rows, Relations>
+        >,
+  ): keyof ShapeSelection<Shape> extends never
+    ? RelationQuery<
+        Rows,
+        Relations,
+        Target,
+        Alias,
+        Many,
+        never,
+        Paginated extends true
+          ? true
+          : Options extends { limit: unknown } | { offset: unknown }
+            ? true
+            : false
+      >
+    : NestedColumn<
+        Many extends true
+          ? ProjectionRow<ShapeSelection<Shape>>[]
+          : ProjectionRow<ShapeSelection<Shape>> | null,
+        Alias,
+        ProjectionTraits<ShapeSelection<Shape>>
+      >;
+  // Last, with both arguments: see the table's call signatures.
+  <
+    const Shape extends Record<string, unknown>,
+    const Options extends QueryOptions<
+      RelatedColumns<Rows, Relations, Target>,
+      ShapeTools<Rows, Relations>,
+      SelectedFields<ShapeSelection<Shape>>
+    > = {},
+  >(
+    shape: (
+      columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+      tools: NoInfer<
+        ProjectionTools<
+          Rows,
+          Relations,
+          RelatedColumns<Rows, Relations, Target>
+        >
+      >,
+    ) => Shape & ValidShape<Shape>,
+    options: QueryOptions<
       RelatedColumns<Rows, Relations, Target>,
       ShapeTools<Rows, Relations>,
       SelectedFields<ShapeSelection<Shape>>
@@ -1339,15 +1426,67 @@ export type Query<
         ProjectionTools<Rows, Relations, RootColumns<Scope, Rows, Relations>>
       >,
     ) => Shape & ValidShape<Shape>,
-    options?: QueryOptions<
-      RootColumns<Scope, Rows, Relations>,
-      ShapeTools<Rows, Relations>,
-      SelectedFields<
-        keyof ShapeSelection<Shape> extends never
-          ? Selection
-          : ShapeSelection<Shape>
-      >
-    >,
+  ): Query<
+    keyof ShapeSelection<Shape> extends never
+      ? Selection
+      : ShapeSelection<Shape>,
+    RootTable,
+    Rows,
+    Relations,
+    Scope
+  >;
+  // Never chosen for a valid call: the signatures above take every valid single
+  // argument. It is here for the compiler's message. TypeScript 7 explains a
+  // call that no signature takes by the last one that takes that many
+  // arguments, so for one argument that signature takes both forms: a mistake
+  // inside `where` is then reported as itself, not as "'where' does not exist"
+  // in the type of the fields callback.
+  <const Shape extends Record<string, unknown>>(
+    shape:
+      | ((
+          columns: NoInfer<RootColumns<Scope, Rows, Relations>>,
+          tools: NoInfer<
+            ProjectionTools<
+              Rows,
+              Relations,
+              RootColumns<Scope, Rows, Relations>
+            >
+          >,
+        ) => Shape & ValidShape<Shape>)
+      | QueryOptions<
+          RootColumns<Scope, Rows, Relations>,
+          ShapeTools<Rows, Relations>,
+          SelectedFields<Selection>
+        >,
+  ): Query<
+    keyof ShapeSelection<Shape> extends never
+      ? Selection
+      : ShapeSelection<Shape>,
+    RootTable,
+    Rows,
+    Relations,
+    Scope
+  >;
+  // Last, with both arguments required, so that `Parameters<>`, `InferSource`
+  // and `InferOptions` read the (shape, options) pair, as they always did.
+  <const Shape extends Record<string, unknown>>(
+    shape: (
+      columns: NoInfer<RootColumns<Scope, Rows, Relations>>,
+      tools: NoInfer<
+        ProjectionTools<Rows, Relations, RootColumns<Scope, Rows, Relations>>
+      >,
+    ) => Shape & ValidShape<Shape>,
+    options:
+      | QueryOptions<
+          RootColumns<Scope, Rows, Relations>,
+          ShapeTools<Rows, Relations>,
+          SelectedFields<
+            keyof ShapeSelection<Shape> extends never
+              ? Selection
+              : ShapeSelection<Shape>
+          >
+        >
+      | undefined,
   ): Query<
     keyof ShapeSelection<Shape> extends never
       ? Selection

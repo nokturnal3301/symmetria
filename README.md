@@ -224,7 +224,9 @@ npx --package symmetria-kit symmetria migrate
 ```
 
 `init` creates `src/database/index.ts`. It connects `appSchema` to PostgreSQL
-using `DATABASE_URL` and exports `db`. Save this script next to it:
+using `DATABASE_URL` and exports `db`. The files `init` writes import each other
+the way your `tsconfig.json` takes it (`./schema.ts`, `./schema.js` or
+`./schema`); write your own imports the same way. Save this script next to it:
 
 ```ts
 // src/database/read.ts

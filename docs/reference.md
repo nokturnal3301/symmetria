@@ -507,7 +507,11 @@ to write:
 | `table("users", { id: int.auto })` | `table({ id: int.auto })`; the key in `schema()` names it |
 
 A string given to `.default()` is a value, not SQL, so `"now()"` is accepted
-only where the column holds text.
+only where the column holds text. The query functions `now()` and `today()` are
+refused there as well: write `timestamptz.now`, and
+``.default(sql`CURRENT_DATE`)`` for a date. For a `timestamp` column without
+time zone, see the note on `timestamp.now` under
+[Numeric precision, dates and JSON](#numeric-precision-dates-and-json).
 
 ### Tables without row-level security
 
@@ -1619,13 +1623,17 @@ in braces that builds a condition and has no `return`. The check covers `where`,
 `$scope()` and condition relations.
 
 What is caught is a condition that the callback built and that is not part of
-what it returned, when its own text makes the mistake certain: an `&&` or a `!`
-written directly on a call that can only be a condition (`is`, `isNot`, `above`,
-`below`, `atLeast`, `atMost`, `between`, `in`, `notIn`, `like`, `ilike`,
-`isDistinctFrom`, `and(…)`, `or(…)`, `exists(…)`, `notExists(…)`), or braces
-without `return`. What is not caught is sent as written: a condition kept in a
-variable (`const a = …; return a && b` sends only `b`), a method that plain
-values have too (`!title.startsWith("a")` filters nothing), and a callback that
+what it returned, when its own text names that very condition: an `&&` after, or
+a `!` before, a call of the lost condition's own column and method
+(`p.authorId.is(7) && …`, `!authorId.is(7)`; the methods are `is`, `isNot`,
+`above`, `below`, `atLeast`, `atMost`, `between`, `in`, `notIn`, `like`, `ilike`
+and `isDistinctFrom`), or braces without `return`. What is not caught is sent as
+written: a method of the same name on an object of your own
+(`user.is("admin") && …`), a condition kept in a variable
+(`const a = …; return a && b` sends only `b`), a column renamed in a
+destructuring or by a minifier (`({ id: i }) => i.is(1) && …`), a method that
+plain values have too (`!title.startsWith("a")` filters nothing), a condition on
+a selected field, an expression, a relation or a subquery, and a callback that
 builds two conditions and returns one of them (a ternary, an early return, a
 filter picked from a map). A bound function has no text to read and is never
 refused.
@@ -3239,7 +3247,11 @@ chain and work wherever a text column does: projections, filters, orderings,
 The searched text is matched as written. `%`, `_` and `\` in it are escaped, so
 `includes("50%")` finds the three characters `50%` and nothing else. The
 argument can be a string, a prepared parameter or another column
-(`title.includes(author.name)`).
+(`title.includes(author.name)`). A column of another type that is a string in
+JavaScript (a `numeric`, a date, a uuid, an enum) is read as its text:
+`label.includes(price)` compares with `price::text`, and so do the arguments of
+`replaceAll()`. The parts of `concat()` are joined by PostgreSQL's `||`, which
+takes a number as it is.
 
 **PostgreSQL is not JavaScript.** Where the two disagree, the database decides:
 
@@ -3404,8 +3416,8 @@ await db.users.byId(1).update({ seenAt: now() });
 // SET "seen_at" = now()
 ```
 
-Here `tasks` has a `dueOn` date and a `createdAt` timestamp, and `users` a
-nullable `seenAt` timestamp.
+Here `tasks` has a `dueOn` date and a `createdAt` `timestamptz`, and `users` a
+nullable `seenAt` `timestamptz`.
 
 `now()` is PostgreSQL's `now()`, a `timestamptz` read as a `Date`. It is the
 moment the transaction started, so every statement of a `$transaction` sees the
@@ -3420,6 +3432,47 @@ prepared parameter declared as `interval`. A timestamp stays a timestamp and a
 date stays a date (`dueOn.plus("1 month")` is text such as `"2026-04-15"`).
 PostgreSQL reads the text, so a spelling it does not know fails the query when
 it runs; an empty text is refused where the query is built.
+
+A `timestamp` column (without time zone) holds UTC, and PostgreSQL on its own
+would convert `now()` to the session's time zone beside it: five hours back
+under `America/New_York`. So where `now()` meets such a column it is sent as the
+UTC time, the value a bound `new Date()` has, whatever the session's time zone:
+
+```ts
+db.events({ where: ({ startsAt }) => startsAt.above(now().minus("1 hour")) });
+// WHERE "events"."starts_at" > (timezone('UTC', now()) - $1::text::interval)
+
+db.events({
+  where: ({ startsAt }) =>
+    dateTrunc("day", startsAt).is(dateTrunc("day", now())),
+});
+// WHERE (date_trunc('day', "events"."starts_at")) = (date_trunc('day', timezone('UTC', now())))
+
+await db.events.byId(1).update({ startsAt: now() });
+// SET "starts_at" = timezone('UTC', now())
+```
+
+`timezone('UTC', now())` is the function behind `now() AT TIME ZONE 'UTC'`. The
+form is decided where the two sides meet: the two operands of a comparison (on
+either side, each value of a `between()` or an `in()` on its own), or a value
+and the column it is written into by an insert, an update or an upsert. When the
+other side is a `timestamp` column or an expression of one
+(`startsAt.plus("1 day")`, `dateTrunc("day", startsAt)`), every `now()` inside
+the expression is the UTC time: alone, moved by an interval, inside
+`dateTrunc()`, and as the fallback of `coalesce(endsAt, now())`. So a day is cut
+and an interval is counted in UTC, and `"1 day"` is 24 hours. Checks follow the
+same rule.
+
+Everything else is sent as you wrote it: `now()` beside a `timestamptz`, an
+expression with a `timestamptz` column or a `timeZone` of its own, a selected
+field, an ordering, and hand-written SQL (in `` sql`now()` `` the conversion is
+yours to write). `now().between(startsAt, closesAt)` with a `timestamp` and a
+`timestamptz` bound compares each on its own:
+`timezone('UTC', now()) >= "starts_at" AND now() <= "closes_at"`.
+
+A `date` column is compared with `today()`. The types refuse `now()` there; past
+them it is sent as written, and PostgreSQL compares the date's midnight in the
+session's time zone.
 
 Both functions are also in the tools of a query callback.
 
@@ -3586,6 +3639,14 @@ Both drivers treat a timestamp without a time zone as UTC, as do Prisma, Drizzle
 and Rails. Process and server time zones do not change the result. Both
 timestamp types send dates as UTC ISO text, preserving historical instants even
 where local offsets included seconds, as in Kyiv before 1924.
+
+The default of `timestamp.now` does follow the session's time zone. It is
+`DEFAULT now()`, which PostgreSQL fills in by converting the current time to the
+session's zone, so a row inserted under `America/New_York` gets a time five
+hours behind the UTC time the column is read as. Declare the column as
+`timestamptz.now`, or keep the database's time zone at UTC
+(`ALTER DATABASE … SET timezone = 'UTC'`). `now()` written as a value
+(`insert({ startsAt: now() })`) is not affected: it is sent as the time in UTC.
 
 Both drivers support BC years and years beyond 9999. Date defaults follow the
 same rules. An invalid JavaScript Date fails before execution. Reading an
@@ -5926,6 +5987,31 @@ config and `.env.example`. Existing files are preserved. It also writes
 [rules for coding agents](#rules-for-coding-agents) to `AGENTS.md`, unless
 `--no-ai` is passed.
 
+The new files import each other in the one spelling your project type-checks.
+`init` reads the nearest `tsconfig.json` at or above the directory, with what it
+extends: a path, or a package such as `@tsconfig/node20`, found as TypeScript
+finds it. A base that is not found is skipped.
+
+| `tsconfig.json`                                                               | Import written  |
+| ----------------------------------------------------------------------------- | --------------- |
+| `allowImportingTsExtensions` or `rewriteRelativeImportExtensions` is on       | `"./schema.ts"` |
+| `module` or `moduleResolution` is `nodenext` or `node16`, without those flags | `"./schema.js"` |
+| Anything else (`bundler`, as Next.js writes it, and the earlier defaults)     | `"./schema"`    |
+| No `tsconfig.json`                                                            | `"./schema.ts"` |
+
+Without a `tsconfig.json` the closing lines of `init` name the flag that
+spelling needs once you add one. With `--json` the choice is `importExtension`.
+
+Kit loads the config and the schema in all three spellings, under Node and under
+Bun. A relative import that ends in `.js`, `.mjs` or `.cjs` and is written in a
+TypeScript file names the TypeScript file, as it does for `tsc`: `./schema.js`
+is `schema.ts` when that file exists (under Bun also `schema.tsx`, which Node
+cannot load), and `schema.js` only when it does not; `.mjs` and `.cjs` stand for
+`.mts` and `.cts` the same way. A compiled `schema.js` that `tsc` left beside
+its source is therefore not the file `generate` reads. The rule covers your own
+imports anywhere in the schema. Imports written in JavaScript files or in files
+under `node_modules`, and package names, resolve as the runtime resolves them.
+
 When `src/database/schema.ts` already exists, the connection module and config
 import from it: its `appSchema` export, else the one `schema(…)` value the
 module exports, by name (as `{ name as appSchema }`) or as its default (also
@@ -6486,6 +6572,10 @@ column. Anything it cannot be sure of keeps the finding blocking:
   block, a function call, `ATTACH PARTITION` or any statement lint does not know
   ends the proof. Fill two columns in one `UPDATE`, or each one right before its
   own `SET NOT NULL`.
+- The migration has not created or switched a rule, a trigger or row-level
+  security, and has run no `DO` block, before the `UPDATE`: any of them can keep
+  it from writing a row. A setting between the two statements must be one lint
+  can read by name (`SET lock_timeout = '5s'`); any other may be `search_path`.
 
 The caution stays because PostgreSQL still scans the table under a lock, and a
 trigger or another session can still leave a NULL.
@@ -6582,7 +6672,7 @@ Run `drift` to compare the live database with the latest snapshot. Use
 | Constraints          | Primary, unique and foreign keys, referential actions, checks and validation status               |
 | Indexes              | Missing, extra or invalid indexes, operator classes, key collations and storage parameters        |
 | Enums and extensions | Enum labels and their order, and declared extensions that are not installed                       |
-| Row-level security   | A table with security switched on or a policy, when the schema says `rowSecurity: false`          |
+| Row-level security   | A table with security switched on, when the schema says `rowSecurity: false`                      |
 
 Each difference is a finding with a `kind` (`missing-index`, `type-mismatch`,
 …), the table and what was expected and found. Where the kind alone does not say
@@ -6641,11 +6731,12 @@ the migrations lacks them unless a migration with custom SQL
 **Row-level security.** With
 [`rowSecurity: false`](#tables-without-row-level-security) the schema promises
 that no policy hides rows from the application. `drift` reports each table that
-has row-level security switched on, or a policy, as `row-security`, also when
-the role it connects as bypasses the policies. If the application only connects
-as roles the policies do not apply to, add the `rowSecurity: true` entry above
-with your reason; if it also connects as a role they hide rows from, remove
-`rowSecurity: false` from `schema()`. The entry vouches for one table to
+has row-level security switched on as `row-security`, also when the role it
+connects as bypasses the policies. A policy on a table where row-level security
+is switched off hides no row, and is not reported. If the application only
+connects as roles the policies do not apply to, add the `rowSecurity: true`
+entry above with your reason; if it also connects as a role they hide rows from,
+remove `rowSecurity: false` from `schema()`. The entry vouches for one table to
 `drift`; it is not the `rowSecurity: true` of `schema()`, which says that
 policies do hide rows from the application.
 
@@ -7135,6 +7226,14 @@ language. A domain over a non-text type without a matching builder, such as
   is declared with a `// pull:` comment that says what removing the line would
   do. The schema then matches the database: no drift, and no migration until you
   delete the line.
+- `temporal-key`: a `PRIMARY KEY` or `UNIQUE` constraint of PostgreSQL 18 whose
+  last column is `WITHOUT OVERLAPS`. The schema cannot declare it, so `pull`
+  writes the constraint to the `unmanaged` export. A unique one is left
+  undeclared. For a primary key the columns are still declared as a plain key,
+  which the table needs to be read and written by; a database built from the
+  migrations then accepts overlapping ranges until a migration with custom SQL
+  (`generate --empty`) replaces the key. Without the entry `drift` reports the
+  key and `adopt` refuses.
 - `junction-index`: a many-to-many junction whose second key has no b-tree index
   over every row. It has none, or only a partial, hash or expression index,
   which does not serve the same lookups. The schema gives every junction that

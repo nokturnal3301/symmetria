@@ -277,6 +277,7 @@ type CatalogRows = {
     column_name: string;
     default: string | null;
     generated: boolean;
+    virtual?: boolean;
   }[];
   readonly constraints: readonly CatalogConstraint[];
   readonly indexes: readonly {
@@ -317,7 +318,7 @@ export const withoutUnmanaged = async <Catalog extends CatalogRows>(
         row.generated &&
         row.default !== null &&
         (await generationAccepted(entry, row.default, row.table_name, options))
-        ? { ...row, default: null, generated: false }
+        ? { ...row, default: null, generated: false, virtual: false }
         : row;
     }),
   );
@@ -331,20 +332,55 @@ export const withoutUnmanaged = async <Catalog extends CatalogRows>(
 
     return !!entry && definitionAccepted(entry, row.definition);
   };
+  // An accepted temporal primary key (PRIMARY KEY (… WITHOUT OVERLAPS)) is
+  // not left out: the migrations build the plain key over its columns, so
+  // it is read as that key, and its GiST index as that key's index.
+  const plainKeys = new Set(
+    catalog.constraints
+      .filter((row) => accepted(row) && row.kind === "p" && row.period)
+      .map((row) => JSON.stringify([row.table_name, row.name])),
+  );
   const dropped = new Set(
     catalog.constraints
       .filter(accepted)
-      .map((row) => JSON.stringify([row.table_name, row.name])),
+      .map((row) => JSON.stringify([row.table_name, row.name]))
+      .filter((key) => !plainKeys.has(key)),
   );
 
   return {
     ...catalog,
     columns,
-    constraints: catalog.constraints.filter((row) => !accepted(row)),
-    indexes: catalog.indexes.filter((row) => {
+    constraints: catalog.constraints.flatMap((row) =>
+      !accepted(row)
+        ? [row]
+        : plainKeys.has(JSON.stringify([row.table_name, row.name]))
+          ? [
+              {
+                ...row,
+                period: false,
+                definition: row.definition.replace(/ WITHOUT OVERLAPS\)$/, ")"),
+              },
+            ]
+          : [],
+    ),
+    indexes: catalog.indexes.flatMap((row) => {
       // A unique or exclusion constraint's index carries its name.
       if (row.constraint) {
-        return !dropped.has(JSON.stringify([row.table_name, row.name]));
+        const key = JSON.stringify([row.table_name, row.name]);
+
+        return dropped.has(key)
+          ? []
+          : plainKeys.has(key)
+            ? [
+                {
+                  ...row,
+                  definition: row.definition.replace(
+                    " USING gist (",
+                    " USING btree (",
+                  ),
+                },
+              ]
+            : [row];
       }
 
       const entry = unmanagedEntry(
@@ -354,7 +390,7 @@ export const withoutUnmanaged = async <Catalog extends CatalogRows>(
         row.name,
       );
 
-      return !(entry && definitionAccepted(entry, row.definition));
+      return entry && definitionAccepted(entry, row.definition) ? [] : [row];
     }),
   };
 };

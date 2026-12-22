@@ -6,6 +6,8 @@ import {
   many,
   maybe,
   int,
+  bigint,
+  numeric,
   text,
   varchar,
   uuid,
@@ -469,6 +471,57 @@ test("a column or an expression as the argument is escaped in SQL", () => {
   ).toBe(
     `SELECT "notes"."id" AS "id"\nFROM "notes"\nLEFT JOIN "authors" AS "author" ON "notes"."author_id" = "author"."id"\nWHERE "notes"."title" LIKE (${escaped(`"author"."name"`)} || '%')`,
   );
+
+  // A numeric is a string in JavaScript, like a date; PostgreSQL has
+  // replace() and LIKE for text alone, so it is cast, as a number and a
+  // boolean are past the types.
+  const shop = schema({
+    items: table({
+      id: int.auto,
+      label: text,
+      price: numeric(10, 2),
+      day: date,
+      stock: bigint,
+      sold: bool,
+    }),
+  });
+  const cast = (column: string) => `(("items"."${column}")::text)`;
+
+  expect(
+    shop
+      .items(({ id }) => ({ id }), {
+        where: ({ label, price, day, id, stock, sold }) => [
+          label.includes(price),
+          label.startsWith(day),
+          label.endsWith(id as never),
+          label.includes(stock as never),
+          label.includes(sold as never),
+        ],
+      })
+      .toSQL()
+      .sql.split("\nWHERE ")[1],
+  ).toBe(
+    [
+      `"items"."label" LIKE ('%' || ${escaped(cast("price"))} || '%')`,
+      `"items"."label" LIKE (${escaped(cast("day"))} || '%')`,
+      `"items"."label" LIKE ('%' || ${escaped(cast("id"))})`,
+      `"items"."label" LIKE ('%' || ${escaped(cast("stock"))} || '%')`,
+      `"items"."label" LIKE ('%' || ${escaped(cast("sold"))} || '%')`,
+    ].join(" AND "),
+  );
+  // concat() is PostgreSQL's ||, which takes a number as it is: its SQL is
+  // the one a CHECK or an index built with it already has.
+  expect(
+    shop
+      .items(({ label, price, day }) => ({
+        masked: label.replaceAll(price, "#").replaceAll("on", day),
+        swapped: label.replaceAll("#", price),
+        joined: label.concat(" ", price, day, label),
+      }))
+      .toSQL().sql,
+  ).toBe(
+    `SELECT replace(replace("items"."label", ${cast("price")}, $1), $2, ${cast("day")}) AS "masked", replace("items"."label", $3, ${cast("price")}) AS "swapped", ("items"."label" || $4 || "items"."price" || ${cast("day")} || "items"."label") AS "joined"\nFROM "items"`,
+  );
 });
 
 test("a prepared parameter binds its escaped pattern, once for each use", () => {
@@ -747,7 +800,7 @@ test("now() and today() are PostgreSQL's, and an interval moves a date or a time
       )
       .toSQL(),
   ).toEqual({
-    sql: `SELECT "notes"."id" AS "id", now() AS "at", CURRENT_DATE AS "on", (CURRENT_DATE + $1::text::interval)::date AS "soon", (now() - $2::text::interval) AS "before"\nFROM "notes"\nWHERE "notes"."due_on" < CURRENT_DATE AND "notes"."created_at" > (now() - $3::text::interval) AND "notes"."due_on" <= (CURRENT_DATE + $4::text::interval)::date AND ("notes"."seen_at" + $5::text::interval) >= now() AND ("notes"."due_on" - $6::text::interval)::date = CURRENT_DATE AND ("notes"."created_at" + "notes"."span") < now()\nORDER BY ("notes"."created_at" - $7::text::interval) DESC`,
+    sql: `SELECT "notes"."id" AS "id", now() AS "at", CURRENT_DATE AS "on", (CURRENT_DATE + $1::text::interval)::date AS "soon", (now() - $2::text::interval) AS "before"\nFROM "notes"\nWHERE "notes"."due_on" < CURRENT_DATE AND "notes"."created_at" > (now() - $3::text::interval) AND "notes"."due_on" <= (CURRENT_DATE + $4::text::interval)::date AND ("notes"."seen_at" + $5::text::interval) >= timezone('UTC', now()) AND ("notes"."due_on" - $6::text::interval)::date = CURRENT_DATE AND ("notes"."created_at" + "notes"."span") < now()\nORDER BY ("notes"."created_at" - $7::text::interval) DESC`,
     parameters: [
       "7 days",
       "1 hour",
@@ -767,7 +820,7 @@ test("now() and today() are PostgreSQL's, and an interval moves a date or a time
       .returning(({ seenAt }, { now }) => ({ seenAt, at: now() }))
       .toSQL(),
   ).toEqual({
-    sql: `UPDATE "notes" SET "seen_at" = now(), "due_on" = (CURRENT_DATE + $1::text::interval)::date\nWHERE "notes"."id" = $2\nRETURNING "notes"."seen_at" AS "seenAt", now() AS "at"`,
+    sql: `UPDATE "notes" SET "seen_at" = timezone('UTC', now()), "due_on" = (CURRENT_DATE + $1::text::interval)::date\nWHERE "notes"."id" = $2\nRETURNING "notes"."seen_at" AS "seenAt", now() AS "at"`,
     parameters: ["2 days", 1],
   });
   expect(
@@ -816,6 +869,214 @@ test("now() and today() are PostgreSQL's, and an interval moves a date or a time
   ).toThrow(
     "symmetria: arithmetic needs a number, bigint or numeric value, not timestamptz",
   );
+});
+
+/**
+ * `seenAt` is a `timestamp` without time zone, which holds UTC; `createdAt`
+ * is a `timestamptz`. PostgreSQL would convert `now()` to the session's time
+ * zone beside the first: five hours back under America/New_York. The form
+ * is decided where the two sides meet, and only the `now()` inside changes.
+ */
+test("now() that meets a timestamp without time zone is the UTC time", () => {
+  const utc = "timezone('UTC', now())";
+
+  // Compared, on either side, alone and moved by an interval.
+  expect(
+    noteWhere({
+      where: ({ seenAt, span }) => [
+        seenAt.below(now()),
+        seenAt.above(now().minus("1 hour")),
+        seenAt.between(now().minus("1 day"), now()),
+        seenAt.in([now(), new Date(0)]),
+        seenAt.is(now()),
+        seenAt.isNot(now().plus(span)),
+        seenAt.plus("1 hour").atMost(now()),
+        now().above(seenAt),
+        now().minus("1 hour").atLeast(seenAt),
+        now().between(seenAt, new Date(0)),
+        now().between(seenAt, now().plus("1 day")),
+        now().in([seenAt]),
+      ],
+    }),
+  ).toEqual({
+    sql: `"notes"."seen_at" < ${utc} AND "notes"."seen_at" > (${utc} - $1::text::interval) AND "notes"."seen_at" BETWEEN (${utc} - $2::text::interval) AND ${utc} AND "notes"."seen_at" IN (${utc}, $3) AND "notes"."seen_at" = ${utc} AND "notes"."seen_at" <> (${utc} + "notes"."span") AND ("notes"."seen_at" + $4::text::interval) <= ${utc} AND ${utc} > "notes"."seen_at" AND (${utc} - $5::text::interval) >= "notes"."seen_at" AND ${utc} BETWEEN "notes"."seen_at" AND $6 AND ${utc} BETWEEN "notes"."seen_at" AND (${utc} + $7::text::interval) AND ${utc} IN ("notes"."seen_at")`,
+    parameters: [
+      "1 hour",
+      "1 day",
+      "1970-01-01T00:00:00.000Z",
+      "1 hour",
+      "1 hour",
+      "1970-01-01T00:00:00.000Z",
+      "1 day",
+    ],
+  });
+  // Inside dateTrunc() and coalesce() it is the now() that changes, never
+  // the whole expression: the day is cut in UTC, as the column's is.
+  expect(
+    noteWhere({
+      where: ({ seenAt }) => [
+        dateTrunc("day", seenAt).is(dateTrunc("day", now())),
+        dateTrunc("hour", seenAt).is(dateTrunc("hour", now().plus("1 second"))),
+        seenAt.atLeast(dateTrunc("month", now()).minus("1 month")),
+        coalesce(seenAt, now()).below(new Date(0)),
+        coalesce(seenAt, now()).above(now().minus("1 hour")),
+        seenAt.below(coalesce(seenAt.plus("1 day"), now())),
+        dateTrunc("day", coalesce(seenAt, now())).is(dateTrunc("day", now())),
+      ],
+    }),
+  ).toEqual({
+    sql: `(date_trunc('day', "notes"."seen_at")) = (date_trunc('day', ${utc})) AND (date_trunc('hour', "notes"."seen_at")) = (date_trunc('hour', (${utc} + $1::text::interval))) AND "notes"."seen_at" >= ((date_trunc('month', ${utc})) - $2::text::interval) AND COALESCE("notes"."seen_at", ${utc}) < $3 AND COALESCE("notes"."seen_at", ${utc}) > (${utc} - $4::text::interval) AND "notes"."seen_at" < COALESCE(("notes"."seen_at" + $5::text::interval), ${utc}) AND (date_trunc('day', COALESCE("notes"."seen_at", ${utc}))) = (date_trunc('day', ${utc}))`,
+    parameters: [
+      "1 second",
+      "1 month",
+      "1970-01-01T00:00:00.000Z",
+      "1 hour",
+      "1 day",
+    ],
+  });
+
+  // What meets a timestamptz, or nothing, is sent as it is written: the same
+  // coalesce() beside the timestamptz column, a moment beside a moment, an
+  // expression with a timestamptz of its own or a zone of its own, SQL
+  // written by hand, a selected field and an ordering.
+  expect(
+    noteWhere({
+      where: ({ seenAt, createdAt }) => [
+        createdAt.below(now()),
+        now().minus("1 hour").below(createdAt),
+        createdAt.below(coalesce(seenAt, now())),
+        coalesce(createdAt, now()).below(now()),
+        now().above(now().minus("1 day")),
+        dateTrunc("day", createdAt).is(dateTrunc("day", now())),
+        seenAt.below(coalesce(createdAt, now())),
+        seenAt.atLeast(dateTrunc("day", now(), { timeZone: "Europe/Berlin" })),
+        seenAt.below(sql.of(timestamptz)`${now()}`),
+        seenAt.below(sql`now()`),
+      ],
+    }).sql,
+  ).toBe(
+    `"notes"."created_at" < now() AND (now() - $1::text::interval) < "notes"."created_at" AND "notes"."created_at" < COALESCE("notes"."seen_at", now()) AND COALESCE("notes"."created_at", now()) < now() AND now() > (now() - $2::text::interval) AND (date_trunc('day', "notes"."created_at")) = (date_trunc('day', now())) AND "notes"."seen_at" < COALESCE("notes"."created_at", now()) AND "notes"."seen_at" >= (date_trunc('day', now(), $3::text)) AND "notes"."seen_at" < (now()) AND "notes"."seen_at" < (now())`,
+  );
+  expect(
+    library
+      .notes(
+        ({ seenAt }) => ({
+          now: now(),
+          seen: coalesce(seenAt, now()),
+          day: dateTrunc("day", now()),
+        }),
+        { orderBy: ({ seenAt }) => coalesce(seenAt, now()).desc },
+      )
+      .toSQL().sql,
+  ).toBe(
+    `SELECT now() AS "now", COALESCE("notes"."seen_at", now()) AS "seen", date_trunc('day', now()) AS "day"\nFROM "notes"\nORDER BY COALESCE("notes"."seen_at", now()) DESC`,
+  );
+
+  // Written into the timestamp column it is the UTC time; into the
+  // timestamptz column the same expression is the statement it always was.
+  expect(
+    library.notes
+      .insert([
+        { title: "a", tags: [], seenAt: now(), createdAt: now() },
+        { title: "b", tags: [], seenAt: now().plus("1 day") },
+      ])
+      .toSQL().sql,
+  ).toBe(
+    `INSERT INTO "notes"\n("title", "tags", "created_at", "seen_at") VALUES ($1, $2::text::varchar[], now(), ${utc}), ($3, $4::text::varchar[], DEFAULT, (${utc} + $5::text::interval))`,
+  );
+  expect(
+    library.notes
+      .update(({ seenAt }) => ({
+        seenAt: coalesce(seenAt, now()),
+        createdAt: coalesce(seenAt, now()),
+      }))
+      .where(({ id }) => id.is(1))
+      .toSQL().sql,
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = COALESCE("notes"."seen_at", ${utc}), "created_at" = COALESCE("notes"."seen_at", now())\nWHERE "notes"."id" = $1`,
+  );
+  expect(
+    library.notes
+      .update(({ createdAt }) => ({
+        seenAt: dateTrunc("day", now()),
+        createdAt: dateTrunc("day", now()),
+        title: sql<string>`${now()}::text`,
+      }))
+      .where(({ createdAt }) => createdAt.is(createdAt))
+      .toSQL()
+      .sql.split("\n")[0],
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = date_trunc('day', ${utc}), "created_at" = date_trunc('day', now()), "title" = now()::text`,
+  );
+  // A timestamptz of its own inside: written as it is.
+  expect(
+    library.notes
+      .update(({ createdAt }) => ({ seenAt: coalesce(createdAt, now()) }))
+      .all()
+      .toSQL().sql,
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = COALESCE("notes"."created_at", now())`,
+  );
+
+  const marks = schema({
+    marks: table({
+      code: text.primaryKey,
+      at: timestamp.nullable,
+      made: timestamptz.nullable,
+    }),
+  }).marks;
+
+  expect(
+    marks
+      .insert({ code: "a", at: now() })
+      .onConflict("code")
+      .doUpdate({ at: now().minus("1 minute"), made: now() })
+      .toSQL().sql,
+  ).toBe(
+    `INSERT INTO "marks"\n("code", "at") VALUES ($1, ${utc})\nON CONFLICT ("code") DO UPDATE SET "at" = (${utc} - $2::text::interval), "made" = now()`,
+  );
+  expect(
+    marks.upsert({ code: "a", at: now(), made: now() }, { by: "code" }).toSQL()
+      .sql,
+  ).toBe(
+    `INSERT INTO "marks"\n("code", "at", "made") VALUES ($1, ${utc}, now())\nON CONFLICT ("code") DO UPDATE SET "at" = "excluded"."at", "made" = "excluded"."made"`,
+  );
+
+  // now() between a timestamp and a timestamptz is the UTC time for the one
+  // and a moment for the other, so each is compared on its own.
+  expect(
+    noteWhere({
+      where: ({ seenAt, createdAt }) => [
+        now().between(seenAt, createdAt),
+        now().in([seenAt, createdAt]),
+        now().notIn([seenAt, createdAt]),
+        seenAt.between(createdAt, now()),
+      ],
+    }).sql,
+  ).toBe(
+    `(${utc} >= "notes"."seen_at" AND now() <= "notes"."created_at") AND (${utc} = "notes"."seen_at" OR now() = "notes"."created_at") AND (${utc} <> "notes"."seen_at" AND now() <> "notes"."created_at") AND "notes"."seen_at" BETWEEN "notes"."created_at" AND ${utc}`,
+  );
+
+  // A date column: the types refuse now() there and offer today(); past
+  // them it is sent as written, which PostgreSQL compares in the session's
+  // time zone.
+  expect(
+    noteWhere({
+      where: ({ dueOn }) => [
+        dueOn.below(now() as never),
+        now().above(dueOn as never),
+        dueOn.below(today()),
+      ],
+    }).sql,
+  ).toBe(
+    `"notes"."due_on" < now() AND now() > "notes"."due_on" AND "notes"."due_on" < CURRENT_DATE`,
+  );
+  expect(
+    library.notes
+      .update({ dueOn: now() as never })
+      .all()
+      .toSQL().sql,
+  ).toBe(`UPDATE "notes" SET "due_on" = now()`);
 });
 
 test("a boolean column or expression is a condition wherever one is expected", () => {

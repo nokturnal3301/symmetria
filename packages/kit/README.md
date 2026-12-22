@@ -85,6 +85,12 @@ export default defineMigrationConfig({
 });
 ```
 
+`init` spells the imports between its files the way your `tsconfig.json` takes
+them: `./schema.ts` when `allowImportingTsExtensions` or
+`rewriteRelativeImportExtensions` is on (shown here, and written when there is
+no `tsconfig.json`), `./schema.js` under `nodenext` or `node16` without those
+flags, and `./schema` otherwise.
+
 Kit also resolves extensionless relative imports in the generated config. Keep
 `.ts` on imports in application files that Node.js runs directly.
 

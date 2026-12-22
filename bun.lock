@@ -23,7 +23,7 @@
     },
     "packages/kit": {
       "name": "symmetria-kit",
-      "version": "4.3.0",
+      "version": "4.3.1",
       "bin": {
         "symmetria": "dist/cli.js",
       },
@@ -32,12 +32,12 @@
         "string-width": "^8.1.0",
       },
       "peerDependencies": {
-        "symmetria": "4.3.0",
+        "symmetria": "4.3.1",
       },
     },
     "packages/runtime": {
       "name": "symmetria",
-      "version": "4.3.0",
+      "version": "4.3.1",
       "peerDependencies": {
         "@types/bun": ">=1.4.3",
         "better-auth": "^1.7.0",

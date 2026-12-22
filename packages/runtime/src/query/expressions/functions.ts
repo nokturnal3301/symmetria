@@ -44,6 +44,7 @@ import {
   readsAsString,
 } from "./arithmetic";
 import { searchLanguage } from "./search";
+import { truncation } from "./time";
 import { windowExpression, type WindowExpression } from "./windows";
 
 /**
@@ -466,20 +467,23 @@ export const dateTrunc = <
   }
 
   const result = input === "timestamp" ? "timestamp" : "timestamptz";
+  const node: ValueNode = freeze({
+    kind: "raw",
+    parts: freeze([
+      `date_trunc('${unit}', `,
+      description.node,
+      ...(timeZone === undefined
+        ? []
+        : [", ", valueNode(timeZone, codecFor("text")), "::text"]),
+      ")",
+    ]),
+    sqlType: result,
+  });
 
   return createExpression({
-    node: freeze({
-      kind: "raw",
-      parts: freeze([
-        `date_trunc('${unit}', `,
-        description.node,
-        ...(timeZone === undefined
-          ? []
-          : [", ", valueNode(timeZone, codecFor("text")), "::text"]),
-        ")",
-      ]),
-      sqlType: result,
-    }),
+    // Without a zone of its own it cuts a timestamp of either type, so
+    // now() inside it can be the time in UTC beside a timestamp column.
+    node: timeZone === undefined && input !== "date" ? truncation(node) : node,
     outputName: "dateTrunc",
     codec: codecFor(result)!,
   });

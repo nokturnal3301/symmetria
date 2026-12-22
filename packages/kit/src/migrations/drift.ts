@@ -15,7 +15,7 @@ import {
   rowSecurityFinding,
   rowSecurityFound,
 } from "./row-security";
-import { constraintDrift } from "./drift-constraints";
+import { constraintDrift, TEMPORAL_KEY_NOTE } from "./drift-constraints";
 import { enclosed, expressionsMatch } from "./drift-expressions";
 import {
   migrationSnapshot,
@@ -532,8 +532,14 @@ export const inspectDrift = async (
         /^\s*(?:now\(\)|CURRENT_TIMESTAMP|transaction_timestamp\(\))\s*$/i.test(
           text,
         );
-      const stored = (generated: boolean, expression: string): string =>
-        generated ? `GENERATED ALWAYS AS (${expression}) STORED` : expression;
+      const stored = (
+        generated: boolean,
+        expression: string,
+        virtual = false,
+      ): string =>
+        generated
+          ? `GENERATED ALWAYS AS (${expression}) ${virtual ? "VIRTUAL" : "STORED"}`
+          : expression;
 
       if (
         (expected === undefined) !== (details.default === null) ||
@@ -576,7 +582,7 @@ export const inspectDrift = async (
             options,
           ))
         ) {
-          found.set(entry, stored(true, details.default!));
+          found.set(entry, stored(true, details.default!, details.virtual));
         } else {
           if (entry) {
             refused.add(entry);
@@ -595,7 +601,13 @@ export const inspectDrift = async (
                   }),
             ...(details.default === null
               ? {}
-              : { actual: stored(details.generated, details.default) }),
+              : {
+                  actual: stored(
+                    details.generated,
+                    details.default,
+                    details.virtual,
+                  ),
+                }),
           });
         }
       }
@@ -631,9 +643,16 @@ export const inspectDrift = async (
     )) {
       // An unmanaged constraint: one the schema does not declare, under the
       // exact name the entry gives, and reading as the entry says.
+      // So is a temporal key the schema declares as the plain key it can.
+      const named =
+        finding.kind === "extra-constraint"
+          ? finding.actual
+          : finding.note === TEMPORAL_KEY_NOTE
+            ? finding.expected
+            : undefined;
       const entry =
-        finding.kind === "extra-constraint" && finding.actual !== undefined
-          ? unmanagedEntry(unmanaged, "constraint", table.name, finding.actual)
+        named !== undefined
+          ? unmanagedEntry(unmanaged, "constraint", table.name, named)
           : undefined;
       const live = entry
         ? catalog.constraints.find(

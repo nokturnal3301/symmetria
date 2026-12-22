@@ -8,7 +8,7 @@ import {
   type AgentFile,
 } from "../agents";
 import { formatAgentFiles, formatCreated } from "../ui/format";
-import { existingSchema, initializeProject } from "../scaffold";
+import { existingSchema, importSpelling, initializeProject } from "../scaffold";
 import type { CliContext } from "../context";
 
 const quoteArgument = (value: string) =>
@@ -77,6 +77,8 @@ export const init = async (
   }
 
   const schema = existing?.path ?? "src/database/schema.ts";
+  // How the files spell their imports of each other, and from which tsconfig.
+  const spelling = await importSpelling(directory);
   // As the README writes it: Bun runs the command itself with --bun.
   const invocation = `${process.versions.bun ? "bunx --bun" : "npx"} --package symmetria-kit symmetria`;
   const changeDirectory =
@@ -107,9 +109,24 @@ export const init = async (
           "  For an existing database, match the schema first:",
           ...adoption,
         ]),
+    // The files are written for a compiler setting nobody has chosen yet.
+    ...(spelling.tsconfig === undefined
+      ? [
+          "",
+          "  No tsconfig.json was found: the new files import each other with .ts extensions.",
+          '  When you add one, set "allowImportingTsExtensions": true (with "noEmit": true)',
+          '  or "rewriteRelativeImportExtensions": true, which that spelling needs.',
+        ]
+      : []),
   ].join("\n");
   context.emit({
-    json: { directory, files, schema, agents },
+    json: {
+      directory,
+      files,
+      schema,
+      importExtension: spelling.extension,
+      agents,
+    },
     pretty: () =>
       `${formatCreated(directory, files, color)}${written.length ? formatAgentFiles(written, color) : ""}\n${next}`,
     plain: () =>

@@ -3,8 +3,10 @@
  * by an interval.
  */
 import { freeze } from "../plan/freeze";
-import { codecFor } from "../codecs";
+import { codecFor, type RuntimeCodec } from "../codecs";
+import { canonicalType } from "../codecs/type-names";
 import { valueSqlType } from "../plan/metadata";
+import { containsNode } from "../plan/traverse";
 import {
   COLUMN_EXPRESSION,
   type ExpressionDescription,
@@ -18,11 +20,7 @@ import { describedValue } from "./text";
 /** The nodes of now() and today(): values that change from one statement to the next. */
 const clocks = new WeakSet<ValueNode>();
 
-const constant = <Value, Name extends string, Traits>(
-  sql: string,
-  sqlType: string,
-  outputName: Name,
-): QueryColumn<Value, Name, Traits> => {
+const clock = (sql: string, sqlType: string): ValueNode => {
   const node: ValueNode = freeze({
     kind: "raw",
     parts: freeze([sql]),
@@ -33,14 +31,21 @@ const constant = <Value, Name extends string, Traits>(
 
   clocks.add(node);
 
-  return Object.freeze(
+  return node;
+};
+
+const constant = <Value, Name extends string, Traits>(
+  sql: string,
+  sqlType: string,
+  outputName: Name,
+): QueryColumn<Value, Name, Traits> =>
+  Object.freeze(
     createExpression<Value, Name, Traits>({
       outputName,
-      node,
+      node: clock(sql, sqlType),
       codec: codecFor(sqlType)!,
     }),
   );
-};
 
 /**
  * Whether a node is now() or today(). An index holds what its expressions
@@ -76,6 +81,341 @@ export const today = (): QueryColumn<string, "today", DateTraits> =>
     "date",
     "today",
   ));
+
+/**
+ * The nodes of a `dateTrunc()` that names no zone of its own: it cuts a
+ * timestamp of either type, and its result has the type of its argument.
+ */
+const truncations = new WeakSet<ValueNode>();
+
+/** Marks a `date_trunc(unit, value)` node, whose `value` is `parts[1]`. */
+export const truncation = (node: ValueNode): ValueNode => {
+  truncations.add(node);
+
+  return node;
+};
+
+let utcTime: ValueNode | undefined;
+
+/** The node of `now()`, once a query has read it. */
+const timeNode = (): ValueNode | undefined =>
+  currentTime && readColumn(currentTime).node;
+
+/** Whether a value is `now()` or is computed from it. */
+const readsNow = (node: ValueNode): boolean => {
+  const time = timeNode();
+
+  return time !== undefined && containsNode(node, (part) => part === time);
+};
+
+const isExpression = (value: unknown): value is SelectedColumn =>
+  !!value && typeof value === "object" && COLUMN_EXPRESSION in value;
+
+/** `now()`, which is a moment and can be sent as the UTC time. */
+const CLOCK = 1;
+/** A `timestamp` without time zone: a column, or an expression of that type. */
+const PLAIN = 2;
+/**
+ * A moment of its own, which a session's time zone converts beside a
+ * `timestamp`: a `timestamptz` column or expression, a date, and anything
+ * whose type is not known to be a `timestamp`, hand-written SQL included.
+ */
+const ZONED = 4;
+
+/** A `timestamp` without time zone, with or without a precision. */
+const PLAIN_TIMESTAMP = /^timestamp(?:\(\d\))?$/;
+
+/** A node that is taken whole, by the type it has. */
+const typed = (node: ValueNode, codec: RuntimeCodec | undefined): number =>
+  PLAIN_TIMESTAMP.test(
+    valueSqlType({ node, outputName: "value", ...(codec ? { codec } : {}) }),
+  )
+    ? PLAIN
+    : ZONED;
+
+/** A timestamp of either type moved by an interval, as `moved()` builds it. */
+const moves = (node: Extract<ValueNode, { kind: "binary" }>): boolean =>
+  (node.operator === "+" || node.operator === "-") &&
+  node.sqlType !== undefined &&
+  /^timestamp(?:tz)?$/.test(node.sqlType);
+
+/**
+ * What the time a node computes is made of: `CLOCK`, `PLAIN` and `ZONED`
+ * together. It follows the values a result is chosen from or computed of
+ * (the operand an interval moves, the values of a COALESCE, a CASE, a
+ * `lag()` and its fallback, MIN and MAX, a zone-less `dateTrunc()`); every
+ * other node counts by its type, so SQL written by hand is not looked into.
+ * A bound value has no type of its own and takes the one it stands beside.
+ */
+const timeParts = (node: ValueNode, codec?: RuntimeCodec): number => {
+  switch (node.kind) {
+    case "parameter":
+    case "placeholder":
+      return 0;
+    case "column": {
+      // A customType's base tells its type; own keys only, as a column
+      // may be named like a member of Object.
+      const { binding, column } = node.description;
+
+      return typed(
+        node,
+        Object.hasOwn(binding.codecs, column.name)
+          ? binding.codecs[column.name]
+          : undefined,
+      );
+    }
+    case "binary":
+      return moves(node) ? timeParts(node.left) : ZONED;
+    case "coalesce":
+      return node.values.reduce((parts, value) => parts | timeParts(value), 0);
+    case "case":
+      return node.branches.reduce(
+        (parts, branch) => parts | timeParts(branch.then),
+        0,
+      );
+    case "relativeWindow":
+      return (
+        timeParts(node.value) | (node.fallback ? timeParts(node.fallback) : 0)
+      );
+    case "window":
+      return timeParts(node.expression);
+    case "aggregate":
+      return (node.name === "MIN" || node.name === "MAX") && node.value
+        ? timeParts(node.value)
+        : ZONED;
+    case "raw":
+      if (node === timeNode()) {
+        return CLOCK;
+      }
+
+      if (truncations.has(node)) {
+        return timeParts(node.parts[1] as ValueNode);
+      }
+
+      return typed(node, codec);
+    // Every other kind is one value of its own type.
+    default:
+      return typed(node, codec);
+  }
+};
+
+/**
+ * The same expression with each `now()` it is made of as the UTC time, a
+ * `timestamp`: `timezone('UTC', now())`, the function behind
+ * `now() AT TIME ZONE 'UTC'`. Only the `now()` leaves change, in the places
+ * `timeParts()` follows, so an interval is added and a day is cut in UTC:
+ * `date_trunc('day', timezone('UTC', now()))` is the day a `timestamp`
+ * column's `date_trunc()` gives. The node itself when it reads no `now()`.
+ */
+const inUtc = (node: ValueNode): ValueNode => {
+  switch (node.kind) {
+    case "binary": {
+      if (!moves(node)) {
+        return node;
+      }
+
+      const left = inUtc(node.left);
+
+      return left === node.left
+        ? node
+        : freeze({ ...node, left, sqlType: "timestamp" });
+    }
+    case "coalesce": {
+      const values = node.values.map(inUtc);
+
+      return values.every((value, index) => value === node.values[index])
+        ? node
+        : freeze({ ...node, values: freeze(values) });
+    }
+    case "case": {
+      const branches = node.branches.map((branch) => {
+        const then = inUtc(branch.then);
+
+        return then === branch.then ? branch : freeze({ ...branch, then });
+      });
+
+      return branches.every((branch, index) => branch === node.branches[index])
+        ? node
+        : freeze({ ...node, branches: freeze(branches) });
+    }
+    case "relativeWindow": {
+      const value = inUtc(node.value);
+      const fallback = node.fallback && inUtc(node.fallback);
+
+      return value === node.value && fallback === node.fallback
+        ? node
+        : freeze({ ...node, value, ...(fallback ? { fallback } : {}) });
+    }
+    case "window": {
+      const expression = inUtc(node.expression);
+
+      return expression === node.expression
+        ? node
+        : freeze({ ...node, expression });
+    }
+    case "aggregate": {
+      if ((node.name !== "MIN" && node.name !== "MAX") || !node.value) {
+        return node;
+      }
+
+      const value = inUtc(node.value);
+
+      return value === node.value ? node : freeze({ ...node, value });
+    }
+    case "raw": {
+      if (node === timeNode()) {
+        return (utcTime ??= clock("timezone('UTC', now())", "timestamp"));
+      }
+
+      if (!truncations.has(node)) {
+        return node;
+      }
+
+      const value = inUtc(node.parts[1] as ValueNode);
+
+      return value === node.parts[1]
+        ? node
+        : truncation(
+            freeze({
+              ...node,
+              parts: freeze(node.parts.with(1, value)),
+              sqlType: "timestamp",
+            }),
+          );
+    }
+    default:
+      return node;
+  }
+};
+
+/**
+ * Whether what two sides are made of is a comparison of `timestamp` values
+ * once `now()` is the UTC time: `now()` is among them, a `timestamp` without
+ * time zone is, and nothing else that a session's time zone converts.
+ */
+const meets = (parts: number): boolean =>
+  (parts & CLOCK) !== 0 && (parts & PLAIN) !== 0 && (parts & ZONED) === 0;
+
+/** An expression whose `now()` is the UTC time: a `timestamp`, as its codec is then. */
+const utcExpression = (
+  expression: ExpressionDescription,
+): ExpressionDescription => {
+  const node = inUtc(expression.node);
+
+  if (node === expression.node) {
+    return expression;
+  }
+
+  return /^timestamptz/.test(valueSqlType(expression))
+    ? { ...expression, node, codec: codecFor("timestamp")! }
+    : { ...expression, node };
+};
+
+/** How `now()` is sent where a subject is compared with values. */
+export type TimeMeeting = {
+  /** The subject, its `now()` as the UTC time when a value asks for it. */
+  readonly subject: ExpressionDescription;
+  /** For each value, whether its `now()` is the UTC time. */
+  readonly utc: readonly boolean[];
+};
+
+/**
+ * How `now()` is sent in a comparison of `subject` with `values`.
+ *
+ * A `timestamp` column holds UTC, and PostgreSQL converts `now()`, a
+ * `timestamptz`, to the session's time zone beside it: under
+ * `America/New_York`, `"at" < now()` compares with a time five hours back.
+ * So where `now()`, or an expression made of it, meets a `timestamp` without
+ * time zone, its `now()` is sent as the UTC time, the value a bound
+ * `new Date()` has. The decision is made here, where the two sides meet, and
+ * for each value on its own; an expression that meets a `timestamptz`, or
+ * nothing at all (a selected field, an ordering), is sent as it was written.
+ *
+ * `undefined`: every side as written. `"apart"`: the subject is `now()` and
+ * meets a `timestamp` in one value and a `timestamptz` in another, so each
+ * value is compared on its own (`a >= x AND a <= y` for a BETWEEN).
+ */
+export const timeMeeting = (
+  subject: ExpressionDescription,
+  values: readonly unknown[],
+): TimeMeeting | "apart" | undefined => {
+  if (!currentTime) {
+    return undefined;
+  }
+
+  if (
+    !readsNow(subject.node) &&
+    !values.some(
+      (value) => isExpression(value) && readsNow(readColumn(value).node),
+    )
+  ) {
+    return undefined;
+  }
+
+  const own = timeParts(subject.node, subject.codec);
+  let converted = false;
+  let kept = false;
+  const utc = values.map((value) => {
+    const other = isExpression(value) ? readColumn(value) : undefined;
+    const parts = own | (other ? timeParts(other.node, other.codec) : 0);
+
+    if (parts & ZONED) {
+      kept = true;
+
+      return false;
+    }
+
+    converted ||= meets(parts);
+
+    return meets(parts);
+  });
+
+  if (!converted) {
+    return undefined;
+  }
+
+  // The subject reads no now(): each value is sent as its own side asks.
+  if (!(own & CLOCK)) {
+    return { subject, utc };
+  }
+
+  // One subject cannot be the UTC time for one value and a moment for another.
+  if (kept) {
+    return "apart";
+  }
+
+  // Beside the UTC time, a value that is now() alone is the UTC time too.
+  return { subject: utcExpression(subject), utc: values.map(() => true) };
+};
+
+/** A value of a comparison whose `now()` is the UTC time; undefined for a value that is bound. */
+export const utcValue = (value: unknown): ValueNode | undefined =>
+  isExpression(value) ? inUtc(readColumn(value).node) : undefined;
+
+/**
+ * A value written into a column, when it is an expression made of `now()`
+ * and the column is a `timestamp` without time zone: its `now()` as the UTC
+ * time, which is what the column holds. Undefined for a value that is
+ * written as it is: into a `timestamptz` column, or with a `timestamptz` of
+ * its own inside.
+ */
+export const timeWritten = (
+  value: unknown,
+  column: { readonly sqlType: string },
+  codec: RuntimeCodec | undefined,
+): ValueNode | undefined => {
+  if (!currentTime || !isExpression(value)) {
+    return undefined;
+  }
+
+  const written = readColumn(value);
+
+  return readsNow(written.node) &&
+    PLAIN_TIMESTAMP.test(codec?.base ?? canonicalType(column.sqlType)) &&
+    meets(PLAIN | timeParts(written.node, written.codec))
+    ? inUtc(written.node)
+    : undefined;
+};
 
 /** The type a value has when it is a date or a timestamp: what an interval moves. */
 export const movedType = (

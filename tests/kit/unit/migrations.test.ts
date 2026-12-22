@@ -1334,6 +1334,43 @@ test("expression keys ignore rendering and keep meaning", () => {
   const different = (left: string, right: string) =>
     expect(expressionKey(left, types)).not.toBe(expressionKey(right, types));
 
+  // The String methods on a citext or char(n) column: PostgreSQL passes the
+  // column to lower(), upper() and the trims as text, and prints that cast.
+  // Anywhere else a cast to text changes what is compared, and other types
+  // have functions of these names for themselves.
+  const others = new Map([
+    ["handle", "citext"],
+    ["code", "char(3)"],
+    ["span", "tsrange"],
+    ["label", "text"],
+  ]);
+
+  for (const [left, right, equal] of [
+    ['lower("handle")', "lower((handle)::text)", true],
+    ['(upper("code"))', "upper((code)::text)", true],
+    [
+      '(btrim("handle")) = "handle"',
+      "(btrim((handle)::text) = (handle)::text)",
+      true,
+    ],
+    ['"code" = (upper("code"))', "((code)::text = upper((code)::text))", true],
+    ['ltrim("code", "code")', "ltrim((code)::text, (code)::text)", true],
+    ["\"handle\" = 'Bob'", "((handle)::text = 'Bob'::text)", false],
+    ['"code" = "label"', '("code")::text = "label"', false],
+    ['length("code")', "length((code)::text)", false],
+    ['lower("span")', "lower((span)::text)", false],
+    [
+      "replace(\"handle\", 'a', 'b')",
+      "replace((handle)::text, 'a'::text, 'b'::text)",
+      false,
+    ],
+  ] as const) {
+    expect([
+      left,
+      expressionKey(left, others) === expressionKey(right, others),
+    ]).toEqual([left, equal]);
+  }
+
   same('"score" > -100', "(score > '-100'::integer)");
   same('"score" BETWEEN 1 AND 10', "((score >= 1) AND (score <= 10))");
   same('NOT ("score" BETWEEN 1 AND 10)', "((score < 1) OR (score > 10))");

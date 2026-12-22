@@ -16,7 +16,13 @@ import {
   type ValueNode,
 } from "./nodes";
 import type { QueryColumn } from "./column-types";
-import { asText, isJsonValue, isTextType, jsonScalar } from "./arithmetic";
+import {
+  asText,
+  castNode,
+  isJsonValue,
+  isTextType,
+  jsonScalar,
+} from "./arithmetic";
 import { createExpression, predicate, readColumn } from "./core";
 
 /** The String methods that are conditions, each a LIKE pattern around its argument. */
@@ -117,6 +123,28 @@ const ESCAPE_CLOSE = String.raw`, E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_')`;
 const isExpression = (value: unknown): value is SelectedColumn =>
   !!value && typeof value === "object" && COLUMN_EXPRESSION in value;
 
+/**
+ * The types PostgreSQL has neither `replace()` nor LIKE for and does not read
+ * as text on its own: with one as the argument the statement failed.
+ */
+const NOT_TEXT =
+  /^(?:numeric|integer|smallint|bigint|real|double precision|boolean)(?:\(|$)/;
+
+/**
+ * A column or an expression given to `startsWith()`, `endsWith()`,
+ * `includes()` or `replaceAll()`, as the text it reads: an enum, a uuid or a
+ * date like a compared column, a JSON value as its text, and a number or a
+ * boolean cast to text as well. A `numeric` is a string in JavaScript, so
+ * the types offer it; the others they refuse. `concat()` does not come here:
+ * PostgreSQL's `||` takes a number as it is, and a CHECK or an index built
+ * with it keeps the SQL it has.
+ */
+const textOf = (argument: ExpressionDescription): ValueNode => {
+  const { node } = asText(jsonScalar(argument));
+
+  return NOT_TEXT.test(valueSqlType(argument)) ? castNode(node, "text") : node;
+};
+
 /** The LIKE pattern that matches `value` literally at the method's place. */
 const patternNode = (method: TextMatch, value: unknown): ValueNode => {
   if (typeof value === "string") {
@@ -145,8 +173,7 @@ const patternNode = (method: TextMatch, value: unknown): ValueNode => {
     return freeze({ ...node, codec: PATTERN_CODECS[method] });
   }
 
-  // An enum, a uuid or a date as the text it reads, like a compared column.
-  const text = asText(jsonScalar(argument)).node;
+  const text = textOf(argument);
   const open = method === "startsWith" ? ESCAPE_OPEN : `'%' || ${ESCAPE_OPEN}`;
   const close = method === "endsWith" ? ESCAPE_CLOSE : `${ESCAPE_CLOSE} || '%'`;
 
@@ -247,7 +274,9 @@ const textArgument = (method: string, value: unknown): ValueNode => {
 
   return argument.node.kind === "placeholder"
     ? argument.node
-    : asText(jsonScalar(argument)).node;
+    : method === "concat"
+      ? asText(jsonScalar(argument)).node
+      : textOf(argument);
 };
 
 /**

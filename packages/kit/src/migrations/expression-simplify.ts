@@ -14,6 +14,19 @@ export const NUMERIC_TYPES =
 export const TEXT_TYPES = /^(text|character varying)(\(|$)/;
 /** The text types without a length: a cast to one never truncates. */
 export const UNBOUNDED_TEXT = /^(text|character varying)$/;
+/**
+ * The functions of the String methods (`toLowerCase()`, `toUpperCase()`,
+ * the trims): PostgreSQL has them for text alone, so it passes a `citext`
+ * or `char(n)` column to them as text and prints the cast it added.
+ */
+const TEXT_FUNCTIONS = new Set(["lower", "upper", "btrim", "ltrim", "rtrim"]);
+/**
+ * The column types that happens to, and for no other: a cast to text
+ * elsewhere changes what is compared (`handle::text = 'Bob'` is no longer
+ * case-insensitive), and other types have functions of these names for
+ * themselves (`lower()` of a range is its bound).
+ */
+const READ_AS_TEXT = /^(?:citext|character(?:\(\d+\))?|bpchar)$/;
 export const NEGATED_COMPARISON: Readonly<Record<string, string>> = {
   "=": "<>",
   "<>": "=",
@@ -868,6 +881,21 @@ export const simplifyExpression = (
   const simplify = (current: SqlExpression): SqlExpression =>
     simplifyExpression(current, columns);
 
+  /** A call of one of TEXT_FUNCTIONS. */
+  const textCall = (operand: SqlExpression): boolean =>
+    operand.kind === "call" && TEXT_FUNCTIONS.has(operand.name.toLowerCase());
+  /**
+   * A column of a type PostgreSQL reads as text by itself (READ_AS_TEXT)
+   * without the `::text` it prints there: `lower("handle")` is stored as
+   * `lower((handle)::text)`, and both are the same call.
+   */
+  const withoutOwnTextCast = (operand: SqlExpression): SqlExpression =>
+    operand.kind === "cast" &&
+    operand.type === "text" &&
+    operand.value.kind === "column" &&
+    READ_AS_TEXT.test(normalizeSqlType(columns.get(operand.value.name) ?? ""))
+      ? operand.value
+      : operand;
   /** A numeric column, a value cast to numeric, or arithmetic over such operands. */
   const decimal = (operand: SqlExpression): boolean =>
     operand.kind === "column"
@@ -1077,8 +1105,14 @@ export const simplifyExpression = (
 
       return { ...node, value };
     }
-    case "call":
-      return { ...node, arguments: node.arguments.map(simplify) };
+    case "call": {
+      const values = node.arguments.map(simplify);
+
+      return {
+        ...node,
+        arguments: textCall(node) ? values.map(withoutOwnTextCast) : values,
+      };
+    }
     case "binary": {
       let left = simplify(node.left);
       let right = simplify(node.right);
@@ -1091,6 +1125,14 @@ export const simplifyExpression = (
 
       if (FLIPPED_COMPARISON[operator] === undefined) {
         return { ...node, left, right };
+      }
+
+      // Compared with what such a function returns, which is text, the
+      // column is read as text as well.
+      if (textCall(left)) {
+        right = withoutOwnTextCast(right);
+      } else if (textCall(right)) {
+        left = withoutOwnTextCast(left);
       }
 
       if (isLiteral(left) && !isLiteral(right)) {

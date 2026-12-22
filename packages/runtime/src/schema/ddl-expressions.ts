@@ -146,7 +146,14 @@ export const ddlExpressions = (
       case "arrayIndex":
         return `(${valueSQL(node.value)})[(CASE WHEN ${node.position}::bigint < cardinality(${valueSQL(node.value)}) THEN array_lower(${valueSQL(node.value)}, 1)::bigint + ${node.position}::bigint END)::integer]`;
       case "parameter":
-        return `${literalSQL(node.value)}${node.cast ? `::text::${node.cast}` : ""}`;
+        // In an index an interval is a constant of its type. Converted from
+        // text when a row is written (`::text::interval`), it would be read
+        // by the session's settings, which PostgreSQL does not count as
+        // immutable: it refuses such a key or condition. A CHECK keeps the
+        // form it has always had, so no constraint changes.
+        return options.index && node.cast === "interval"
+          ? `${literalSQL(node.value)}::interval`
+          : `${literalSQL(node.value)}${node.cast ? `::text::${node.cast}` : ""}`;
       case "raw":
         if (node.wraps || node.readOnce) {
           return valueSQL(node.parts[1] as ValueNode);

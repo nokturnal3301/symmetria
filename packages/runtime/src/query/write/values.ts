@@ -14,6 +14,7 @@ import {
   takesNoObject,
   written,
 } from "../expressions/idioms";
+import { timeWritten } from "../expressions/time";
 import { embeddingColumns } from "../../schema/search-columns";
 import type { RuntimeScope } from "../select/types";
 
@@ -238,7 +239,9 @@ export const mutationValues = (root: TableBinding) => {
             ? DEFAULT_VALUE
             : jsonNull
               ? jsonNullValue(root.codecs[name], column.sqlType)
-              : valueNode(value, root.codecs[name]);
+              : // now() written into a timestamp column is the UTC time.
+                (timeWritten(value, column, root.codecs[name]) ??
+                valueNode(value, root.codecs[name]));
       } finally {
         valueSubject(outer);
       }

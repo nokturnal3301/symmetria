@@ -289,6 +289,12 @@ const ASSIGNMENT = new RegExp(String.raw`^(${IDENTIFIER})\s*=\s*([\s\S]+)$`);
 // rows, and any statement lint does not know.
 const KEEPS_BACKFILL =
   /^(?:CREATE (?:UNIQUE )?INDEX|DROP INDEX|CREATE (?:(?:GLOBAL |LOCAL )?(?:TEMP |TEMPORARY |UNLOGGED ))?TABLE(?!.* AS\b)|CREATE (?:TYPE|SCHEMA|SEQUENCE)|ALTER (?:INDEX|SEQUENCE)|COMMENT|GRANT|REVOKE|SET|RESET|LOCK|ANALYZE)\b/;
+// Statements, and ALTER TABLE actions, after which an UPDATE may write other
+// rows or other values than it says: a rule (DO INSTEAD), a trigger, a row
+// security policy, created or switched on or off.
+const HOOKS_WRITES =
+  /^(?:CREATE (?:OR REPLACE )?(?:CONSTRAINT )?(?:TRIGGER|RULE|POLICY|EVENT TRIGGER)|ALTER (?:POLICY|TRIGGER|RULE|EVENT TRIGGER))\b/;
+const HOOKS_WRITES_ACTION = /^(?:ENABLE|DISABLE|FORCE|NO FORCE)\b/;
 // The ALTER TABLE actions among them. ADD, DROP and ALTER of a column end the
 // proofs of columns of that name; RENAME of a constraint is the one rename.
 const KEEPS_BACKFILL_ACTION =
@@ -362,9 +368,29 @@ const RENAMED_CONSTRAINT = new RegExp(
   "i",
 );
 // What changes where unqualified names resolve: search_path (`SET SCHEMA` is
-// its other name), and the role, whose "$user" schema the default path starts with.
+// its other name), and the role, whose "$user" schema the default path starts
+// with. A SET or RESET is read the other way round: it leaves names alone
+// only when lint can read which setting it names and that is none of these.
+const PATH_NAMES = new Set([
+  "search_path",
+  "schema",
+  "role",
+  "session_authorization",
+  "authorization",
+  "all",
+]);
+// SET forms that name no setting and leave name resolution alone.
+const SET_OTHER =
+  /^\s*(?:(?:SET|RESET)\s+(?:(?:SESSION|LOCAL)\s+)?(?:TIME\s+ZONE|NAMES|SEED|TRANSACTION|CONSTRAINTS|XML\s+OPTION)\b|SET\s+SESSION\s+CHARACTERISTICS\b)/i;
+// `SET [SESSION|LOCAL] name = …`, `SET name TO …`, `RESET name`: the name of
+// the setting, plain or quoted. Not a name written with Unicode escapes
+// (`U&"search\005fpath"`), which lint does not read.
+const SET_NAME =
+  /^\s*(?:SET|RESET)\s+(?:(?:SESSION|LOCAL)\s+)?(?:"([^"]+)"|([A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*))\s*(?:=|TO\b|$)/i;
+// Other statements that may change it: DISCARD ALL, and settings stored for
+// a role or a database, which lint does not follow to the session.
 const SETS_PATH =
-  /^(?:(?:SET|RESET)\s+(?:(?:SESSION|LOCAL)\s+)?(?:search_path|"search_path"|schema|role|"role"|authorization|all)(?![\w$.])|DISCARD\s+ALL\b)/i;
+  /^\s*(?:DISCARD\s+ALL\b|ALTER\s+(?:ROLE|USER|DATABASE|SYSTEM)\b[\s\S]*\b(?:SET|RESET)\b)/i;
 const SET_CONFIG = /\bset_config\s*\(\s*((?:E|U&)\s*)?('')?/gi;
 /** The settings set_config() changes name resolution with. */
 const PATH_SETTINGS = new Set(["search_path", "role", "session_authorization"]);
@@ -415,12 +441,27 @@ const setsSearchPath = ({
   readonly code: string;
   readonly literals: readonly string[];
 }): boolean => {
+  if (/^\s*(?:SET|RESET)\b/i.test(code)) {
+    if (SET_OTHER.test(code)) {
+      return false;
+    }
+
+    const named = SET_NAME.exec(code);
+
+    return !named || PATH_NAMES.has((named[1] ?? named[2]!).toLowerCase());
+  }
+
   if (SETS_PATH.test(code) || OPAQUE.test(code) || SCHEMA_CHANGE.test(code)) {
     return true;
   }
 
   if (STORES_CODE.test(code)) {
     return false;
+  }
+
+  // A name written with Unicode escapes may be set_config, or anything.
+  if (/U&"/i.test(code)) {
+    return true;
   }
 
   // Each literal is one '' of the code, once quoted names are blanked.
@@ -461,21 +502,47 @@ const KEY_USING_INDEX = new RegExp(
   "i",
 );
 
+const UTF8 = new TextEncoder();
+
+/**
+ * A name as PostgreSQL stores it: cut to 63 bytes of UTF-8, at the end of a
+ * character. Two spellings that differ only after that are one name there.
+ */
+const stored = (name: string): string => {
+  if (name.length <= 21 || UTF8.encode(name).length <= 63) {
+    return name;
+  }
+
+  let kept = "";
+  let bytes = 0;
+
+  for (const character of name) {
+    bytes += UTF8.encode(character).length;
+
+    if (bytes > 63) {
+      break;
+    }
+
+    kept += character;
+  }
+
+  return kept;
+};
+
 /**
  * An identifier the way PostgreSQL folds it: quoted names verbatim, others
- * lower-cased. A dot inside a quoted name is written `%2E` (and `%` as
+ * lower-cased, either cut to the 63 bytes it stores (see stored). A dot
+ * inside a quoted name is written `%2E` (and `%` as
  * `%25`), so that a key joined from several of these with dots (schema.table,
  * table.column) still says which parts it was joined from: `"a.b"` is one
  * name and `a.b` two, and the two never compare equal.
  */
 const identifierKey = (name: string): string =>
   name.startsWith('"')
-    ? name
-        .slice(1, -1)
-        .replaceAll('""', '"')
+    ? stored(name.slice(1, -1).replaceAll('""', '"'))
         .replaceAll("%", "%25")
         .replaceAll(".", "%2E")
-    : name.toLowerCase();
+    : stored(name.toLowerCase());
 
 /**
  * The words PostgreSQL does not read as a name when they stand unquoted
@@ -1198,6 +1265,10 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
   // Tables created earlier in the same migration are new and empty, so locks and
   // existing-row preconditions on them cannot block anything.
   const created = dottedNames(true);
+  // Those of them no statement since can have written a row into: only for
+  // these a SET NOT NULL cannot fail. A table created with its rows (CREATE
+  // TABLE … AS) or before an INSERT is new, and may hold a NULL.
+  const stillEmpty = new Set<string>();
   // Columns added earlier without a default hold only NULL, which every foreign key accepts.
   const nullColumns = dottedNames();
   // Columns added earlier whose rows each got their own value (an identity, a
@@ -1215,6 +1286,9 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
     readonly column: string;
     readonly at: number;
   }[] = [];
+  // Whether a statement so far created or switched a rule, a trigger or row
+  // security, or ran code that may have (see HOOKS_WRITES).
+  let hooked = false;
   // Columns retyped earlier: re-adding their keys and checks rebuilds what held before.
   const retyped = dottedNames();
   // Constraints and indexes dropped earlier in this migration.
@@ -1705,6 +1779,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
 
       if (createdTable) {
         created.add(tableKey(createdTable));
+        stillEmpty.add(tableKey(createdTable));
       }
 
       const target = code.match(TARGET_TABLE)?.[1];
@@ -1729,6 +1804,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
 
       if (!ALTER_TABLE.test(code) && !KEEPS_VALUES.test(text)) {
         forget();
+        stillEmpty.clear();
       }
 
       /**
@@ -1746,6 +1822,23 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
        * before the statement's own actions are rated: PostgreSQL does not
        * run the actions of one ALTER TABLE in the order they are written.
        */
+
+      // A rule, a trigger or row security decides what an UPDATE writes,
+      // and lint follows none of them to a table (a partition has those of
+      // its parent, a view its own): from the first one this migration
+      // creates, switches or may create in code lint cannot read, no UPDATE
+      // of it proves anything.
+      if (
+        relationChanges[position]!.opaque ||
+        HOOKS_WRITES.test(text) ||
+        (ALTER_TABLE.test(code) &&
+          splitActions(code.match(ALTER_TABLE)![2]!).some((action) =>
+            HOOKS_WRITES_ACTION.test(wordsOf(action).join(" ")),
+          ))
+      ) {
+        hooked = true;
+        backfills = [];
+      }
 
       if (backfills.length) {
         const change = relationChanges[position]!;
@@ -1792,7 +1885,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
       }
 
       // The UPDATE that fills columns starts their proofs.
-      const filled = filledColumns(code);
+      const filled = hooked ? undefined : filledColumns(code);
 
       for (const filledColumn of filled?.columns ?? []) {
         backfills.push({
@@ -1838,14 +1931,20 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
         // for columns that hold only NULL or their own values.
         if (moved || dropsRelations) {
           const wasCreated = renamed !== undefined && created.has(renamed.from);
+          const wasEmpty = wasCreated && stillEmpty.has(renamed!.from);
 
           for (const name of relations) {
             forget(tableKey(name));
             created.deletePart(objectKey(name));
+            stillEmpty.delete(tableKey(name));
           }
 
           if (wasCreated) {
             created.add(renamed!.to);
+          }
+
+          if (wasEmpty) {
+            stillEmpty.add(renamed!.to);
           }
         }
       }
@@ -2102,7 +2201,10 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
             ];
           }
 
-          if (newTable) {
+          if (
+            newTable &&
+            (!/^SET NOT NULL\b/.test(alteredText) || stillEmpty.has(table!))
+          ) {
             return [];
           }
 

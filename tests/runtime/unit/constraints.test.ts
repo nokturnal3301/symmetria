@@ -13,6 +13,7 @@ import {
   varchar,
   bool,
   date,
+  timestamp,
   timestamptz,
   uuid,
   numeric,
@@ -385,24 +386,32 @@ test("String methods, boolean columns, now() and today() compile to DDL in index
     active: bool.default(true),
     dueOn: date.nullable,
     createdAt: timestamptz.now,
+    seenAt: timestamp.nullable,
   };
   const statements = (model: { $snapshot: () => never }): string[] =>
     createSchemaSQL(model.$snapshot()).map(({ sql }) => sql);
   const indexed = statements(
     schema({
-      users: table(columns).indexes(({ id, email, name, active }) => ({
-        lowerEmail: index(email.toLowerCase()).unique,
-        upper: index(email.toUpperCase()),
-        trimmed: index(name.trim(), email.trimStart().trimEnd()),
-        joined: index(email.concat(":", name)),
-        replaced: index(email.replaceAll("@", " at ")),
-        internal: index(id).where(email.endsWith("@example.com")),
-        percent: index(email).where(email.includes("50%_\\")),
-        named: index(name).where(name.startsWith("a", { ignoreCase: true })),
-        own: index(id).where(email.startsWith(name)),
-        live: index(email).where(active),
-        dead: index(id).where(not(active)),
-      })),
+      users: table(columns).indexes(
+        ({ id, email, name, active, dueOn, seenAt }) => ({
+          lowerEmail: index(email.toLowerCase()).unique,
+          upper: index(email.toUpperCase()),
+          trimmed: index(name.trim(), email.trimStart().trimEnd()),
+          joined: index(email.concat(":", name)),
+          replaced: index(email.replaceAll("@", " at ")),
+          internal: index(id).where(email.endsWith("@example.com")),
+          percent: index(email).where(email.includes("50%_\\")),
+          named: index(name).where(name.startsWith("a", { ignoreCase: true })),
+          own: index(id).where(email.startsWith(name)),
+          live: index(email).where(active),
+          dead: index(id).where(not(active)),
+          dayAfter: index(dueOn.plus("1 day")),
+          hourBefore: index(seenAt.minus("1 hour")),
+          settled: index(id).where(
+            seenAt.plus("it's 90 minutes").above(seenAt),
+          ),
+        }),
+      ),
     }) as never,
   );
   const escaped = String.raw`replace(replace(replace("name", E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_')`;
@@ -420,13 +429,20 @@ test("String methods, boolean columns, now() and today() compile to DDL in index
       `CREATE INDEX "users_own_idx" ON "users" USING btree ("id") WHERE "email" LIKE (${escaped} || '%')`,
       `CREATE INDEX "users_live_idx" ON "users" USING btree ("email") WHERE "active"`,
       `CREATE INDEX "users_dead_idx" ON "users" USING btree ("id") WHERE NOT ("active" = TRUE)`,
+      // An interval is a constant in an index: read from text when a row is
+      // written (::text::interval), PostgreSQL refuses it as not immutable.
+      `CREATE INDEX "users_day_after_idx" ON "users" USING btree ((("due_on" + E'1 day'::interval)::date))`,
+      `CREATE INDEX "users_hour_before_idx" ON "users" USING btree ((("seen_at" - E'1 hour'::interval)))`,
+      `CREATE INDEX "users_settled_idx" ON "users" USING btree ("id") WHERE ("seen_at" + E'it''s 90 minutes'::interval) > "seen_at"`,
     ].sort(),
   );
 
   const [checked] = statements(
     schema({
       users: table(columns).checks(
-        ({ email, name, active, dueOn, createdAt }) => ({
+        ({ email, name, active, dueOn, createdAt, seenAt }) => ({
+          seen: seenAt.atMost(now()),
+          seenSoon: now().plus("1 day").above(seenAt),
           lower: email.toLowerCase().is(email),
           at: email.includes("@"),
           trimmed: name.trim().is(name),
@@ -463,6 +479,15 @@ test("String methods, boolean columns, now() and today() compile to DDL in index
     `CONSTRAINT "users_past_check" CHECK ("created_at" <= ((now()) + E'1 day'::text::interval))`,
   );
 
+  // Beside a timestamp without time zone now() is the time in UTC, in a CHECK
+  // as in a query; a CHECK keeps the interval form it has always had.
+  expect(checked).toContain(
+    `CONSTRAINT "users_seen_check" CHECK ("seen_at" <= (timezone('UTC', now())))`,
+  );
+  expect(checked).toContain(
+    `CONSTRAINT "users_seen_soon_check" CHECK (((timezone('UTC', now())) + E'1 day'::text::interval) > "seen_at")`,
+  );
+
   // An index keeps what was true when a row was written, so it cannot read the time.
   const clock =
     "symmetria: an index cannot read now() or today(): PostgreSQL requires the expressions and the condition of an index to be immutable, and the time moves; compare with the time in the query instead";
@@ -478,6 +503,13 @@ test("String methods, boolean columns, now() and today() compile to DDL in index
     schema({
       users: table(columns).indexes(({ dueOn }) => ({
         today: index(sql<boolean>`${dueOn} = ${today()}`),
+      })),
+    }).$snapshot(),
+  ).toThrow(clock);
+  expect(() =>
+    schema({
+      users: table(columns).indexes(({ id, seenAt }) => ({
+        seen: index(id).where(seenAt.below(now().minus("1 day"))),
       })),
     }).$snapshot(),
   ).toThrow(clock);

@@ -9,6 +9,7 @@ import {
   text,
   bool,
   date,
+  timestamp,
   timestamptz,
   varchar,
   numeric,
@@ -26,6 +27,7 @@ import {
 import { normalizeResult } from "../../../packages/runtime/src/entries/internal";
 import {
   detectDrift,
+  diffSchemas,
   formatDriftFindings,
   formatUnmanaged,
   inspectDrift,
@@ -152,8 +154,14 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
         active: bool.default(true),
         dueOn: date.nullable,
         createdAt: timestamptz.now,
+        seenAt: timestamp.nullable,
       })
-        .indexes(({ id, email, label, active }) => ({
+        .indexes(({ id, email, label, active, dueOn, seenAt }) => ({
+          // An interval in an index is a constant, which PostgreSQL prints
+          // in its own spelling: '1 mon', '01:00:00', '7 days'.
+          dayAfter: index(dueOn.plus("1 month")),
+          hourBefore: index(seenAt.minus("1 hour")),
+          settled: index(id).where(seenAt.plus("1 week").above(seenAt)),
           lowerEmail: index(email.toLowerCase()).unique,
           upper: index(email.toUpperCase()),
           trimmed: index(label.trim(), email.trimStart().trimEnd()),
@@ -168,7 +176,10 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
           live: index(email).where(active),
           dead: index(id).where(not(active)),
         }))
-        .checks(({ email, label, active, dueOn, createdAt }) => ({
+        .checks(({ email, label, active, dueOn, createdAt, seenAt }) => ({
+          // Beside a timestamp without time zone, now() is the time in UTC.
+          seen: seenAt.atMost(now().plus("1 day")),
+          seenSince: now().minus("100 years").below(seenAt),
           lower: label.toLowerCase().is(label),
           at: email.includes("@"),
           trimmed: label.trim().is(label),
@@ -189,8 +200,28 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
         }),
       ).toEqual([]);
 
+      // A second generate writes nothing: the snapshot a migration stores
+      // reads back as the schema.
+      expect(
+        diffSchemas(
+          parseMigrationSnapshot(
+            JSON.parse(JSON.stringify(migrationSnapshot(model.$snapshot()))),
+          ),
+          model.$snapshot(),
+        ).up,
+      ).toEqual([]);
+
       // The unique index is on the lowered text, and the checks hold.
       await fixture.database.records.insert({ email: "ada@example.com" });
+      await fixture.database.records.insert({
+        email: "now@example.com",
+        seenAt: now(),
+      });
+      await expect(
+        fixture.database.records
+          .insert({ email: "later@example.com", seenAt: now().plus("2 days") })
+          .execute(),
+      ).rejects.toBeInstanceOf(CheckViolation);
       await expect(
         fixture.database.records.insert({ email: "ADA@example.com" }).execute(),
       ).rejects.toBeInstanceOf(UniqueViolation);
@@ -295,6 +326,16 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
         "ALTER TABLE records VALIDATE CONSTRAINT records_note_not_null",
       );
       expect(await drift()).toEqual([]);
+
+      // A generated column of 18 that is computed when read is named so,
+      // not as a stored one.
+      await run("ALTER TABLE records DROP COLUMN note");
+      await run(
+        "ALTER TABLE records ADD COLUMN note text GENERATED ALWAYS AS (id::text) VIRTUAL NOT NULL",
+      );
+      expect((await drift()).map((finding) => finding.actual)).toEqual([
+        "GENERATED ALWAYS AS ((id)::text) VIRTUAL",
+      ]);
     } finally {
       await fixture.close();
     }

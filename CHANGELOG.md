@@ -4,12 +4,132 @@ Release notes cover both [`symmetria`](packages/runtime/README.md) and
 [`symmetria-kit`](packages/kit/README.md). Install matching versions. If you are
 crossing a major version, read its upgrade notes before updating.
 
-| Release line | Start here                                                                                    |
-| ------------ | --------------------------------------------------------------------------------------------- |
-| 4.x          | [4.3.0](#430--2026-12-22) · [Upgrading to 4.3](#upgrading) · [Upgrading to 4.0](#upgrading-1) |
-| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)                              |
-| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                                         |
-| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)                                 |
+| Release line | Start here                                                                                      |
+| ------------ | ----------------------------------------------------------------------------------------------- |
+| 4.x          | [4.3.1](#431--2026-12-23) · [Upgrading to 4.3](#upgrading-1) · [Upgrading to 4.0](#upgrading-2) |
+| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)                                |
+| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                                           |
+| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)                                   |
+
+## 4.3.1 — 2026-12-23
+
+Fixes for 4.3.0: `now()` beside a `timestamp` column, a check that refused
+correct filter callbacks, the files `init` writes, and several smaller ones.
+Update `symmetria` and `symmetria-kit` together.
+
+### Upgrading
+
+- **A CHECK that compares a `timestamp` column with `now()`** is written with
+  the UTC time now, so the next `generate` writes a migration that replaces the
+  constraint. Other constraints and indexes do not change.
+
+### Runtime
+
+- **`now()` beside a `timestamp` column is the UTC time.** A `timestamp` without
+  a time zone holds UTC, but `now()` written into one or compared with one
+  (`update({ seenAt: now() })`, `seenAt.below(now())`,
+  `seenAt.above(now().minus("1 hour"))`) followed the session's time zone: on a
+  database set to New York it stored and compared a time five hours off, without
+  an error. It is now sent as `timezone('UTC', now())` in comparisons, inserts,
+  updates, upserts, nested inserts and checks, and equals a bound `new Date()`
+  under any session time zone. Inside `dateTrunc()` and as the fallback of a
+  `coalesce()` it is the `now()` that changes, so a day is cut in UTC as the
+  column's is (`date_trunc('day', timezone('UTC', now()))`), and only where the
+  expression meets a `timestamp`. `timestamptz` columns were right and are
+  unchanged: beside one, in a selected field, in an ordering and in hand-written
+  SQL the statement is the one 4.3.0 sent. `now().between(a, b)` with a
+  `timestamp` and a `timestamptz` bound compares each on its own. The column
+  default `timestamp.now` is still filled by PostgreSQL in the session's time
+  zone: declare `timestamptz.now`, or keep the database's time zone at UTC. See
+  [current time and intervals](docs/reference.md#current-time-and-intervals).
+- **The lost-condition check no longer refuses correct callbacks that call an
+  `is()`, `in()` or `between()` of their own objects.** In 4.3.0 a filter
+  callback that asked an application object through a method named like a
+  comparison (`user.is("admin")`, Express's `req.is("json")`) and left a
+  prebuilt condition out on one branch threw "the condition … was built in the
+  callback and is not part of what it returned"; so could a callback with a
+  division before a string. The check now needs the callback's text to name the
+  lost condition itself, by its column's key and its method
+  (`p.authorId.is(7) && …`, `!authorId.is(7)`). A column renamed in a
+  destructuring or by a minifier, and a condition on a selected field, an
+  expression, a relation or a subquery, are no longer caught and are sent as
+  written, as in 4.2.2.
+- **The compiler names a mistake inside `where`.** With TypeScript 7, a wrong
+  key or value inside the options of a call without fields
+  (`db.products({ where: { shopID: 3 } })`, and the same on a relation,
+  `items({ where: … })`) was reported as
+  `'where' does not exist in type '(columns: …) => …'`, and the key was not
+  named. It is now reported as itself, `'shopID' does not exist …`, at the key,
+  also before `.count()`. A mistake in what a fields callback returns, in a call
+  with that callback alone, is still named, but on the callback and with a
+  longer explanation than before. `InferSource`, `InferOptions` and
+  `Parameters<typeof db.posts>[1]` read the same types as before.
+- **`plus()` and `minus()` work in an index key and an index predicate.**
+  `index(day.plus("1 day"))` wrote the interval in a form PostgreSQL does not
+  take in an index, and the migration failed with "functions in index expression
+  must be marked IMMUTABLE".
+- **A `numeric` column as the argument of `includes()`, `startsWith()`,
+  `endsWith()` or `replaceAll()`** (`label.includes(price)`) is cast to text, as
+  dates, UUIDs and enums are; it failed in PostgreSQL. `concat()`, which worked,
+  is unchanged.
+- `timestamptz.default(now())` and `date.default(today())` are still refused,
+  with a message that names what to write: `timestamptz.now`, or
+  ``date.default(sql`CURRENT_DATE`)``.
+
+### Kit
+
+- **`init` writes imports your project type-checks.** The generated files
+  imported each other with `.ts` extensions and the config without one, which
+  failed under the settings `tsc --init` and Next.js write (TS5097, TS2835).
+  `init` now reads the nearest `tsconfig.json`, with the files and packages it
+  extends (`@tsconfig/node20` and the like, found as TypeScript finds them), and
+  uses one spelling for every import between its files: `./schema.ts` when
+  `allowImportingTsExtensions` or `rewriteRelativeImportExtensions` is on,
+  `./schema.js` under `nodenext` or `node16` without those flags, `./schema`
+  otherwise. Without a `tsconfig.json` it writes `.ts` everywhere, the config
+  included, and its closing lines name the flag that spelling needs. Kit loads
+  all three spellings under Node and Bun. A project that `init` set up earlier
+  is not rewritten: change its three imports by hand if `tsc` reports them.
+- **`./schema.js` written in a TypeScript file is `schema.ts`.** Kit now reads a
+  relative import that ends in `.js`, `.mjs` or `.cjs` as `tsc` reads it: the
+  TypeScript file beside it (`.ts`, `.mts`, `.cts`; under Bun also `.tsx`) when
+  that file exists, the JavaScript file only when it does not. This holds for
+  the config and for your own imports anywhere in the schema, under Node and
+  Bun. Before, a compiled `users.js` that `tsc` had left beside `users.ts` was
+  the file `generate` read, so a column added to the source could be missing
+  from the migration. Imports written in JavaScript files and in installed
+  packages resolve as before.
+- **Upgrade the whole team and CI to 4.3 together.** Once the 4.3.0 index
+  migration is in the journal, a `generate` run with `symmetria-kit` 4.2.2 on
+  the unchanged schema writes a migration that reverses it: it drops the
+  two-column junction indexes (`posts_tags_tags_id_posts_id_idx`) and creates
+  the old ones again (`posts_tags_tags_id_idx`, `posts_author_id_idx`), with
+  cautions only. 4.3 cannot stop an older version from doing that. If such a
+  migration appears, delete it before anyone applies it (`symmetria discard`
+  while it is the latest), then generate with 4.3.
+- **`lint` no longer takes three more backfills for proof** that a
+  `SET NOT NULL` cannot fail; each is blocking again, as in 4.2.2. A setting
+  whose name lint cannot read (`SET U&"search\005fpath" = …`) counts as a change
+  of `search_path`. Names are compared as PostgreSQL stores them, cut to 63
+  bytes. And once a migration creates or switches a rule, a trigger or row-level
+  security, or runs a `DO` block, no `UPDATE` after it is a proof: any of them
+  can keep the `UPDATE` from writing a row. A table the migration creates is
+  exempt only while no statement can have written a row into it.
+- **PostgreSQL 18 temporal keys are no longer lost by `pull`.**
+  `PRIMARY KEY (id, during WITHOUT OVERLAPS)` was pulled as a plain two-column
+  key without a word, and `UNIQUE (… WITHOUT OVERLAPS)` came with the advice to
+  replace it with a plain unique index. `pull` now lists both as `temporal-key`
+  and writes them to `unmanaged`; the primary key's columns are still declared
+  as a plain key, which the schema needs. `drift` reports a temporal key that
+  `unmanaged` does not account for, and `adopt` and `verify` accept one it does.
+  A database built from the migrations has the plain key until a migration with
+  custom SQL (`generate --empty`) replaces it.
+- **Text methods on `citext` and `char(n)` columns pull back to no migration.**
+  PostgreSQL stores `lower("handle")` as `lower((handle)::text)`; `generate` on
+  the pulled schema took that for a change and rebuilt the check and the index.
+- Smaller: on PostgreSQL 18 `drift` names a virtual generated column
+  `… VIRTUAL`, where it printed `STORED`. The reference no longer says that
+  `drift` reports a policy on a table whose row-level security is switched off.
 
 ## 4.3.0 — 2026-12-22
 
@@ -37,6 +157,9 @@ if your code does what they name; each says what to write instead.
   To keep an old index, declare it in `.indexes()` or the schema's `indexes`
   option before you generate. A database managed with `$createIndexes()` keeps
   the old indexes until you drop them. See [indexes](docs/reference.md#indexes).
+  Update the whole team and CI before anyone runs `generate`: 4.2.2 on the same
+  schema writes a migration that drops the new indexes and creates the old ones
+  again, with cautions only. Delete such a migration before it is applied.
 - **The text of generated SQL changes; rows and parameters do not.** Joins are
   named after relations (`INNER JOIN "users" AS "author"`, where the alias was
   `"__symmetria_path_0"`), a table is read as `FROM "posts"` without
