@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "bun scripts/build.ts",
+    "check": "bun scripts/check.ts",
     "dev": "bun run build && bun scripts/serve.ts"
   },
   "devDependencies": {

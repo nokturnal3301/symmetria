@@ -236,7 +236,7 @@ test("a modified column shows the collation, identity or enum type that changed"
     "    ~ role                 enum users_role_enum → enum Role",
     "",
     "    ~ enum users_role_enum → Role: a | b → a | b",
-    "  1 tables changed · 3 SQL statements",
+    "  1 table changed · 3 SQL statements",
   ]);
 });
 
@@ -267,7 +267,7 @@ test("a diff lists only the checks and indexes whose SQL changes, not those anot
     "  ~ items",
     "    + note                 text · nullable",
     "",
-    "  1 tables changed · 1 SQL statements",
+    "  1 table changed · 1 SQL statement",
   ]);
   expect(formatDiff(diffSchemas(saved, model(false, -5)))).toBe(
     "No schema changes.",
@@ -289,7 +289,7 @@ test("a diff lists only the checks and indexes whose SQL changes, not those anot
     ),
   ]);
   expect(formatDiff(dropped).split("\n").at(-1)).toBe(
-    "  1 tables changed · 1 SQL statements",
+    "  1 table changed · 1 SQL statement",
   );
 });
 
@@ -307,11 +307,12 @@ test("a diff writes a line break in a name as an escape, one change to a line", 
     "    + id                   integer · identity",
     "    + odd\\u2028column           text",
     "    + state                enum odd\\ntable_state_enum",
-    "    + primary key          () → (id)",
+    // A new key and a new enum have nothing before them to show.
+    "    + primary key          (id)",
     expect.stringMatching(/^ {4}\+ odd\\ntable_by\\u2029id_idx {2}btree/),
     "",
-    "    + enum odd\\ntable_state_enum:  → a\\rb | c",
-    expect.stringMatching(/^ {2}1 tables changed · \d+ SQL statements$/),
+    "    + enum odd\\ntable_state_enum: a\\rb | c",
+    expect.stringMatching(/^ {2}1 table changed · \d+ SQL statements$/),
   ]);
 });
 

@@ -19,6 +19,7 @@ import {
   rowNumber,
   lag,
   prepare,
+  type InferSource,
 } from "../../../packages/runtime/src";
 
 const model = schema({
@@ -181,7 +182,7 @@ test("sum() and average() of a float are read from its text; other numbers keep 
     { id: 3, __symmetria_cursor_0: "3" },
   ];
   const floats = schema({ stations, readings }, { executor: async () => rows });
-  type Reading = Parameters<Parameters<typeof floats.readings>[0]>[0];
+  type Reading = InferSource<typeof floats.readings>;
   const selected = (expression: (reading: Reading) => unknown) =>
     floats
       .readings((reading) => ({ value: expression(reading) as never }))
@@ -264,7 +265,7 @@ test("sum() and average() of a float are read from its text; other numbers keep 
     ],
     [
       (reading: Reading) => sum(reading.meta.path("level")),
-      `SUM((((("readings"."meta" #> ARRAY[$1::text]) #>> '{}')))::numeric)::numeric`,
+      `SUM((((("readings"."meta" #> ARRAY[E'level'::text]) #>> '{}')))::numeric)::numeric`,
     ],
     [
       (reading: Reading) =>
@@ -275,21 +276,39 @@ test("sum() and average() of a float are read from its text; other numbers keep 
     expect(selected(expression)).toBe(`SELECT ${rendered} AS "value"`);
   }
 
-  // Relation aggregates, in their shared subquery and inside a nested object.
-  const totals = floats
-    .stations((station) => ({
-      count: station.readings.count(),
-      level: station.readings.sum.level,
-      nested: { signal: station.readings.average.signal },
-      bytes: station.readings.sum.bytes,
-    }))
-    .toSQL().sql;
+  // Relation aggregates, in their shared subquery and inside a nested
+  // object: per station for a filtered list, grouped once for all stations.
+  const totals = (options: Record<string, unknown>) =>
+    floats
+      .stations(
+        (station) => ({
+          count: station.readings.count(),
+          level: station.readings.sum.level,
+          nested: { signal: station.readings.average.signal },
+          bytes: station.readings.sum.bytes,
+          strong: station.readings({
+            where: (reading) => reading.signal.above(1),
+          }).sum.level,
+        }),
+        options as never,
+      )
+      .toSQL().sql;
+  const columns =
+    'COUNT(*) AS "count", (SUM("readings"."level"))::text::numeric AS "sum", (AVG("readings"."signal"))::text::numeric AS "average", SUM("readings"."bytes")::numeric AS "sum_3"';
 
-  expect(totals).toContain(
-    'LEFT JOIN LATERAL (SELECT COUNT(*) AS "count", (SUM("__symmetria_aggregate_0"."level"))::text::numeric AS "sum", (AVG("__symmetria_aggregate_0"."signal"))::text::numeric AS "average", SUM("__symmetria_aggregate_0"."bytes")::numeric AS "sum_3"',
+  expect(totals({ where: { id: 1 } })).toContain(
+    `LEFT JOIN LATERAL (SELECT ${columns}`,
   );
-  expect(totals).toContain(
+  expect(totals({ where: { id: 1 } })).toContain(
     `json_build_object('signal', ("__symmetria_shared_0"."average")::text) AS "nested"`,
+  );
+  // A sum over the rows of its own filter is still a float's sum, read
+  // from its text.
+  expect(totals({})).toContain(
+    `LEFT JOIN (SELECT "readings"."station_id" AS "__symmetria_key", ${columns}, (SUM((CASE ("readings"."signal" > $1::text::real) WHEN TRUE THEN "readings"."level" END)))::text::numeric AS "sum_4"`,
+  );
+  expect(totals({})).toContain(
+    `json_build_object('signal', ("__symmetria_grouped_0"."average")::text) AS "nested"`,
   );
 
   // The cursor 3.6.0 issued for a page that selects float sums: its

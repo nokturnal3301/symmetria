@@ -6,6 +6,7 @@ import type { QueryExecutor } from "symmetria";
 import { readPullCatalog } from "./catalog";
 import { buildPulledSchema, type PullWarning } from "./model";
 import { renderSchema, type RenderOptions } from "./render";
+import type { UnmanagedObject } from "../migrations/unmanaged";
 
 export type PullOptions = RenderOptions & {
   readonly execute: QueryExecutor;
@@ -33,6 +34,13 @@ export type PullResult = {
   /** Extensions declared through the schema options. */
   readonly extensions: string[];
   readonly warnings: PullWarning[];
+  /**
+   * What the database keeps on the declared tables that the schema cannot
+   * declare and drift would report (generated columns, composite foreign
+   * keys, …). The module exports the same list as `unmanaged`, for the
+   * migration config.
+   */
+  readonly unmanaged: UnmanagedObject[];
 };
 
 export const pullSchema = async (options: PullOptions): Promise<PullResult> => {
@@ -46,6 +54,7 @@ export const pullSchema = async (options: PullOptions): Promise<PullResult> => {
     enumerations: model.enumerations,
     extensions: model.extensions,
     warnings: model.warnings,
+    unmanaged: model.unmanaged,
   };
 };
 

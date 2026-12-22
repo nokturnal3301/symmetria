@@ -1,14 +1,22 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   schema,
+  table,
+  many,
+  maybe,
   int,
   text,
+  varchar,
+  oneOf,
+  interval,
   jsonb,
   date,
   timestamp,
   timestamptz,
   dateTrunc,
   coalesce,
+  now,
+  today,
   prepare,
 } from "../../../packages/runtime/src";
 import { testDatabase } from "../../support/postgres";
@@ -398,3 +406,583 @@ describe.skipIf(!databaseUrl)("dateTrunc() and set() on PostgreSQL", () => {
     }
   });
 });
+
+const authors = table({
+  id: int.auto,
+  name: text,
+  notes: many,
+});
+const notesModel = schema({
+  authors,
+  notes: table({
+    id: int.auto,
+    title: text,
+    body: text.nullable,
+    code: varchar(20).nullable,
+    kind: oneOf("memo", "todo").default("memo"),
+    author: maybe(authors.notes),
+    dueOn: date.nullable,
+    createdAt: timestamptz.now,
+    seenAt: timestamp.nullable,
+  }),
+});
+
+// Text with every character LIKE reads specially, quotes, mixed case, NULL and non-ASCII.
+const NOTES = [
+  { title: "100% sure", body: "a_b", code: "A-1" },
+  { title: "100x sure", body: "axb", code: "a-2" },
+  { title: "back\\slash", body: "C:\\temp\\%x_", code: null },
+  { title: `it's "quoted"`, body: null, code: null },
+  { title: "MiXeD Case", body: "  padded  ", code: null },
+  { title: "Ünïcödé Straße", body: "ÉCOLE", code: null },
+  { title: "", body: "", code: null },
+  { title: "50%_off sale", body: "50%_off", code: null },
+  { title: "50xyoff sale", body: "50%_off", code: null },
+  { title: "a\\b\\c", body: "a\\b", code: null },
+] as const;
+
+/** Rows of a raw statement, from either driver. */
+const rawRows = <Row>(result: unknown): Row[] =>
+  (Array.isArray(result) ? result : (result as { rows: Row[] }).rows) as Row[];
+
+/**
+ * A `date` column is typed as a plain string, so the types offer an interval
+ * to `today()` and to timestamps only; the query builder moves the column too.
+ */
+const dated = (column: unknown) => column as ReturnType<typeof today>;
+
+describe.skipIf(!databaseUrl)(
+  "String methods, now() and today() on PostgreSQL",
+  () => {
+    let isolated: Awaited<ReturnType<typeof testDatabase<typeof notesModel>>>;
+    let database: typeof isolated.database;
+
+    beforeAll(async () => {
+      isolated = await testDatabase({
+        url: databaseUrl!,
+        schema: notesModel,
+        prefix: "symmetria_text",
+        max: 1,
+      });
+      database = isolated.database;
+      const ada = await database.authors
+        .insert({ name: "Ada" })
+        .returning("id");
+      await database.notes.insert(
+        NOTES.map((note, position) => ({
+          ...note,
+          authorId: position < 2 ? ada.id : null,
+        })),
+      );
+    });
+
+    afterAll(async () => {
+      await isolated?.close();
+    });
+
+    const titles = async (
+      where: Parameters<typeof database.notes>[1] & object,
+    ): Promise<string[]> =>
+      (
+        await database.notes(({ title }) => ({ title }), {
+          ...where,
+          orderBy: ({ id }) => id.asc,
+        })
+      ).map(({ title }) => title);
+
+    test("startsWith(), endsWith() and includes() match their argument literally", async () => {
+      // `%` and `_` are characters, not wildcards.
+      expect(
+        await titles({ where: ({ title }) => title.startsWith("100%") }),
+      ).toEqual(["100% sure"]);
+      expect(
+        await titles({ where: ({ body }) => body.includes("a_b") }),
+      ).toEqual(["100% sure"]);
+      expect(await titles({ where: ({ body }) => body.endsWith("_") })).toEqual(
+        ["back\\slash"],
+      );
+      // The backslash is LIKE's escape character and stands for itself.
+      expect(
+        await titles({ where: ({ title }) => title.includes("\\") }),
+      ).toEqual(["back\\slash", "a\\b\\c"]);
+      expect(
+        await titles({ where: ({ title }) => title.endsWith("k\\slash") }),
+      ).toEqual(["back\\slash"]);
+      expect(
+        await titles({ where: ({ body }) => body.startsWith("C:\\temp\\%") }),
+      ).toEqual(["back\\slash"]);
+      // Quotes are bound, never written into the SQL.
+      expect(
+        await titles({ where: ({ title }) => title.includes("'") }),
+      ).toEqual([`it's "quoted"`]);
+      expect(
+        await titles({ where: ({ title }) => title.endsWith(`"quoted"`) }),
+      ).toEqual([`it's "quoted"`]);
+      // Non-ASCII text matches as written.
+      expect(
+        await titles({ where: ({ title }) => title.includes("ödé Str") }),
+      ).toEqual(["Ünïcödé Straße"]);
+      expect(
+        await titles({ where: ({ title }) => title.endsWith("ße") }),
+      ).toEqual(["Ünïcödé Straße"]);
+    });
+
+    test("matching is case-sensitive unless ignoreCase is given", async () => {
+      expect(
+        await titles({ where: ({ title }) => title.startsWith("mixed") }),
+      ).toEqual([]);
+      expect(
+        await titles({
+          where: ({ title }) => title.startsWith("mixed", { ignoreCase: true }),
+        }),
+      ).toEqual(["MiXeD Case"]);
+      expect(
+        await titles({
+          where: ({ title }) => title.includes("D c", { ignoreCase: true }),
+        }),
+      ).toEqual(["MiXeD Case"]);
+      expect(
+        await titles({
+          where: ({ title }) => title.endsWith("CASE", { ignoreCase: true }),
+        }),
+      ).toEqual(["MiXeD Case"]);
+      // The escaping holds for ILIKE too.
+      expect(
+        await titles({
+          where: ({ title }) => title.startsWith("100%", { ignoreCase: true }),
+        }),
+      ).toEqual(["100% sure"]);
+      // A varchar column is text as well.
+      expect(
+        await titles({
+          where: ({ code }) => code.startsWith("a-", { ignoreCase: true }),
+        }),
+      ).toEqual(["100% sure", "100x sure"]);
+      expect(
+        await titles({ where: ({ code }) => code.startsWith("a-") }),
+      ).toEqual(["100x sure"]);
+    });
+
+    test("a NULL text matches nothing, also under not(), and an empty text is in every text", async () => {
+      // Two bodies hold an x; the row whose body is NULL is in neither answer.
+      const withX = await titles({ where: ({ body }) => body.includes("x") });
+      const withoutX = await titles({
+        where: ({ body }, { not }) => not(body.includes("x")),
+      });
+
+      expect(withX).toEqual(["100x sure", "back\\slash"]);
+      expect(withoutX).not.toContain(`it's "quoted"`);
+      expect(withX.length + withoutX.length).toBe(NOTES.length - 1);
+      // As in JavaScript, every string starts with, ends with and includes "".
+      expect(
+        (await titles({ where: ({ title }) => title.startsWith("") })).length,
+      ).toBe(NOTES.length);
+      expect(
+        (await titles({ where: ({ body }) => body.includes("") })).length,
+      ).toBe(NOTES.length - 1);
+    });
+
+    test("a column or an expression as the argument is matched literally too", async () => {
+      // "50xyoff sale" would match the pattern 50%_off% if the body were a pattern.
+      expect(
+        await titles({ where: ({ title, body }) => title.startsWith(body) }),
+      ).toEqual(["", "50%_off sale", "a\\b\\c"]);
+      expect(
+        await titles({
+          where: ({ title, body }) => title.includes(body.toUpperCase()),
+        }),
+      ).toEqual([""]);
+      expect(
+        await titles({
+          where: ({ title, body }) =>
+            title.toUpperCase().includes(body.toUpperCase()),
+        }),
+      ).toEqual(["", "50%_off sale", "a\\b\\c"]);
+      expect(
+        await titles({ where: ({ title, body }) => body.endsWith(title) }),
+      ).toEqual([""]);
+      // An enum reads as its text when it is the argument.
+      expect(
+        await titles({
+          where: ({ title, kind }, { sql }) =>
+            sql.of(text)`${title} || 'memo'`.endsWith(kind),
+        }),
+      ).toHaveLength(NOTES.length);
+      // Through a relation, in the filter of a relation, and from the other side.
+      expect(
+        await titles({
+          where: ({ title, author }) => title.startsWith(author.name),
+        }),
+      ).toEqual([]);
+      expect(
+        await database.authors(({ name, notes }) => ({
+          name,
+          sure: notes(({ title }) => ({ title }), {
+            where: ({ title }) => title.endsWith(" sure"),
+            orderBy: ({ id }) => id.asc,
+          }),
+          percent: notes.count(),
+          any: notes({ where: ({ title }) => title.includes("%") }).count(),
+        })),
+      ).toEqual([
+        {
+          name: "Ada",
+          sure: [{ title: "100% sure" }, { title: "100x sure" }],
+          percent: 2,
+          any: 1,
+        },
+      ]);
+      expect(
+        await database.authors(({ name }) => ({ name }), {
+          where: ({ notes }) =>
+            notes.some(({ title }) => title.startsWith("100%")),
+        }),
+      ).toEqual([{ name: "Ada" }]);
+    });
+
+    test("a prepared parameter is escaped when it is bound", async () => {
+      const starting = prepare({ prefix: text }, ({ prefix }) =>
+        database.notes(({ title }) => ({ title }), {
+          where: ({ title }) => title.startsWith(prefix),
+          orderBy: ({ id }) => id.asc,
+        }),
+      );
+      const holding = prepare({ part: text.nullable }, ({ part }) =>
+        database.notes(({ title }) => ({ title }), {
+          where: ({ title, body }) => [
+            title.includes(part, { ignoreCase: true }),
+            body.isNot(part),
+          ],
+          orderBy: ({ id }) => id.asc,
+        }),
+      );
+
+      expect(await starting({ prefix: "100%" })).toEqual([
+        { title: "100% sure" },
+      ]);
+      expect(await starting({ prefix: "50%_" })).toEqual([
+        { title: "50%_off sale" },
+      ]);
+      expect(await starting({ prefix: "a\\b" })).toEqual([
+        { title: "a\\b\\c" },
+      ]);
+      expect(await starting({ prefix: "" })).toHaveLength(NOTES.length);
+      // One parameter used as a pattern and as a value binds both forms.
+      expect(await holding({ part: "MIXED" })).toEqual([
+        { title: "MiXeD Case" },
+      ]);
+      expect(holding.toSQL({ part: "50%" }).parameters).toContain("%50\\%%");
+      expect(holding.toSQL({ part: "50%" }).parameters).toContain("50%");
+      // A NULL pattern matches nothing.
+      expect(await holding({ part: null })).toEqual([]);
+      await expect(starting({ prefix: 5 as never })).rejects.toThrow(
+        "startsWith() takes a string, received number",
+      );
+    });
+
+    test("toLowerCase(), toUpperCase(), the trims, concat() and replaceAll() return text", async () => {
+      const [mixed] = await database.notes(
+        ({ title, body, code }) => ({
+          lower: title.toLowerCase(),
+          upper: title.toUpperCase(),
+          trimmed: body.trim(),
+          start: body.trimStart(),
+          end: body.trimEnd(),
+          joined: title.concat(" [", body.trim(), "]"),
+          // A NULL part makes the whole NULL, as SQL concatenates.
+          nulled: title.concat("-", code),
+          kept: title.concat("-", coalesce(code, "none")),
+          replaced: title.replaceAll("e", "3").replaceAll("MiX", "m%x_"),
+          chained: body.trim().toUpperCase().concat("!").replaceAll("D!", "d?"),
+        }),
+        { where: ({ title }) => title.is("MiXeD Case") },
+      );
+
+      expect(mixed).toEqual({
+        lower: "mixed case",
+        upper: "MIXED CASE",
+        trimmed: "padded",
+        start: "padded  ",
+        end: "  padded",
+        joined: "MiXeD Case [padded]",
+        nulled: null,
+        kept: "MiXeD Case-none",
+        replaced: "m%x_3D Cas3",
+        chained: "PADDEd?",
+      });
+
+      // PostgreSQL's case mapping, not JavaScript's: ß has no upper case here.
+      expect(
+        await database.notes(
+          ({ title }) => ({
+            lower: title.toLowerCase(),
+            upper: title.toUpperCase(),
+          }),
+          { where: ({ title }) => title.startsWith("Ü") },
+        ),
+      ).toEqual([
+        {
+          lower: "ünïcödé straße",
+          // "SS" where the database's collation is ICU's.
+          upper: expect.stringMatching(/^ÜNÏCÖDÉ STRA(?:ß|SS)E$/),
+        },
+      ]);
+
+      // NULL text stays NULL through every method.
+      expect(
+        await database.notes(
+          ({ body }) => ({
+            lower: body.toLowerCase(),
+            trimmed: body.trim(),
+            replaced: body.replaceAll("a", "b"),
+            joined: body.concat("x"),
+          }),
+          { where: ({ body }) => body.is(null) },
+        ),
+      ).toEqual([{ lower: null, trimmed: null, replaced: null, joined: null }]);
+
+      // replaceAll() reads both arguments literally, and takes expressions.
+      expect(
+        await database.notes(
+          ({ title, body }) => ({
+            swapped: title.replaceAll(body, "<body>"),
+            dollar: body.replaceAll("_", "$&$1"),
+          }),
+          { where: ({ title }) => title.is("50%_off sale") },
+        ),
+      ).toEqual([{ swapped: "<body> sale", dollar: "50%$&$1off" }]);
+    });
+
+    test("text expressions filter, order, group and write", async () => {
+      // A comparison and an ordering of the changed text.
+      expect(
+        await titles({
+          where: ({ title }) =>
+            title.toLowerCase().is("MIXED CASE".toLowerCase()),
+        }),
+      ).toEqual(["MiXeD Case"]);
+      expect(
+        (
+          await database.notes(({ code }) => ({ code }), {
+            where: ({ code }) => code.isNot(null),
+            orderBy: ({ code }) => [code.toLowerCase().desc],
+          })
+        ).map(({ code }) => code),
+      ).toEqual(["a-2", "A-1"]);
+      // Grouped by an expression and filtered by its aggregate.
+      expect(
+        await database.notes(
+          ({ body }, { count }) => ({
+            body: body.trim().toLowerCase(),
+            notes: count(),
+          }),
+          {
+            groupBy: (_, { selected }) => [selected.body],
+            having: (_, { count }) => count().above(1),
+          },
+        ),
+      ).toEqual([{ body: "50%_off", notes: 2 }]);
+
+      // An update assignment and its RETURNING, then back.
+      expect(
+        await database.notes
+          .update(({ title, body }) => ({
+            title: title.toUpperCase().concat("!"),
+            body: body.replaceAll("x", "%"),
+          }))
+          .where(({ title }) => title.startsWith("100x"))
+          .returning(({ title, body }) => ({
+            title,
+            body,
+            shout: body.concat("?").toUpperCase(),
+          })),
+      ).toEqual([{ title: "100X SURE!", body: "a%b", shout: "A%B?" }]);
+      await database.notes
+        .update({ title: "100x sure", body: "axb" })
+        .where(({ title }) => title.is("100X SURE!"));
+
+      // Inside a sql`` template a text expression and a String condition are SQL.
+      expect(
+        await database.notes(
+          ({ title }, { sql }) => ({
+            length: sql.of(int)`char_length(${title.trim().concat("..")})`,
+            percent: sql<boolean>`${title.includes("%")}`,
+          }),
+          {
+            where: ({ title }) => title.startsWith("100"),
+            orderBy: ({ id }) => id.asc,
+          },
+        ),
+      ).toEqual([
+        { length: 11, percent: true },
+        { length: 11, percent: false },
+      ]);
+    });
+
+    test("an empty text in a write's filter is refused like like('%')", async () => {
+      const refusal =
+        /delete\(\) where\(\) leaves no condition: like\(\) or ilike\(\) of a pattern of only %/;
+
+      // On a NOT NULL column and on a nullable one, for each of the three.
+      await expect(
+        database.notes
+          .delete({ where: ({ title }) => title.startsWith("") })
+          .execute(),
+      ).rejects.toThrow(refusal);
+      await expect(
+        database.notes
+          .delete({ where: ({ title }) => title.includes("") })
+          .execute(),
+      ).rejects.toThrow(refusal);
+      await expect(
+        database.notes
+          .delete({
+            where: ({ body }) => body.endsWith("", { ignoreCase: true }),
+          })
+          .execute(),
+      ).rejects.toThrow(refusal);
+      expect(() =>
+        database.notes
+          .update({ code: "x" })
+          .where(({ body }) => body.includes(""))
+          .toSQL(),
+      ).toThrow(/update\(\) where\(\) leaves no condition/);
+
+      // A prepared parameter bound to "" is refused when it runs.
+      const remove = prepare({ prefix: text }, ({ prefix }) =>
+        database.notes.delete({
+          where: ({ title }) => title.startsWith(prefix),
+        }),
+      );
+      const removeHolding = prepare({ part: text }, ({ part }) =>
+        database.notes.delete({ where: ({ body }) => body.includes(part) }),
+      );
+
+      await expect(remove({ prefix: "" })).rejects.toThrow(refusal);
+      await expect(removeHolding({ part: "" })).rejects.toThrow(refusal);
+      expect(await database.notes.count()).toBe(NOTES.length);
+      // A text that is not empty is a condition: nothing starts with this one.
+      expect(await remove({ prefix: "%" })).toEqual({ affectedRows: 0 });
+      expect(await removeHolding({ part: "no such text" })).toEqual({
+        affectedRows: 0,
+      });
+      // A column as the argument depends on the data, so it is a condition:
+      // three titles start with their own body, and their code is NULL already.
+      expect(
+        await database.notes
+          .update({ code: null })
+          .where(({ title, body }) => title.startsWith(body)),
+      ).toEqual({ affectedRows: 3 });
+    });
+
+    test("now() and today() compare, select and write, and an interval moves them", async () => {
+      await isolated.driver.execute({
+        sql: `UPDATE notes SET due_on = CURRENT_DATE - 1, created_at = now() - interval '10 days' WHERE title = '100% sure'`,
+        parameters: [],
+      });
+      await isolated.driver.execute({
+        sql: `UPDATE notes SET due_on = CURRENT_DATE + 3 WHERE title = '100x sure'`,
+        parameters: [],
+      });
+      await isolated.driver.execute({
+        sql: `UPDATE notes SET due_on = CURRENT_DATE WHERE title = 'MiXeD Case'`,
+        parameters: [],
+      });
+
+      // Due before today; due today or within a week; created in the last 7 days.
+      expect(
+        await titles({ where: ({ dueOn }, { today }) => dueOn.below(today()) }),
+      ).toEqual(["100% sure"]);
+      expect(
+        await titles({
+          where: ({ dueOn }) => dueOn.between(today(), today().plus("7 days")),
+        }),
+      ).toEqual(["100x sure", "MiXeD Case"]);
+      expect(
+        await titles({
+          where: ({ dueOn }) => dueOn.above(today().plus("1 week")),
+        }),
+      ).toEqual([]);
+      expect(
+        (
+          await titles({
+            where: ({ createdAt }) => createdAt.above(now().minus("7 days")),
+          })
+        ).length,
+      ).toBe(NOTES.length - 1);
+      expect(
+        await titles({
+          where: ({ createdAt }) => createdAt.plus("8 days").below(now()),
+        }),
+      ).toEqual(["100% sure"]);
+      expect(
+        await titles({
+          where: ({ dueOn }) => dated(dueOn).minus("3 days").is(today()),
+        }),
+      ).toEqual(["100x sure"]);
+
+      // Selected: a Date and a date text; a date plus an interval stays a date.
+      const [server] = rawRows<{
+        at: Date;
+        on: string;
+        next: string;
+        later: string;
+      }>(
+        await isolated.driver.execute({
+          sql: `SELECT now() AS at, CURRENT_DATE::text AS "on", (CURRENT_DATE + interval '1 month')::date::text AS next, (CURRENT_DATE + interval '36 hours')::date::text AS later`,
+          parameters: [],
+        }),
+      );
+      const [selected] = await database.notes(
+        (_, { now, today }) => ({
+          at: now(),
+          on: today(),
+          next: today().plus("1 month"),
+          later: today().plus("36 hours"),
+          earlier: now().minus("1 hour"),
+        }),
+        { limit: 1 },
+      );
+
+      expect(selected!.on).toBe(server!.on);
+      expect(selected!.next).toBe(server!.next);
+      // The time of day is dropped: 36 hours after a date is the next day.
+      expect(selected!.later).toBe(server!.later);
+      expect(selected!.at).toBeInstanceOf(Date);
+      expect(
+        Math.abs(selected!.at.getTime() - new Date(server!.at).getTime()),
+      ).toBeLessThan(60_000);
+      expect(selected!.at.getTime() - selected!.earlier.getTime()).toBe(
+        3_600_000,
+      );
+
+      // Written, and moved by a prepared interval.
+      const [written] = await database.notes
+        .update({ seenAt: now(), dueOn: today().plus("2 days") })
+        .where(({ title }) => title.is("MiXeD Case"))
+        .returning(({ seenAt, dueOn }) => ({ seenAt, dueOn }));
+      const [expected] = rawRows<{ due: string }>(
+        await isolated.driver.execute({
+          sql: `SELECT (CURRENT_DATE + 2)::text AS due`,
+          parameters: [],
+        }),
+      );
+
+      expect(written!.dueOn).toBe(expected!.due);
+      expect(written!.seenAt).toBeInstanceOf(Date);
+
+      const within = prepare({ span: interval }, ({ span }) =>
+        database.notes(({ title }) => ({ title }), {
+          where: ({ dueOn }) => dueOn.between(today(), today().plus(span)),
+          orderBy: ({ id }) => id.asc,
+        }),
+      );
+
+      expect(await within({ span: "1 day" })).toEqual([]);
+      expect(await within({ span: "3 days" })).toEqual([
+        { title: "100x sure" },
+        { title: "MiXeD Case" },
+      ]);
+    });
+  },
+);

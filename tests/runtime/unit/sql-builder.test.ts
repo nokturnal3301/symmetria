@@ -70,7 +70,7 @@ test("INSERT compiles defaults, nullable omissions and heterogeneous bulk rows",
     ])
     .returning((posts) => [posts.id, posts.title]);
   expect(query.toSQL()).toEqual({
-    sql: 'INSERT INTO "posts" AS "posts"\n("title", "author_id", "views", "metadata") VALUES ($1, $2, $3, $4::text::jsonb), ($5, $6, DEFAULT, DEFAULT)\nRETURNING "posts"."id" AS "id", "posts"."title" AS "title"',
+    sql: 'INSERT INTO "posts"\n("title", "author_id", "views", "metadata") VALUES ($1, $2, $3, $4::text::jsonb), ($5, $6, DEFAULT, DEFAULT)\nRETURNING "posts"."id" AS "id", "posts"."title" AS "title"',
     parameters: [
       "first",
       3,
@@ -89,7 +89,7 @@ test("UPDATE supports expressions and DELETE carries predicates and RETURNING", 
     .returning((users) => [users.visits])
     .toSQL();
   expect(update.sql).toBe(
-    'UPDATE "users" AS "users" SET "visits" = ("users"."visits" + $1), "name" = $2\nWHERE "users"."id" = $3\nRETURNING "users"."visits" AS "visits"',
+    'UPDATE "users" SET "visits" = ("users"."visits" + $1), "name" = $2\nWHERE "users"."id" = $3\nRETURNING "users"."visits" AS "visits"',
   );
   expect(update.parameters).toEqual([1, "Ada", 7]);
   expect(
@@ -98,7 +98,7 @@ test("UPDATE supports expressions and DELETE carries predicates and RETURNING", 
       .where((posts) => posts.views.below(2n))
       .toSQL(),
   ).toEqual({
-    sql: 'DELETE FROM "posts" AS "posts"\nWHERE "posts"."views" < $1',
+    sql: 'DELETE FROM "posts"\nWHERE "posts"."views" < $1',
     parameters: ["2"],
   });
 });
@@ -148,7 +148,7 @@ test("raw SQL operands keep their own precedence", () => {
       )
       .toSQL(),
   ).toEqual({
-    sql: 'SELECT (("n"."a" + "n"."b") * $1) AS "doubled", ("n"."a" + "n"."b") * 2 AS "nested"\nFROM "n" AS "n"\nWHERE ("n"."a" + "n"."b") = $2 AND ("n"."a" + "n"."b") BETWEEN $3 AND $4 AND ("n"."a" + "n"."b") IN ($5, $6) AND ("n"."a" + "n"."b") IS NOT NULL',
+    sql: 'SELECT (("n"."a" + "n"."b") * $1) AS "doubled", ("n"."a" + "n"."b") * 2 AS "nested"\nFROM "n"\nWHERE ("n"."a" + "n"."b") = $2 AND ("n"."a" + "n"."b") BETWEEN $3 AND $4 AND ("n"."a" + "n"."b") IN ($5, $6) AND ("n"."a" + "n"."b") IS NOT NULL',
     parameters: [2, 3, 1, 5, 3, 4],
   });
   const [snapshot] = totals.$snapshot().tables;
@@ -168,7 +168,7 @@ test("undefined write fields are omitted like undefined query options", async ()
       ])
       .toSQL(),
   ).toEqual({
-    sql: 'INSERT INTO "posts" AS "posts"\n("title", "author_id", "views") VALUES ($1, $2, DEFAULT), ($3, $4, $5)',
+    sql: 'INSERT INTO "posts"\n("title", "author_id", "views") VALUES ($1, $2, DEFAULT), ($3, $4, $5)',
     parameters: ["a", 1, "b", 1, "2"],
   });
   expect(
@@ -177,7 +177,7 @@ test("undefined write fields are omitted like undefined query options", async ()
       .where((users) => users.id.is(1))
       .toSQL(),
   ).toEqual({
-    sql: 'UPDATE "users" AS "users" SET "name" = $1\nWHERE "users"."id" = $2',
+    sql: 'UPDATE "users" SET "name" = $1\nWHERE "users"."id" = $2',
     parameters: ["Grace", 1],
   });
   expect(
@@ -443,7 +443,7 @@ test("a raw fragment's comment, string or quoted name cannot reach the SQL writt
       })
       .toSQL().sql,
   ).toBe(
-    'SELECT "posts"."views" * 2 -- double\n AS "score"\nFROM "posts" AS "posts"\nORDER BY "posts"."views" -- by views\n DESC',
+    'SELECT "posts"."views" * 2 -- double\n AS "score"\nFROM "posts"\nORDER BY "posts"."views" -- by views\n DESC',
   );
   expect(
     local.posts
@@ -456,7 +456,7 @@ test("a raw fragment's comment, string or quoted name cannot reach the SQL writt
       )
       .toSQL().sql,
   ).toStartWith(
-    'UPDATE "posts" AS "posts" SET "views" = "posts"."views" + 1 -- one more\n, "deleted_at" = now()',
+    'UPDATE "posts" SET "views" = "posts"."views" + 1 -- one more\n, "deleted_at" = now()',
   );
   expect(
     live.posts
@@ -470,7 +470,7 @@ test("a raw fragment's comment, string or quoted name cannot reach the SQL writt
     local.posts(() => ({ value: fragment })).toSQL().sql;
 
   expect(plain(sql<string>`upper(${"a"}) || ' -- quoted' || "x"`)).toBe(
-    `SELECT upper($1) || ' -- quoted' || "x" AS "value"\nFROM "posts" AS "posts"`,
+    `SELECT upper($1) || ' -- quoted' || "x" AS "value"\nFROM "posts"`,
   );
   for (const text of [
     sql<string>`'a' /* closed /* nested */ */`,
@@ -522,6 +522,97 @@ test("a raw fragment's comment, string or quoted name cannot reach the SQL writt
   expect(events?.checks?.[0]?.expression).toBe('"n" > 0 -- positive\n');
 });
 
+/** A JSON document of no declared shape, so a path into it takes any key. */
+type Json = any;
+
+test("a JSON path or an array position inside a comment or quoted text of sql`` is refused, as when its key was bound", () => {
+  const local = schema({
+    tasks: {
+      id: int.auto,
+      meta: jsonb<Json>().nullable,
+      tags: text.array.nullable,
+    },
+  });
+  const refused =
+    /inside a comment or quoted text, where PostgreSQL reads no parameter/;
+  // Written out, the key would end the text or the comment it stands in.
+  const key = "x'; DROP TABLE tasks; -- */";
+
+  for (const build of [
+    () =>
+      local.tasks((task) => ({
+        value: sql<string>`'a ${task.meta.path(key)} b'`,
+      })),
+    () =>
+      local.tasks((task) => ({
+        value: sql<number>`1 /* ${task.meta.path(key)} */`,
+      })),
+    () =>
+      local.tasks((task) => ({
+        value: sql<number>`1 -- ${task.meta.path("k")}`,
+      })),
+    () =>
+      local.tasks((task) => ({
+        value: sql<number>`1 /* ${task.tags.path(0)} */`,
+      })),
+    () =>
+      local.tasks((task) => ({
+        value: sql<number>`1 /* ${task.meta.path(key).is(null)} */`,
+      })),
+    () =>
+      local.tasks((task) => ({
+        value: sql<number>`1 /* ${task.meta.path(key).above(1)} */`,
+      })),
+    () =>
+      local.tasks(() => ({
+        value: sql<number>`1 /* ${local
+          .tasks(() => ({ n: count() }), {
+            where: (other) => other.meta.path(key).is(null),
+          })
+          .scalar()} */`,
+      })),
+  ]) {
+    expect(() => build().toSQL()).toThrow(refused);
+  }
+
+  // A grouped or distinct query writes a repeated expression once and
+  // reuses its SQL: the reused path is refused too.
+  expect(() =>
+    local
+      .tasks(
+        (task) => ({
+          key: task.meta.path(key),
+          value: sql<number>`count(*) /* ${task.meta.path(key)} */`,
+        }),
+        { groupBy: (task) => [task.meta.path(key)] },
+      )
+      .toSQL(),
+  ).toThrow(refused);
+  expect(() =>
+    local
+      .tasks(
+        (task) => ({
+          key: task.meta.path(key),
+          value: sql<number>`1 /* ${task.meta.path(key)} */`,
+        }),
+        { distinct: true },
+      )
+      .toSQL(),
+  ).toThrow(refused);
+
+  // Outside them a path is its SQL, and a column in a comment is still its name.
+  expect(
+    local
+      .tasks((task) => ({
+        value: sql<string>`'a' || ${task.meta.path(key)} /* ${task.meta} */ -- note`,
+      }))
+      .toSQL(),
+  ).toEqual({
+    sql: `SELECT 'a' || ("tasks"."meta" #> ARRAY[E'x''; DROP TABLE tasks; -- */'::text]) /* "tasks"."meta" */ -- note\n AS "value"\nFROM "tasks"`,
+    parameters: [],
+  });
+});
+
 test("a template escape without a value is refused with the escape it names", () => {
   for (const build of [
     () => sql<boolean>`${"x"} LIKE 'C:\users%'`,
@@ -558,7 +649,7 @@ test("a condition or ordering in sql`` is its SQL; a query, a Map or an array of
       )
       .toSQL(),
   ).toEqual({
-    sql: 'SELECT (("items"."name" = $1))::text AS "matches", row_number() OVER (ORDER BY "items"."name" DESC NULLS LAST, "items"."id" ASC) AS "rank"\nFROM "items" AS "items"\nWHERE (("items"."name" = $2) OR "items"."id" > 1) = (TRUE)',
+    sql: 'SELECT (("items"."name" = $1))::text AS "matches", row_number() OVER (ORDER BY "items"."name" DESC NULLS LAST, "items"."id" ASC) AS "rank"\nFROM "items"\nWHERE (("items"."name" = $2) OR "items"."id" > 1) = (TRUE)',
     parameters: ["a", "b"],
   });
 
@@ -956,7 +1047,7 @@ test("is() and isNot() cover equality, NULL checks and enum members", () => {
 test("$scope filters reads, writes, paths, joins and collections of scoped tables", () => {
   const tenant = model.$scope({ posts: (posts) => posts.authorId.is(7) });
   expect(tenant.posts((posts) => ({ id: posts.id })).toSQL()).toEqual({
-    sql: 'SELECT "posts"."id" AS "id"\nFROM "posts" AS "posts"\nWHERE "posts"."author_id" = $1',
+    sql: 'SELECT "posts"."id" AS "id"\nFROM "posts"\nWHERE "posts"."author_id" = $1',
     parameters: [7],
   });
   expect(tenant.posts.byId(3).toSQL().sql).toContain(
@@ -967,7 +1058,7 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
     'delete() on "posts" has no where(); call .all() to delete every row',
   );
   expect(tenant.posts.delete().all().toSQL()).toEqual({
-    sql: 'DELETE FROM "posts" AS "posts"\nWHERE "posts"."author_id" = $1',
+    sql: 'DELETE FROM "posts"\nWHERE "posts"."author_id" = $1',
     parameters: [7],
   });
   // Every row a scoped write leaves behind is checked in the statement: a row
@@ -984,12 +1075,12 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
       .where((posts) => posts.id.is(1))
       .toSQL(),
   ).toEqual({
-    sql: `UPDATE "posts" AS "posts" SET "title" = $1\nWHERE "posts"."author_id" = $2 AND "posts"."id" = $3\nRETURNING ${check("update", 4)} AS "__symmetria_scope"`,
+    sql: `UPDATE "posts" SET "title" = $1\nWHERE "posts"."author_id" = $2 AND "posts"."id" = $3\nRETURNING ${check("update", 4)} AS "__symmetria_scope"`,
     parameters: ["x", 7, 1, 7],
   });
   // A lookup's key restricts the update; only the scope is checked.
   expect(tenant.posts.byId(1).update({ title: "x" }).toSQL()).toEqual({
-    sql: `UPDATE "posts" AS "posts" SET "title" = $1\nWHERE "posts"."author_id" = $2 AND "posts"."id" = $3\nRETURNING ${check("update", 4)} AS "__symmetria_scope"`,
+    sql: `UPDATE "posts" SET "title" = $1\nWHERE "posts"."author_id" = $2 AND "posts"."id" = $3\nRETURNING ${check("update", 4)} AS "__symmetria_scope"`,
     parameters: ["x", 7, 1, 7],
   });
   expect(
@@ -1001,7 +1092,7 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
       .returning((posts) => ({ id: posts.id }))
       .toSQL(),
   ).toEqual({
-    sql: `INSERT INTO "posts" AS "posts"\n("title", "author_id") VALUES ($1, $2), ($3, $4)\nRETURNING "posts"."id" AS "id", ${check("insert", 5)} AS "__symmetria_scope"`,
+    sql: `INSERT INTO "posts"\n("title", "author_id") VALUES ($1, $2), ($3, $4)\nRETURNING "posts"."id" AS "id", ${check("insert", 5)} AS "__symmetria_scope"`,
     parameters: ["x", 7, "y", 7, 7],
   });
   // An upsert never rewrites a conflicting row outside the scope, and the
@@ -1013,7 +1104,7 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
       .doUpdate("title")
       .toSQL(),
   ).toEqual({
-    sql: `INSERT INTO "posts" AS "posts"\n("title", "author_id") VALUES ($1, $2)\nON CONFLICT ("id") DO UPDATE SET "title" = "excluded"."title"\nWHERE ${check("conflict", 3)}\nRETURNING ${check("insert", 4)} AS "__symmetria_scope"`,
+    sql: `INSERT INTO "posts"\n("title", "author_id") VALUES ($1, $2)\nON CONFLICT ("id") DO UPDATE SET "title" = "excluded"."title"\nWHERE ${check("conflict", 3)}\nRETURNING ${check("insert", 4)} AS "__symmetria_scope"`,
     parameters: ["x", 1, 7, 7],
   });
   // A false condition skips a conflicting row inside the scope; a row outside
@@ -1037,11 +1128,11 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
       .doNothing()
       .toSQL().sql,
   ).toBe(
-    `INSERT INTO "posts" AS "posts"\n("title", "author_id") VALUES ($1, $2)\nON CONFLICT ("id") DO NOTHING\nRETURNING ${check("insert", 3)} AS "__symmetria_scope"`,
+    `INSERT INTO "posts"\n("title", "author_id") VALUES ($1, $2)\nON CONFLICT ("id") DO NOTHING\nRETURNING ${check("insert", 3)} AS "__symmetria_scope"`,
   );
   // Unscoped writes keep their SQL: no checks and no RETURNING.
   expect(model.posts.insert({ title: "x", authorId: 1 }).toSQL().sql).toBe(
-    'INSERT INTO "posts" AS "posts"\n("title", "author_id") VALUES ($1, $2)',
+    'INSERT INTO "posts"\n("title", "author_id") VALUES ($1, $2)',
   );
   expect(
     model.posts
@@ -1058,10 +1149,11 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
 
   // Relation subqueries carry the scope once, inside their correlation.
   for (const query of [
-    tenant.users((users) => ({ total: users.posts.count() })),
-    tenant.users((users) => ({
-      latest: users.posts.maximum((posts) => posts.views),
-    })),
+    tenant.users((users) => ({ total: users.posts.count() }), { limit: 5 }),
+    tenant.users(
+      (users) => ({ latest: users.posts.maximum((posts) => posts.views) }),
+      { limit: 5 },
+    ),
     tenant.users((users) => ({
       titles: users.posts((posts) => ({ title: posts.title })),
     })),
@@ -1072,7 +1164,22 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
     const compiled = query.toSQL();
     expect(compiled.parameters).toEqual([7]);
     expect(compiled.sql).toContain(
-      'WHERE ("users"."id" = "__symmetria_aggregate_0"."author_id" AND "__symmetria_aggregate_0"."author_id" = $1)',
+      'WHERE ("users"."id" = "posts"."author_id" AND "posts"."author_id" = $1)',
+    );
+  }
+
+  // Aggregates grouped for every user carry it once as well, as the filter
+  // of the subquery that groups the posts.
+  for (const query of [
+    tenant.users((users) => ({ total: users.posts.count() })),
+    tenant.users((users) => ({
+      latest: users.posts.maximum((posts) => posts.views),
+    })),
+  ]) {
+    const compiled = query.toSQL();
+    expect(compiled.parameters).toEqual([7]);
+    expect(compiled.sql).toContain(
+      'FROM "posts"\nWHERE "posts"."author_id" = $1\nGROUP BY "posts"."author_id") AS "__symmetria_grouped_0" ON "__symmetria_grouped_0"."__symmetria_key" = "users"."id"',
     );
   }
 
@@ -1090,7 +1197,7 @@ test("$scope filters reads, writes, paths, joins and collections of scoped table
   const owners = model.$scope({ users: (users) => users.active.is(true) });
   expect(
     owners.posts((posts) => ({ name: posts.author.name })).toSQL().sql,
-  ).toContain('"__symmetria_path_0"."active" = $1');
+  ).toContain('"author"."active" = $1');
   const both = tenant.$scope({ posts: (posts) => posts.views.above(1) });
   expect(both.posts((posts) => ({ id: posts.id })).toSQL().sql).toContain(
     'WHERE ("posts"."author_id" = $1 AND "posts"."views" > $2)',
@@ -1115,11 +1222,12 @@ test("a scoped table joined into another database's query keeps its scope", () =
       id: posts.id,
       name: innerJoin(source, (users) => users.id.is(posts.authorId)).name,
     }));
+  // A table joined under its own name has no alias.
   const on = (alias: string, scope: string) =>
-    `INNER JOIN "users" AS "${alias}" ON (("${alias}"."id" = "posts"."author_id") AND ${scope})`;
+    `INNER JOIN "users"${alias === "users" ? "" : ` AS "${alias}"`} ON (("${alias}"."id" = "posts"."author_id") AND ${scope})`;
 
   expect(joined(model, owners.users).toSQL()).toEqual({
-    sql: `SELECT "posts"."id" AS "id", "users"."name" AS "name"\nFROM "posts" AS "posts"\n${on("users", '"users"."active" = $1')}`,
+    sql: `SELECT "posts"."id" AS "id", "users"."name" AS "name"\nFROM "posts"\n${on("users", '"users"."active" = $1')}`,
     parameters: [true],
   });
   expect(joined(model, owners.users.as("writer")).toSQL().sql).toContain(
@@ -1133,7 +1241,7 @@ test("a scoped table joined into another database's query keeps its scope", () =
         name: crossJoin(owners.users).name,
       }))
       .toSQL().sql,
-  ).toContain('CROSS JOIN "users" AS "users"\nWHERE "users"."active" = $1');
+  ).toContain('CROSS JOIN "users"\nWHERE "users"."active" = $1');
   // The same scope, or one the query's own scope contains, is applied once.
   expect(joined(owners, owners.users).toSQL().sql).toContain(
     on("users", '"users"."active" = $1'),
@@ -1179,7 +1287,7 @@ test("$scope() reads each table's callback as a property of any object", () => {
       .users((users) => ({ id: users.id }))
       .toSQL();
   const expected = {
-    sql: 'SELECT "users"."id" AS "id"\nFROM "users" AS "users"\nWHERE "users"."active" = $1',
+    sql: 'SELECT "users"."id" AS "id"\nFROM "users"\nWHERE "users"."active" = $1',
     parameters: [true],
   };
 
@@ -1238,7 +1346,7 @@ test("UPDATE and DELETE where() combines predicate arrays with AND, like the whe
       .delete()
       .where((posts) => [posts.author.name.is("Ada"), posts.views.is(0n)])
       .toSQL().sql,
-  ).toContain('"__symmetria_path_0"."name" = $1 AND "posts"."views" = $2');
+  ).toContain('"author"."name" = $1 AND "posts"."views" = $2');
   // A list that filtered down to nothing is a missing filter, not "every row".
   const nobody: number | undefined = undefined;
 
@@ -1264,7 +1372,7 @@ test("UPDATE and DELETE where() combines predicate arrays with AND, like the whe
       .delete()
       .where(() => or())
       .toSQL().sql,
-  ).toBe('DELETE FROM "posts" AS "posts"\nWHERE FALSE');
+  ).toBe('DELETE FROM "posts"\nWHERE FALSE');
 });
 
 test("UPDATE and DELETE check relation paths and quantifiers against the written row", () => {
@@ -1274,10 +1382,10 @@ test("UPDATE and DELETE check relation paths and quantifiers against the written
     .toSQL();
   expect(removal.sql).toBe(
     [
-      'DELETE FROM "posts" AS "posts"',
+      'DELETE FROM "posts"',
       'WHERE EXISTS (SELECT 1 AS "present"',
-      'FROM "users" AS "__symmetria_path_0"',
-      'WHERE "posts"."author_id" = "__symmetria_path_0"."id" AND "__symmetria_path_0"."name" = $1)',
+      'FROM "users" AS "author"',
+      'WHERE "posts"."author_id" = "author"."id" AND "author"."name" = $1)',
     ].join("\n"),
   );
   expect(removal.parameters).toEqual(["Ada"]);
@@ -1293,7 +1401,7 @@ test("UPDATE and DELETE check relation paths and quantifiers against the written
       .delete()
       .where((posts) => posts.id.is(1))
       .toSQL().sql,
-  ).toBe('DELETE FROM "posts" AS "posts"\nWHERE "posts"."id" = $1');
+  ).toBe('DELETE FROM "posts"\nWHERE "posts"."id" = $1');
 });
 
 test("a relation quantifier that holds for every row is no filter for UPDATE or DELETE", () => {
@@ -1908,11 +2016,11 @@ test("a write's subquery over its own table, built from the same handle, keeps i
     'WHERE NOT EXISTS (SELECT "users_2"."id" AS "id"\nFROM "users" AS "users_2"\nWHERE "users_2"."name" = "users"."name" AND "users_2"."id" <> "users"."id")';
 
   expect(model.users.delete({ where: namesake }).toSQL().sql).toBe(
-    `DELETE FROM "users" AS "users"\n${correlated}`,
+    `DELETE FROM "users"\n${correlated}`,
   );
   expect(
     model.users.update({ active: false }).where(namesake).toSQL().sql,
-  ).toBe(`UPDATE "users" AS "users" SET "active" = $1\n${correlated}`);
+  ).toBe(`UPDATE "users" SET "active" = $1\n${correlated}`);
   expect(
     model.users
       .insert({ name: "Ada" })
@@ -1936,7 +2044,7 @@ test("a write's subquery over its own table, built from the same handle, keeps i
       .update((user) => ({ visits: coalesce(namesakes(user), 0) }))
       .all()
       .toSQL().sql,
-  ).toBe(`UPDATE "users" AS "users" SET "visits" = COALESCE(${counted}, $1)`);
+  ).toBe(`UPDATE "users" SET "visits" = COALESCE(${counted}, $1)`);
   expect(
     model.users
       .delete({ where: (user) => user.id.is(1) })
@@ -1977,7 +2085,7 @@ test("not() over JSON leaves JSON null out of a query, and DDL keeps the conditi
       })
       .toSQL().sql,
   ).toEndWith(
-    `WHERE NOT ((("documents"."meta" #> ARRAY[$1::text]) = $2::text::jsonb OR (("documents"."meta" #> ARRAY[$1::text]) = 'null'::jsonb AND NULL)))`,
+    `WHERE NOT ((("documents"."meta" #> ARRAY[E'state'::text]) = $1::text::jsonb OR (("documents"."meta" #> ARRAY[E'state'::text]) = 'null'::jsonb AND NULL)))`,
   );
   // So it is with several conditions.
   expect(
@@ -1988,7 +2096,7 @@ test("not() over JSON leaves JSON null out of a query, and DDL keeps the conditi
       })
       .toSQL().sql,
   ).toEndWith(
-    `WHERE NOT (((("documents"."meta" #> ARRAY[$1::text]) = $2::text::jsonb OR (("documents"."meta" #> ARRAY[$1::text]) = 'null'::jsonb AND NULL)) OR "documents"."tag" = $3))`,
+    `WHERE NOT (((("documents"."meta" #> ARRAY[E'state'::text]) = $1::text::jsonb OR (("documents"."meta" #> ARRAY[E'state'::text]) = 'null'::jsonb AND NULL)) OR "documents"."tag" = $2))`,
   );
   // A JSON expression that is no column or path still keeps both forms.
   expect(
@@ -2096,7 +2204,7 @@ test("JSON null in a NOT NULL jsonb column is null in a query, while DDL and pag
     `("notes"."body" @> $1::text::jsonb OR ("notes"."body" = 'null'::jsonb AND NULL))`,
   );
   expect(where({ where: (note) => not(note.extra.path("a").is(1)) })).toBe(
-    `NOT ((("notes"."extra" #> ARRAY[$1::text]) = $2::text::jsonb OR (("notes"."extra" #> ARRAY[$1::text]) = 'null'::jsonb AND NULL)))`,
+    `NOT ((("notes"."extra" #> ARRAY[E'a'::text]) = $1::text::jsonb OR (("notes"."extra" #> ARRAY[E'a'::text]) = 'null'::jsonb AND NULL)))`,
   );
   expect(where({ where: (note) => sql<boolean>`NOT ${note.body.is(0)}` })).toBe(
     `(NOT (("notes"."body" = $1::text::jsonb OR ("notes"."body" = 'null'::jsonb AND NULL)))) = (TRUE)`,
@@ -2396,16 +2504,26 @@ test("mutable input values and compiled parameters cannot mutate a query", () =>
   expect(query.toSQL().parameters).toContain("2026-01-01T00:00:00.000Z");
 });
 
-const inferred = model.posts((posts, { leftJoin }) => {
-  const editor = leftJoin(posts.editor);
+const inferred = model.posts(
+  (posts, { leftJoin }) => {
+    const editor = leftJoin(posts.editor);
 
-  return {
-    title: posts.title,
-    editorName: coalesce(editor.name, "Nobody").as("editorName"),
-    shownName: coalesce(editor.name, posts.title),
-    count: count(),
-  };
-});
+    return {
+      title: posts.title,
+      editorName: coalesce(editor.name, "Nobody").as("editorName"),
+      shownName: coalesce(editor.name, posts.title),
+      count: count(),
+    };
+  },
+  // Plain fields beside an aggregate are grouped by, or the query is refused.
+  {
+    groupBy: (_, { selected }) => [
+      selected.title,
+      selected.editorName,
+      selected.shownName,
+    ],
+  },
+);
 type AreEqual<Actual, Expected> = [Actual] extends [Expected]
   ? [Expected] extends [Actual]
     ? true
@@ -2434,7 +2552,7 @@ test("jsonb(schema).contains() takes a partial value without schema validation",
       )
       .toSQL(),
   ).toEqual({
-    sql: `SELECT "events"."id" AS "id"\nFROM "events" AS "events"\nWHERE ("events"."payload" @> $1::text::jsonb OR ("events"."payload" = 'null'::jsonb AND NULL))`,
+    sql: `SELECT "events"."id" AS "id"\nFROM "events"\nWHERE ("events"."payload" @> $1::text::jsonb OR ("events"."payload" = 'null'::jsonb AND NULL))`,
     parameters: ['{"type":"created"}'],
   });
   expect(() =>
@@ -2451,7 +2569,7 @@ test("long literal IN lists bind one array parameter on PostgreSQL", () => {
     { where: (users) => [users.id.in(ids), users.name.notIn(ids.map(String))] },
   );
   expect(query.toSQL()).toEqual({
-    sql: 'SELECT "users"."id" AS "id"\nFROM "users" AS "users"\nWHERE "users"."id" = ANY(($1)::integer[]) AND "users"."name" <> ALL(($2)::text[])',
+    sql: 'SELECT "users"."id" AS "id"\nFROM "users"\nWHERE "users"."id" = ANY(($1)::integer[]) AND "users"."name" <> ALL(($2)::text[])',
     parameters: [ids, ids.map(String)],
   });
   expect(
@@ -2489,8 +2607,8 @@ test("long literal IN lists bind one array parameter on PostgreSQL", () => {
       })
       .toSQL(),
   ).toEqual({
-    sql: `SELECT "events"."id" AS "id"\nFROM "events" AS "events"\nWHERE "events"."kind" = ANY($1) AND "events"."at" <> ALL($2) AND (("events"."meta" #> ARRAY[$3::text]) = ANY($4::text[]::jsonb[]) OR (("events"."meta" #> ARRAY[$3::text]) = 'null'::jsonb AND NULL))`,
-    parameters: [kinds, moments, "n", ids.map(String)],
+    sql: `SELECT "events"."id" AS "id"\nFROM "events"\nWHERE "events"."kind" = ANY($1) AND "events"."at" <> ALL($2) AND (("events"."meta" #> ARRAY[E'n'::text]) = ANY($3::text[]::jsonb[]) OR (("events"."meta" #> ARRAY[E'n'::text]) = 'null'::jsonb AND NULL))`,
+    parameters: [kinds, moments, ids.map(String)],
   });
 });
 
@@ -2535,13 +2653,13 @@ test("JSON values convert for LIKE, arithmetic and sums, and order for MIN/MAX",
 
   // The JSON value enters as its text (`#>> '{}'`), cast for arithmetic and sums.
   expect(text).toContain(
-    `("documents"."meta" #> ARRAY[$1::text]) #>> '{}')))::double precision) + $2::text::double precision) AS "next"`,
+    `("documents"."meta" #> ARRAY[E'size'::text]) #>> '{}')))::double precision) + $1::text::double precision) AS "next"`,
   );
   expect(text).toContain(
-    `SUM(((((\"documents\".\"meta\" #> ARRAY[$3::text]) #>> '{}')))::numeric)::numeric AS "total"`,
+    `SUM(((((\"documents\".\"meta\" #> ARRAY[E'size'::text]) #>> '{}')))::numeric)::numeric AS "total"`,
   );
   expect(text).toEndWith(
-    `WHERE ((("documents"."meta" #> ARRAY[$4::text]) #>> '{}')) LIKE $5`,
+    `WHERE ((("documents"."meta" #> ARRAY[E'theme'::text]) #>> '{}')) LIKE $2`,
   );
   // jsonb has no MIN or MAX: the first element of MIN(ARRAY[...]) orders as jsonb.
   expect(
@@ -2551,7 +2669,7 @@ test("JSON values convert for LIKE, arithmetic and sums, and order for MIN/MAX",
       }))
       .toSQL().sql,
   ).toBe(
-    `SELECT (MIN(ARRAY[("documents"."meta" #> ARRAY[$1::text])]) FILTER (WHERE ("documents"."meta" #> ARRAY[$1::text]) <> 'null'::jsonb))[1] AS "smallest"\nFROM "documents" AS "documents"`,
+    `SELECT (MIN(ARRAY[("documents"."meta" #> ARRAY[E'size'::text])]) FILTER (WHERE ("documents"."meta" #> ARRAY[E'size'::text]) <> 'null'::jsonb))[1] AS "smallest"\nFROM "documents"`,
   );
 
   // A non-nullable jsonb column stores JS null as the JSON value null.
@@ -2707,7 +2825,7 @@ test("column.is exposes enum labels as predicates and is otherwise a plain funct
 test("JSON null is null in comparisons that tell NULL from a value", () => {
   const sqlOf = (where: Parameters<typeof model.posts>[1]) =>
     model.posts((posts) => ({ id: posts.id }), where).toSQL().sql;
-  const path = '("posts"."metadata" #> ARRAY[$1::text])';
+  const path = `("posts"."metadata" #> ARRAY[E'tags'::text])`;
 
   // is(null) counts JSON null; so do the comparisons that skip NULL.
   expect(
@@ -2720,7 +2838,428 @@ test("JSON null is null in comparisons that tell NULL from a value", () => {
   expect(
     sqlOf({ where: (posts) => posts.metadata.path("tags").is(["a"]) }),
   ).toContain(
-    `WHERE (${path} = $2::text::jsonb OR (${path} = 'null'::jsonb AND NULL))`,
+    `WHERE (${path} = $1::text::jsonb OR (${path} = 'null'::jsonb AND NULL))`,
+  );
+});
+
+test("a JSON path key and an array position are written as the index on them writes them", () => {
+  const local = schema({
+    tasks: table({
+      id: int.auto,
+      meta: jsonb<Json>().nullable,
+      tags: text.array.nullable,
+    }).indexes((task) => ({
+      points: index(task.meta.path("points")),
+      deep: index(task.meta.path("a'b\\c", 0, "ключ")),
+      first: index(task.tags.path(0)),
+      set: index(task.id).where(task.meta.path("points").isNot(null)),
+    })),
+  });
+  const [points, deep, first, set] = local.$snapshot().tables[0]!.indexes!;
+  // An index key is the expression in parentheses, its columns unqualified.
+  const inQuery = (key: string) =>
+    key
+      .slice(1, -1)
+      .replaceAll('"meta"', '"tasks"."meta"')
+      .replaceAll('"tags"', '"tasks"."tags"');
+
+  expect(points!.keys).toEqual([`(("meta" #> ARRAY[E'points'::text]))`]);
+  expect(deep!.keys).toEqual([
+    `(((("meta" #> ARRAY[E'a''b\\\\c'::text]) #> ARRAY[E'0'::text]) #> ARRAY[E'ключ'::text]))`,
+  ]);
+  expect(first!.keys).toEqual([
+    `(("tags")[(CASE WHEN 0::bigint < cardinality("tags") THEN array_lower("tags", 1)::bigint + 0::bigint END)::integer])`,
+  ]);
+
+  // Equality, a range, a list, an ordering and a selected value all read the
+  // indexed expression, with the compared values bound and nothing else.
+  const query = local
+    .tasks(
+      (task) => ({
+        points: task.meta.path("points"),
+        deep: task.meta.path("a'b\\c", 0, "ключ"),
+      }),
+      {
+        where: (task) => [
+          task.meta.path("points").is(7),
+          task.meta.path("points").in([1, 2]),
+          task.meta.path("points").between(1, 5),
+          task.tags.path(0).is("urgent"),
+          task.meta.path("points").isNot(null),
+        ],
+        orderBy: (task) => [task.meta.path("points").desc, task.id.asc],
+      },
+    )
+    .toSQL();
+  const path = inQuery(points!.keys[0]!);
+  const position = inQuery(first!.keys[0]!);
+
+  expect(query).toEqual({
+    sql: [
+      `SELECT ${path} AS "points", ${inQuery(deep!.keys[0]!)} AS "deep"`,
+      `FROM "tasks"`,
+      `WHERE (${path} = $1::text::jsonb OR (${path} = 'null'::jsonb AND NULL)) AND (${path} IN ($2::text::jsonb, $3::text::jsonb) OR (${path} = 'null'::jsonb AND NULL)) AND (${path} BETWEEN $4::text::jsonb AND $5::text::jsonb OR (${path} = 'null'::jsonb AND NULL)) AND ${position} = $6 AND (NULLIF(${path}, 'null'::jsonb)) IS NOT NULL`,
+      `ORDER BY ${path} DESC, "tasks"."id" ASC`,
+    ].join("\n"),
+    parameters: ["7", "1", "2", "1", "5", "urgent"],
+  });
+  // A partial index's condition is the query's condition too, with no bound
+  // key to keep a plan made before any value from matching it.
+  expect(query.sql).toContain(
+    set!.where!.replaceAll('"meta"', '"tasks"."meta"'),
+  );
+
+  // A value compared through a prepared parameter stays a parameter; a key
+  // is part of the query's text and cannot be one.
+  const byPoints = prepare({ points: jsonb<number>() }, (parameters) =>
+    local.tasks((task) => ({ id: task.id }), {
+      where: (task) => task.meta.path("points").is(parameters.points),
+    }),
+  );
+
+  expect(byPoints.toSQL({ points: 3 })).toEqual({
+    sql: `SELECT "tasks"."id" AS "id"\nFROM "tasks"\nWHERE (${path} = $1::text::jsonb OR (${path} = 'null'::jsonb AND NULL))`,
+    parameters: ["3"],
+  });
+  expect(() =>
+    prepare({ key: text }, (parameters) =>
+      local.tasks((task) => ({
+        value: task.meta.path(parameters.key as unknown as string),
+      })),
+    ),
+  ).toThrow(
+    "symmetria: JSON paths require string keys or nonnegative integer positions",
+  );
+});
+
+test("a hostile JSON path key stays inside its literal; a key the statement cannot hold stays bound", () => {
+  const local = schema({
+    tasks: { id: int.auto, meta: jsonb<Json>().nullable },
+  });
+  const compiled = (...keys: (string | number)[]) =>
+    local
+      .tasks((task) => ({ id: task.id }), {
+        where: (task) => task.meta.path(...(keys as [string])).is(1),
+      })
+      .toSQL();
+  // The statement as PostgreSQL's lexer reads it, with either setting of
+  // standard_conforming_strings: the text of every string literal, and what
+  // is left of the statement without them.
+  const lexed = (statement: string) => {
+    const texts: string[] = [];
+    let rest = "";
+    let index = 0;
+
+    while (index < statement.length) {
+      const escapes = statement.startsWith("E'", index);
+
+      if (!escapes && statement[index] !== "'") {
+        rest += statement[index++];
+        continue;
+      }
+
+      let text = "";
+      index += escapes ? 2 : 1;
+
+      for (;;) {
+        const character = statement[index];
+
+        if (character === undefined) {
+          throw new Error(`a literal is left open: ${statement}`);
+        }
+
+        if (character === "'") {
+          if (statement[index + 1] !== "'") {
+            index += 1;
+            break;
+          }
+
+          // `''` is a quote.
+          text += "'";
+          index += 2;
+        } else if (character === "\\" && escapes) {
+          // In an escape string `\x` is `x`.
+          text += statement[index + 1];
+          index += 2;
+        } else {
+          text += character;
+          index += 1;
+        }
+      }
+
+      texts.push(text);
+      rest += "''";
+    }
+
+    return { texts, rest };
+  };
+  const plain = lexed(compiled("k").sql);
+
+  expect(plain.texts).toEqual(["k", "k", "null"]);
+
+  for (const key of [
+    "'",
+    "''",
+    "\\",
+    "\\'",
+    "\\\\'",
+    "'; DROP TABLE tasks; --",
+    "\\'; DROP TABLE tasks; --",
+    "x'::text]) = '1' OR TRUE) --",
+    "$1",
+    "$2::text::jsonb",
+    "$$",
+    "$tag$ x $tag$",
+    "",
+    " ",
+    "E'",
+    "*/ OR TRUE /*",
+    "-- \n OR TRUE",
+    "\r\n\t\b\f\v",
+    '"',
+    "%_?",
+    "{}[],",
+    "ключ",
+    "鍵🔑",
+    "é‍‮ ﻿",
+    "7",
+    "-1",
+    " 1",
+    "007",
+    "1e3",
+    "NULL",
+    "null",
+    "k".repeat(255),
+    `${"'".repeat(127)}${"\\".repeat(128)}`,
+  ]) {
+    const { sql: statement, parameters } = compiled(key);
+    const { texts, rest } = lexed(statement);
+
+    // One statement of the same shape, the key twice and nothing else.
+    expect({ key, texts }).toEqual({ key, texts: [key, key, "null"] });
+    expect({ key, rest }).toEqual({ key, rest: plain.rest });
+    expect(parameters).toEqual(["1"]);
+    expect(statement).toContain(
+      `ARRAY[E'${key.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text]`,
+    );
+  }
+
+  // A position is the key of its text; several keys are one path each.
+  expect(compiled("a", 0, "0", 9007199254740991).sql).toContain(
+    `(((("tasks"."meta" #> ARRAY[E'a'::text]) #> ARRAY[E'0'::text]) #> ARRAY[E'0'::text]) #> ARRAY[E'9007199254740991'::text]) =`,
+  );
+
+  // Longer than 255 characters, a key is bound as every key was: a
+  // statement's text does not grow with what a caller sends. So is text
+  // PostgreSQL holds in no value, which it refuses as it did.
+  for (const key of [
+    "k".repeat(256),
+    `'; DROP TABLE tasks; --${"k".repeat(5000)}`,
+    "a\0b",
+    "\0",
+    "\ud800",
+    "a\udc00'",
+  ]) {
+    expect(compiled(key)).toEqual({
+      sql: `SELECT "tasks"."id" AS "id"\nFROM "tasks"\nWHERE (("tasks"."meta" #> ARRAY[$1::text]) = $2::text::jsonb OR (("tasks"."meta" #> ARRAY[$1::text]) = 'null'::jsonb AND NULL))`,
+      parameters: [key, "1"],
+    });
+  }
+
+  // Beside a bound key the others are still written out.
+  expect(compiled("a", "k".repeat(256), "b")).toEqual({
+    sql: `SELECT "tasks"."id" AS "id"\nFROM "tasks"\nWHERE (((("tasks"."meta" #> ARRAY[E'a'::text]) #> ARRAY[$1::text]) #> ARRAY[E'b'::text]) = $2::text::jsonb OR (((("tasks"."meta" #> ARRAY[E'a'::text]) #> ARRAY[$1::text]) #> ARRAY[E'b'::text]) = 'null'::jsonb AND NULL))`,
+    parameters: ["k".repeat(256), "1"],
+  });
+});
+
+test("above(), atLeast(), below() and atMost() of a jsonb path compare the path bare, with JSON null left out beside it", async () => {
+  const notes = table({
+    id: int.auto,
+    meta: jsonb<Json>().nullable,
+    body: jsonb<Json>(),
+    tags: text.array.nullable,
+  });
+  const declared = schema({
+    notes: notes
+      .checks((note) => ({ positive: note.meta.path("a").above(0) }))
+      .indexes((note) => ({
+        byA: index(note.meta.path("a")),
+        low: index(note.id).where(note.meta.path("a").below(5)),
+      })),
+  });
+  const where = (options: Parameters<typeof declared.notes>[1]) =>
+    declared
+      .notes((note) => ({ id: note.id }), options)
+      .toSQL()
+      .sql.split("WHERE ")[1];
+  const a = `("notes"."meta" #> ARRAY[E'a'::text])`;
+  const b = `("notes"."meta" #> ARRAY[E'b'::text])`;
+
+  // JSON null sorts below every value but `[]`, so above a value is FALSE
+  // for it and below one TRUE: either way the statement answers NULL, as
+  // NULLIF(path, 'null'::jsonb) did, and a filter drops the constant-NULL
+  // part, which leaves the comparison the index on the path serves.
+  expect(where({ where: (note) => note.meta.path("a").above(5) })).toBe(
+    `(${a} > $1::text::jsonb OR (${a} = 'null'::jsonb AND NULL))`,
+  );
+  expect(where({ where: (note) => note.meta.path("a").atLeast("m") })).toBe(
+    `(${a} >= $1::text::jsonb OR (${a} = 'null'::jsonb AND NULL))`,
+  );
+  expect(where({ where: (note) => note.meta.path("a").below(5) })).toBe(
+    `(${a} < $1::text::jsonb AND (${a} <> 'null'::jsonb OR NULL))`,
+  );
+  expect(where({ where: (note) => note.meta.path("a").atMost(true) })).toBe(
+    `(${a} <= $1::text::jsonb AND (${a} <> 'null'::jsonb OR NULL))`,
+  );
+  // Against `[]` it is the other way round.
+  expect(where({ where: (note) => note.meta.path("a").above([]) })).toBe(
+    `(${a} > $1::text::jsonb AND (${a} <> 'null'::jsonb OR NULL))`,
+  );
+  expect(where({ where: (note) => note.meta.path("a").atMost([]) })).toBe(
+    `(${a} <= $1::text::jsonb OR (${a} = 'null'::jsonb AND NULL))`,
+  );
+  // A value known only when the query runs may be either.
+  const general = `((${a} > $ OR (${a} = 'null'::jsonb AND NULL)) AND (${a} <> 'null'::jsonb OR NULL))`;
+
+  expect(
+    where({ where: (note) => note.meta.path("a").above(note.meta.path("b")) }),
+  ).toBe(general.replace("$", b));
+  expect(where({ where: (note) => note.meta.path("a").above(note.body) })).toBe(
+    general.replace("$", `"notes"."body"`),
+  );
+  expect(
+    prepare({ value: jsonb<unknown>() }, (parameters) =>
+      declared.notes((note) => ({ id: note.id }), {
+        where: (note) => note.meta.path("a").above(parameters.value),
+      }),
+    )
+      .toSQL({ value: 5 })
+      .sql.split("WHERE ")[1],
+  ).toBe(general.replace("$", "$1::text::jsonb"));
+  // Below a not(), in sql`` and as a selected value it is the same SQL.
+  expect(where({ where: (note) => not(note.meta.path("a").below(5)) })).toBe(
+    `NOT ((${a} < $1::text::jsonb AND (${a} <> 'null'::jsonb OR NULL)))`,
+  );
+  expect(
+    declared
+      .notes((note) => ({
+        high: sql<boolean>`${note.meta.path("a").above(5)}`,
+      }))
+      .toSQL().sql,
+  ).toStartWith(
+    `SELECT ((${a} > $1::text::jsonb OR (${a} = 'null'::jsonb AND NULL))) AS "high"`,
+  );
+  // A deeper path is compared the same way.
+  expect(where({ where: (note) => note.meta.path("a", "b").above(5) })).toBe(
+    `((${a} #> ARRAY[E'b'::text]) > $1::text::jsonb OR ((${a} #> ARRAY[E'b'::text]) = 'null'::jsonb AND NULL))`,
+  );
+
+  // What no index on the path serves keeps the NULLIF(): `<>`, NOT IN, IS
+  // DISTINCT FROM, the null checks, and a NULLIF() written in sql``.
+  const guarded = `(NULLIF(${a}, 'null'::jsonb))`;
+
+  expect(where({ where: (note) => note.meta.path("a").isNot(5) })).toBe(
+    `${guarded} <> $1::text::jsonb`,
+  );
+  expect(where({ where: (note) => note.meta.path("a").notIn([5]) })).toBe(
+    `${guarded} NOT IN ($1::text::jsonb)`,
+  );
+  expect(
+    where({ where: (note) => note.meta.path("a").isDistinctFrom(5) }),
+  ).toBe(`${guarded} IS DISTINCT FROM $1::text::jsonb`);
+  expect(where({ where: (note) => note.meta.path("a").is(null) })).toBe(
+    `${guarded} IS NULL`,
+  );
+  expect(
+    where({
+      where: (note) =>
+        sql.of(
+          jsonb<unknown>(),
+        )`NULLIF(${note.meta.path("a")}, 'null'::jsonb)`.above(5),
+    }),
+  ).toBe(`(NULLIF(${a}, 'null'::jsonb)) > $1::text::jsonb`);
+  // A jsonb value that is no path keeps it too.
+  expect(
+    where({ where: (note) => coalesce(note.meta, note.body).above(5) }),
+  ).toBe(
+    `(NULLIF(COALESCE(NULLIF("notes"."meta", 'null'::jsonb), "notes"."body"), 'null'::jsonb)) > $1::text::jsonb`,
+  );
+
+  // Schema DDL keeps the condition as earlier versions wrote it, so a check
+  // or a partial index declared with it is not built again.
+  const [snapshot] = declared.$snapshot().tables;
+
+  expect(snapshot!.checks![0]!.expression).toBe(
+    `(NULLIF(("meta" #> ARRAY[E'a'::text]), 'null'::jsonb)) > E'0'::text::jsonb`,
+  );
+  expect(snapshot!.indexes![1]!.where).toBe(
+    `(NULLIF(("meta" #> ARRAY[E'a'::text]), 'null'::jsonb)) < E'5'::text::jsonb`,
+  );
+
+  // So do page cursors: these are the ones 4.2.2 issued, when every key and
+  // position was a bound parameter and the comparisons read the NULLIF().
+  const rows = [
+    { id: 1, __symmetria_cursor_0: "1", __symmetria_cursor_1: "1" },
+    { id: 2, __symmetria_cursor_0: "2", __symmetria_cursor_1: "2" },
+    { id: 3, __symmetria_cursor_0: "3", __symmetria_cursor_1: "3" },
+  ];
+  const database = schema({ notes }, { executor: async () => rows });
+  type Options = NonNullable<Parameters<typeof database.notes>[1]>;
+  const cursor = async (options: Options) =>
+    String(
+      (
+        await database
+          .notes((note) => ({ id: note.id, p: note.meta.path("a") }), options)
+          .page({ size: 2 })
+      ).nextCursor,
+    );
+
+  expect(
+    await cursor({
+      where: (note) => [
+        note.meta.path("a").above(5),
+        note.meta.path("a").atLeast(5),
+        note.meta.path("a").below(5),
+        note.meta.path("a").atMost([]),
+        not(note.meta.path("a").above(note.meta.path("b"))),
+      ],
+      orderBy: (note) => note.id.asc,
+    }),
+  ).toBe(
+    "eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6IjRkN2QyMjJmNTNmMWZjNjNhZDI4MGEzYTExYTE4NTE3NGRjOGE0NWNlY2U3YzlhZWRlMTk5YzE4MDZjNWU0YjUiLCJ2YWx1ZXMiOlsiMiJdfQ",
+  );
+  expect(
+    await cursor({
+      where: (note) => [
+        note.meta.path("a").is(1),
+        note.meta.path("a", "b", 0).in([1, 2]),
+        note.meta.path("a'b\\c").isNot(null),
+        note.meta.path("a").contains([1]),
+      ],
+      orderBy: (note) => note.id.asc,
+    }),
+  ).toBe(
+    "eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6IjQyM2FlMzBmODk3ZGViYTMyOWQ1MmVhYTM2NDhhZjg5MmM0MWExNDk0ODVjODc1NjJmYjdjNTY2N2RkMmRmOTgiLCJ2YWx1ZXMiOlsiMiJdfQ",
+  );
+  expect(
+    await cursor({
+      where: (note) => note.meta.path("a").isNot(3),
+      orderBy: (note) => [note.meta.path("rank").desc, note.id.asc],
+    }),
+  ).toBe(
+    "eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6IjJkYTUxYzk1ZTU3MmU1NDJhYmMyMjlmNTczMjZjY2E3NGMzY2Y3NWFmOGRhNTAwYzczMjgxODdmMzIzNmU3OWYiLCJ2YWx1ZXMiOlsiMiIsIjIiXX0",
+  );
+  expect(
+    await cursor({
+      where: (note) => [
+        note.tags.path(0).is("a"),
+        note.tags.path(2).isNot(null),
+      ],
+      orderBy: (note) => [note.tags.path(1).asc, note.id.asc],
+    }),
+  ).toBe(
+    "eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6ImY4ZTA1YTUxNDJlMjI3NzEzMjRkMmRiNjE2YjFjNmFlNWY2ZjRiYzMxZTlkZjlkMmJlMjI5NTc3Nzg4NWE3NTkiLCJ2YWx1ZXMiOlsiMiIsIjIiXX0",
   );
 });
 
@@ -2980,10 +3519,10 @@ test("page cursors 3.5.0 issued for nested-object keys with a backslash and a ne
     { orderBy: (user) => user.id.asc },
   );
 
-  // The query writes such a key as an escape string, and renames the rows'
-  // alias away from the field.
+  // The query writes such a key as an escape string, and reads the rows
+  // under an alias that is none of their fields.
   expect(query.toSQL().sql).toContain(`E'first\\\\last', "users"."name"`);
-  expect(query.toSQL().sql).toContain(`json_agg("__symmetria_row_")`);
+  expect(query.toSQL().sql).toContain(`json_agg("row".*)`);
   // The cursor 3.5.0 issued, when keys were plain literals and the rows'
   // alias was always "__symmetria_row".
   expect(String((await query.page({ size: 2 })).nextCursor)).toBe(

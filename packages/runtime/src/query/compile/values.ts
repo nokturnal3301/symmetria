@@ -15,13 +15,19 @@ import type {
   WindowBoundary,
 } from "../expressions";
 import type { JsonRowsShape } from "./postgres/types";
-import { containsBinding, type OrderingDescription } from "../plan/types";
+import {
+  containsBinding,
+  sourceName,
+  type OrderingDescription,
+} from "../plan/types";
 import {
   aliasSql,
   keyAlias,
   parameter,
   quoteIdentifier,
+  readOutsidePage,
   renderContext,
+  writtenOutsidePage,
   type Bindings,
   type Compilation,
 } from "./state";
@@ -37,6 +43,7 @@ import {
   tsvectorSql,
 } from "./postgres/search";
 import { predicateSql } from "./predicates";
+import { ROW_ALIAS } from "./aliases";
 
 const BARE_PARAMETER = /^\(*\$\d+\)*$/;
 
@@ -121,6 +128,24 @@ export const outputSql = (
 const buildsJson = (node: ValueNode): boolean =>
   node.kind === "jsonObject" || node.kind === "jsonRows";
 
+/**
+ * How many JSON paths and array positions a compilation has rendered. Their
+ * keys and positions are written into the statement's text, escaped for SQL
+ * and not for the inside of a comment or quoted text, so a sql`` template
+ * that holds one there is refused, as it was when every key bound a
+ * parameter (see `enclosedRawSql`).
+ */
+const writtenPaths = new WeakMap<Compilation, number>();
+/** Cached expressions whose SQL holds such a path. */
+const pathEntries = new WeakSet<object>();
+
+const pathsWritten = (compilation: Compilation): number =>
+  writtenPaths.get(compilation) ?? 0;
+
+const pathWritten = (compilation: Compilation): void => {
+  writtenPaths.set(compilation, pathsWritten(compilation) + 1);
+};
+
 export const valueSql = (
   compilation: Compilation,
   node: ValueNode,
@@ -151,9 +176,14 @@ export const valueSql = (
   );
 
   if (existing) {
+    if (pathEntries.has(existing)) {
+      pathWritten(compilation);
+    }
+
     return existing.sql;
   }
 
+  const paths = cache ? pathsWritten(compilation) : 0;
   const rendered = renderValue(compilation, node, bindings, jsonOutput);
   // Protect every occurrence, including references inside an expression or
   // HAVING: PostgreSQL must recognize them as the same grouping key.
@@ -165,7 +195,13 @@ export const valueSql = (
   // A bare `$1` takes its type from where it stands, so two clauses that
   // shared one could give it two types; each keeps a parameter of its own.
   if (cache && !BARE_PARAMETER.test(sql)) {
-    cache.push({ node, sql, jsonOutput });
+    const entry = { node, sql, jsonOutput };
+
+    if (pathsWritten(compilation) !== paths) {
+      pathEntries.add(entry);
+    }
+
+    cache.push(entry);
   }
 
   return sql;
@@ -331,7 +367,9 @@ const rawOperandSql = (
 /**
  * A sql`` template with values inside a comment or quoted text, where
  * PostgreSQL reads no parameter: such a value must bind none, and must not
- * end the comment or text early, which would leave the fragment open.
+ * end the comment or text early, which would leave the fragment open. A
+ * JSON path or an array position is refused there too: its key is written
+ * as a literal of its own, which would end the text it stands in.
  */
 const enclosedRawSql = (
   compilation: Compilation,
@@ -346,11 +384,13 @@ const enclosedRawSql = (
         }
 
         const bound = compilation.parameters.length;
+        const paths = pathsWritten(compilation);
         const sql = rawOperandSql(compilation, node, part, bindings);
 
         if (
           node.enclosed!.includes(position) &&
-          compilation.parameters.length !== bound
+          (compilation.parameters.length !== bound ||
+            pathsWritten(compilation) !== paths)
         ) {
           throw new Error(
             "symmetria: a sql`` template interpolates a value inside a comment or quoted text, where PostgreSQL reads no parameter; move it out (a pattern is '%' || ${value} || '%')",
@@ -392,13 +432,21 @@ const renderValue = (
 
       if (!containsBinding(bindings, binding)) {
         throw new Error(
-          `symmetria: column "${binding.alias}.${column.name}" belongs to another query scope; use a distinct alias for correlated queries`,
+          `symmetria: column "${sourceName(binding)}.${column.name}" belongs to another query scope; use a distinct alias for correlated queries`,
         );
+      }
+
+      // This is the one place a column of a source is written: a page taken
+      // first hands on the columns written outside it.
+      if (compilation.cuts !== undefined) {
+        readOutsidePage(compilation.cuts, binding, column);
       }
 
       return `${aliasSql(compilation, binding)}.${quoteIdentifier(column.sqlName)}`;
     }
     case "jsonPath":
+      pathWritten(compilation);
+
       return renderer.jsonPath(
         valueSql(compilation, node.value, bindings),
         node.path,
@@ -406,6 +454,8 @@ const renderValue = (
         renderContext(compilation, bindings),
       );
     case "arrayIndex":
+      pathWritten(compilation);
+
       return renderer.arrayIndex(
         valueSql(compilation, node.value, bindings),
         node.position,
@@ -426,6 +476,18 @@ const renderValue = (
         jsonOutput,
       );
     case "parameter": {
+      // A key of the path a set() writes to: written as a read of the same
+      // path writes it, and counted as one, so that a sql`` template holding
+      // it inside a comment or quoted text is refused.
+      if (node.pathKey) {
+        pathWritten(compilation);
+
+        return renderer.pathKey(
+          String(node.value),
+          renderContext(compilation, bindings),
+        );
+      }
+
       const bound = parameter(compilation, cloneParameter(node.value));
 
       return node.cast
@@ -438,6 +500,17 @@ const renderValue = (
       // versions sent, so their cursors stay valid.
       if ((node.readOnce || node.wraps) && compilation.shapeOnly) {
         return operandSql(compilation, node.parts[1] as ValueNode, bindings);
+      }
+
+      // Hand-written SQL can name tables and aliases of its own: readable
+      // source names are checked against it, and so are the columns a page
+      // taken first hands on.
+      if (node.template) {
+        compilation.readable?.wrote(node);
+
+        if (compilation.cuts !== undefined) {
+          writtenOutsidePage(compilation.cuts, node);
+        }
       }
 
       if (node.enclosed) {
@@ -595,31 +668,75 @@ const renderValue = (
         compilation.selectSql(node.query, bindings, true, jsonOutput),
         node.many,
         jsonOutput,
-        nestedRow(node.query.selection),
+        compilation.reservedAliases
+          ? nestedRow(node.query.selection)
+          : readableRow(node.query.selection),
       );
   }
 };
 
-const ROW_ALIAS = "__symmetria_row";
+const QUOTED_ROW = quoteIdentifier(ROW_ALIAS);
 
 /**
- * How nested rows become JSON when the plain form would not do: a field named
- * like the rows' alias would stand for the row, so the alias changes, and a
- * key written under a shorter alias (`keyAlias`) is rebuilt under the key.
+ * Nested rows under their readable alias, read as `"row".*`. Qualified, the
+ * name stands for a source and nothing else, the nearest one first, which is
+ * the rows themselves: no column called `row` is read in their place,
+ * whichever query around them has one and whether or not the schema declares
+ * it. Unqualified, PostgreSQL would look for such a column first.
+ */
+const WHOLE_ROW: JsonRowsShape = Object.freeze({
+  alias: QUOTED_ROW,
+  whole: `${QUOTED_ROW}.*`,
+});
+
+/**
+ * How nested rows become JSON under readable names: whole, or field by field
+ * when a key was written under a shorter alias (`keyAlias`).
+ */
+const readableRow = (
+  selection: readonly ExpressionDescription[],
+): JsonRowsShape => {
+  if (!selection.some(({ outputName }) => outputName.length > 21)) {
+    return WHOLE_ROW;
+  }
+
+  const columns = selection.map(({ outputName }) => keyAlias(outputName));
+
+  return columns.every(
+    (column, position) => column === selection[position]!.outputName,
+  )
+    ? WHOLE_ROW
+    : {
+        alias: QUOTED_ROW,
+        fields: selection.map(({ outputName }, position) => ({
+          key: outputName,
+          value: `${QUOTED_ROW}.${quoteIdentifier(columns[position]!)}`,
+        })),
+      };
+};
+
+const RESERVED_ROW_ALIAS = "__symmetria_row";
+
+/**
+ * How nested rows become JSON under reserved names when the plain form would
+ * not do: a field named like the rows' alias would stand for the row, so the
+ * alias changes, and a key written under a shorter alias (`keyAlias`) is
+ * rebuilt under the key.
  */
 const nestedRow = (
   selection: readonly ExpressionDescription[],
 ): JsonRowsShape | undefined => {
   if (
     !selection.some(
-      ({ outputName }) => outputName.length > 21 || outputName === ROW_ALIAS,
+      ({ outputName }) =>
+        outputName.length > 21 || outputName === RESERVED_ROW_ALIAS,
     )
   ) {
     return undefined;
   }
 
   const columns = selection.map(({ outputName }) => keyAlias(outputName));
-  let alias = ROW_ALIAS;
+  let alias = RESERVED_ROW_ALIAS;
 
   while (columns.includes(alias)) {
     alias += "_";

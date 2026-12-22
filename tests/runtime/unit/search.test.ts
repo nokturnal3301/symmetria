@@ -281,7 +281,7 @@ test("a jsonb value is searched as PostgreSQL reads JSON, its question parsed on
     `to_tsvector('simple', "notes"."meta") @@ websearch_to_tsquery('simple', $3)`,
   );
   expect(query.sql).toContain(
-    `(setweight(to_tsvector('simple', coalesce("notes"."meta", '{}')), 'A') || setweight(to_tsvector('simple', coalesce(("notes"."doc" #> ARRAY[$4::text]), '{}')), 'B')) @@`,
+    `(setweight(to_tsvector('simple', coalesce("notes"."meta", '{}')), 'A') || setweight(to_tsvector('simple', coalesce(("notes"."doc" #> ARRAY[E'title'::text]), '{}')), 'B')) @@`,
   );
 });
 
@@ -369,10 +369,9 @@ test("an index on searchDocument() reads each part as the query does: a jsonb pa
   expect(created!.sql).toBe(
     `CREATE INDEX "notes_words_idx" ON "notes" USING gin ((${parts}))`,
   );
-  // The query's document is the same expression, its path key a parameter.
-  expect(sql).toContain(
-    `WHERE (${parts.replaceAll('("', '("notes"."').replace("E'title'::text", "$1::text")}) @@`,
-  );
+  // The query's document is the same expression, its path key written out
+  // as the index writes it.
+  expect(sql).toContain(`WHERE (${parts.replaceAll('("', '("notes"."')}) @@`);
 });
 
 test("an index on searchDocument() refuses a part whose text PostgreSQL cannot index; queries and checks read it", () => {

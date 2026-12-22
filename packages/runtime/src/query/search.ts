@@ -4,6 +4,7 @@
  * keys in a CTE; several lists are merged by reciprocal rank fusion, where a
  * row scores 1 / (60 + its place) in every list that has it.
  */
+import { callSite, located, withoutCallSite } from "../call-site";
 import { primaryKeyColumns, type TableSnapshot } from "../schema/assembly";
 import { objectName } from "../schema/naming";
 import {
@@ -431,6 +432,9 @@ export const createSearch = (
     declaredSearches(callbacks, row).find((search) => search.name === name)!;
 
   return (first?: unknown, second?: unknown): SearchRun => {
+    // Where the search was asked for: its statement runs when it is awaited,
+    // or after a model has answered, from no application code.
+    const site = callSite();
     const shape = typeof first === "function" ? (first as Callable) : undefined;
     const options = shape ? (second ?? {}) : (first ?? {});
 
@@ -879,7 +883,15 @@ export const createSearch = (
       { lists, partial }: Ranked,
       from: Source,
     ): Promise<Record<string, unknown>[]> => {
-      const found = (await build(lists, from)?.execute()) ?? [];
+      let found: Record<string, unknown>[];
+
+      try {
+        // The query is a step of this search, not a query of the application.
+        found =
+          (await withoutCallSite(() => build(lists, from))?.execute()) ?? [];
+      } catch (error) {
+        throw site ? located(error, site) : error;
+      }
 
       // Said on the result rather than thrown: the rows are still an answer.
       return partial
@@ -959,7 +971,7 @@ const modelVector = (
   }
   if (!vector || vector.length !== model.size) {
     throw new Error(
-      `symmetria: ${model.name} returned ${vector ? `${vector.length} numbers` : "nothing"} for ${what}; ${model.size} expected`,
+      `symmetria: ${model.name} returned ${vector ? (vector.length === 1 ? "1 number" : `${vector.length} numbers`) : "nothing"} for ${what}; ${model.size} expected`,
     );
   }
 
@@ -1275,7 +1287,7 @@ const embedRows = async (
 
     if (vectors.length !== missing.length) {
       throw new Error(
-        `symmetria: ${model.name} returned ${vectors.length} embeddings for ${missing.length} texts`,
+        `symmetria: ${model.name} returned ${vectors.length === 1 ? "1 embedding" : `${vectors.length} embeddings`} for ${missing.length === 1 ? "1 text" : `${missing.length} texts`}`,
       );
     }
 

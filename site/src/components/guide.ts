@@ -1,5 +1,6 @@
 import { chapters, homeLink, pages, repo } from "../content";
 import { escape } from "../playground/syntax";
+import type { PageMeta } from "../seo";
 import { icon } from "./icons";
 
 export type Section = {
@@ -44,12 +45,14 @@ const labels: Record<string, string> = {
   "a-related-field-in-the-current-row": "Flat fields",
 };
 
-export function heading({ depth, slug, label }: Section) {
+/** `second` renders a page title one level down, on a page with its own h1. */
+export function heading({ depth, slug, label }: Section, second = false) {
   const number = label.match(/^(\d+)\. /);
   const title = number
     ? `<span class="step-no">${number[1]!.padStart(2, "0")}</span> ${escape(label.slice(number[0].length))}`
     : escape(label);
-  return `<h${depth} id="${slug}">${title}<a class="anchor" href="#${slug}" aria-label="Permalink">${icon("link")}</a></h${depth}>\n`;
+  const tag = second ? "h2" : `h${depth}`;
+  return `<${tag} id="${slug}"${second ? ' class="page-title"' : ""}>${title}<a class="anchor" href="#${slug}" aria-label="Permalink">${icon("link")}</a></${tag}>\n`;
 }
 
 export const outline = (sections: Section[]) =>
@@ -128,13 +131,12 @@ function neighbors(id: string) {
   return `<div class="neighbors">${link(order[index - 1], false)}${link(order[index + 1], true)}</div>`;
 }
 
-export function guide(
-  id: string,
-  title: string,
-  path: string,
-  body: string,
-  toc: string,
-) {
+/** Where people and agents find the plain-text edition of the docs. */
+export const siteLinks = (meta: PageMeta) =>
+  `${meta.markdown ? `<a href="${meta.id}.md" type="text/markdown">View as Markdown</a>` : ""}<a href="llms.txt" title="llms.txt: the documentation as plain Markdown for AI coding agents">For AI agents</a>`;
+
+export function guide(meta: PageMeta, path: string, body: string, toc: string) {
+  const { id, name: title } = meta;
   const api = id.startsWith("api-");
   return `<div class="docs"><div class="shell frame">
     <nav aria-label="Documentation">${navigation(id)}</nav>
@@ -149,6 +151,7 @@ export function guide(
       ${neighbors(id)}
       <footer>
         <a href="${repo}/edit/main/${path}">Edit this page ${icon("external")}</a>
+        ${siteLinks(meta)}
         <a href="${id === "index" ? "#introduction" : "#content"}">Back to top ↑</a>
       </footer>
     </main>

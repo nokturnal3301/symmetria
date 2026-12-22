@@ -21,6 +21,7 @@ import {
   maximum,
   maybe,
   not,
+  now,
   numeric,
   one,
   oneOf,
@@ -37,6 +38,7 @@ import {
   table,
   text,
   timestamptz,
+  today,
   tsvector,
   when,
   type CompiledQuery,
@@ -270,7 +272,15 @@ export const collectGolden = async (): Promise<Record<string, GoldenEntry>> => {
   const execute = async (query: CompiledQuery) => {
     log.push(statement(query));
 
-    return { rows: answer(query, rows), affectedRows: rows };
+    // A plain multi-row INSERT states the rows it wrote, as PostgreSQL does:
+    // a nested insert counts the root rows it wrote by that number.
+    const sent =
+      query.sql.startsWith("INSERT INTO") &&
+      !/\b(?:RETURNING|ON CONFLICT)\b/.test(query.sql)
+        ? query.sql.split("), (").length
+        : rows;
+
+    return { rows: answer(query, rows), affectedRows: sent };
   };
   const connection: TransactionDriver = {
     execute,
@@ -1686,6 +1696,132 @@ export const collectGolden = async (): Promise<Record<string, GoldenEntry>> => {
     return recent((recent) => ({ authorId: recent.authorId }));
   });
 
+  // -- String methods, the current time, boolean conditions, relations by name --
+  compiled("text/match", () =>
+    model.posts((posts) => ({ id: posts.id }), {
+      where: (posts) => [
+        posts.title.startsWith("50%_a\\b"),
+        posts.body.endsWith("'x'"),
+        posts.slug.includes("x", { ignoreCase: true }),
+        posts.title.startsWith(posts.slug),
+        posts.body.includes(posts.author.name, { ignoreCase: true }),
+        posts.title.endsWith(posts.status),
+      ],
+    }),
+  );
+  compiled("text/values", () =>
+    model.users(
+      (users) => ({
+        lower: users.email.toLowerCase(),
+        upper: users.name.toUpperCase(),
+        trimmed: users.name.trim(),
+        start: users.name.trimStart(),
+        end: users.name.trimEnd(),
+        joined: users.name.concat(" <", users.email, ">"),
+        replaced: users.email.replaceAll("@", " at ").replaceAll(".", " dot "),
+        chained: users.name.trim().toLowerCase().concat("!"),
+      }),
+      {
+        where: (users) => users.email.toLowerCase().is("ada@example.com"),
+        orderBy: (users) => [
+          users.name.toLowerCase().ascending,
+          users.email.trim().descending,
+        ],
+      },
+    ),
+  );
+  compiled("text/grouped", () =>
+    model.users(
+      (users) => ({ initial: users.name.trim().toUpperCase(), n: count() }),
+      {
+        groupBy: (_, { selected }) => [selected.initial],
+        having: (_, { selected }) => selected.initial.startsWith("A"),
+      },
+    ),
+  );
+  compiled("text/prepared", () =>
+    prepare({ q: text }, (parameters) =>
+      model.posts((posts) => ({ id: posts.id }), {
+        where: (posts) => [
+          posts.title.startsWith(parameters.q),
+          posts.body.includes(parameters.q, { ignoreCase: true }),
+          posts.slug.is(parameters.q),
+        ],
+      }),
+    ).toSQL({ q: "50%_\\" }),
+  );
+  compiled("text/update", () =>
+    model.users
+      .update(({ email, name }) => ({
+        email: email.trim().toLowerCase(),
+        name: name.replaceAll("  ", " ").concat("!"),
+      }))
+      .where((users) => users.email.endsWith(" "))
+      .returning((users) => ({ email: users.email.toUpperCase() })),
+  );
+  compiled("time/now-today", () =>
+    model.users(
+      (users) => ({
+        id: users.id,
+        at: now(),
+        on: today(),
+        soon: today().plus("7 days"),
+        before: now().minus("1 hour"),
+        later: users.createdAt.plus("1 day"),
+      }),
+      {
+        where: (users) => [
+          users.createdAt.above(now().minus("7 days")),
+          users.createdAt.plus("30 days").below(now()),
+        ],
+        orderBy: (users) => users.createdAt.minus("1 day").descending,
+      },
+    ),
+  );
+  compiled("time/update", () =>
+    model.users.update({ createdAt: now() }).where((users) => users.id.is(1)),
+  );
+  compiled("conditions/boolean-column", () =>
+    model.users((users) => ({ id: users.id }), {
+      where: (users) => [
+        users.active,
+        or(not(users.active), users.visits.above(1)),
+        and(users.active, users.settings.path("notifications", "email")),
+        users.posts.some((posts) => posts.author.active),
+      ],
+      groupBy: (users) => [users.id],
+      having: (users) => maximum(users.active),
+    }),
+  );
+  compiled("conditions/boolean-column-update", () =>
+    model.users.update({ visits: 0 }).where((users) => [not(users.active)]),
+  );
+  compiled("nested/relation-by-name", () =>
+    model.posts((posts) => ({
+      title: posts.title,
+      author: posts.author,
+      editor: posts.editor,
+    })),
+  );
+  compiled("nested/relation-by-name-many", () =>
+    model.users((users) => ({
+      name: users.name,
+      posts: users.posts,
+      drafts: users.posts({
+        where: (posts) => posts.status.is.draft,
+        orderBy: (posts) => posts.id.descending,
+        limit: 2,
+      }),
+      commented: users.posts((posts) => ({
+        title: posts.title,
+        editor: posts.editor,
+      })),
+    })),
+  );
+  compiled("nested/relation-by-name-scoped", () =>
+    scoped.posts((posts) => ({ id: posts.id, author: posts.author })),
+  );
+
   // -- schema ----------------------------------------------------------------
   add("schema/snapshot", {
     sql: JSON.stringify(plain(model.$snapshot())),
@@ -1838,6 +1974,59 @@ export const collectGolden = async (): Promise<Record<string, GoldenEntry>> => {
         { retries: 1 },
       ),
     ),
+  );
+
+  await failure("invalid/aggregate-without-group-by", () =>
+    model.posts((posts) => ({
+      status: posts.status,
+      author: posts.author.name,
+      total: count(),
+    })),
+  );
+  await failure("invalid/field-relation-method", () =>
+    model.users((users) => ({
+      name: users.name,
+      postCount: users.posts.count as never,
+    })),
+  );
+  await failure("invalid/field-tool", () =>
+    model.users((users) => ({ name: users.name, total: count as never })),
+  );
+  await failure("invalid/field-to-many-path", () =>
+    model.users((users) => ({
+      first: (users.posts as never as { title: never }).title,
+    })),
+  );
+  await failure("invalid/text-method-on-enum", () =>
+    model.posts((posts) => ({
+      status: (
+        posts.status as never as { toLowerCase: () => never }
+      ).toLowerCase(),
+    })),
+  );
+  await failure("invalid/contains-on-text", () =>
+    model.posts((posts) => ({ id: posts.id }), {
+      where: (posts) =>
+        (
+          posts.title as never as { contains: (text: string) => never }
+        ).contains("x"),
+    }),
+  );
+  await failure("invalid/condition-not-boolean", () =>
+    model.posts((posts) => ({ id: posts.id }), {
+      where: (posts) => posts.title as never,
+    }),
+  );
+  await failure("invalid/delete-empty-prefix", () =>
+    model.posts.delete({ where: (posts) => posts.title.startsWith("") }),
+  );
+  await failure("invalid/delete-boolean-or-not", () =>
+    model.users.delete({
+      where: (users) => or(users.active, not(users.active)),
+    }),
+  );
+  await failure("invalid/interval", () =>
+    model.users((users) => ({ at: users.createdAt.plus(7 as never) })),
   );
 
   // -- invalid schemas: which error wins ------------------------------------
@@ -2233,6 +2422,210 @@ export const collectGolden = async (): Promise<Record<string, GoldenEntry>> => {
   );
   await invalidSchema("slot-reserved-name", () =>
     table({ id: int.auto, index: many }),
+  );
+
+  // -- forms of other libraries, refused with what to write ------------------
+  type Called = (...values: unknown[]) => never;
+  const called = (value: unknown) => value as Called;
+  const methods = (value: unknown) => value as Record<string, Called>;
+
+  await failure("foreign/where-operator-object", () =>
+    model.posts({ where: { title: { contains: "x" } } as never }),
+  );
+  await failure("foreign/where-operator-object-range", () =>
+    model.posts({ where: { views: { gte: 1, lt: 10 } } as never }),
+  );
+  // A JSON column is compared with the document it is given, whatever its
+  // keys are called.
+  compiled("foreign/where-operator-object-json", () =>
+    model.posts({ where: { metadata: { gt: 1 } } as never }),
+  );
+  compiled("foreign/where-json-document", () =>
+    model.users({ where: { settings: { mode: "dark" } as never } }),
+  );
+  await failure("foreign/where-logical-key", () =>
+    model.posts({ where: { OR: [{ id: 1 }] } as never }),
+  );
+  await failure("foreign/unknown-option", () =>
+    called(model.posts)({ take: 10 }),
+  );
+  await failure("foreign/value-object-filter", () =>
+    model.posts({ where: (posts) => posts.title.is({} as never) }),
+  );
+  await failure("foreign/value-object-insert", () =>
+    model.posts.insert({
+      slug: "s",
+      title: "t",
+      authorId: 1,
+      views: { a: 1 } as never,
+    }),
+  );
+  await failure("foreign/value-object-key", () =>
+    model.users.byId({ id: 1 } as never),
+  );
+  await failure("foreign/update-operation", () =>
+    model.posts.update({ views: { increment: 1 } } as never).all(),
+  );
+  await failure("foreign/operator-on-column", () =>
+    model.posts({
+      where: ((posts: { views: number }) => posts.views > 10) as never,
+    }),
+  );
+  await failure("foreign/template-on-column", () =>
+    model.users((users) => ({ label: `${users.name}!` as never })),
+  );
+  await failure("foreign/dropped-condition", () =>
+    model.posts({ where: (posts) => posts.id.is(1) && posts.title.is("x") }),
+  );
+  await failure("foreign/dropped-condition-write", () =>
+    model.posts.delete({
+      where: (posts) => posts.id.is(1) && posts.title.is("x"),
+    }),
+  );
+  await failure("foreign/dropped-condition-scope", () =>
+    model.$scope({
+      posts: (posts) => posts.authorId.is(1) && posts.views.above(0n),
+    }),
+  );
+  await failure("foreign/column-method", () =>
+    model.posts({
+      where: ((posts: { views: Record<string, Called> }) =>
+        posts.views.gt!(10)) as never,
+    }),
+  );
+  await failure("foreign/between-list", () =>
+    model.posts({
+      where: ((posts: { views: Record<string, Called> }) =>
+        posts.views.between!([1, 5])) as never,
+    }),
+  );
+  await failure("foreign/table-method", () =>
+    methods(model.posts).findMany!({ where: { id: 1 } }),
+  );
+  await failure("foreign/query-method", () =>
+    methods(model.posts((posts) => ({ id: posts.id }))).where!(() => true),
+  );
+  await failure("foreign/database-method", () => methods(model).select!());
+  await failure("foreign/returning-object", () =>
+    called(model.users.insert({ email: "a", name: "A" }).returning)({
+      id: true,
+    }),
+  );
+  await failure("foreign/write-where-object", () =>
+    called(model.users.update({ name: "A" }).where)({ id: 1 }),
+  );
+  await failure("foreign/transaction-list", () =>
+    called(model.$transaction)([]),
+  );
+  await failure("foreign/negated-condition", () =>
+    model.posts({ where: (posts) => !posts.id.is(1) as never }),
+  );
+  await failure("foreign/negated-condition-list", () =>
+    model.posts({
+      where: (posts) => [!posts.views.above(1n), posts.title.is("x")],
+    }),
+  );
+  await failure("foreign/condition-without-return", () =>
+    model.posts({
+      where: ((posts: { id: { is: Called } }) => {
+        posts.id.is(1);
+      }) as never,
+    }),
+  );
+  // A condition built and left out on purpose is no mistake.
+  compiled("foreign/condition-left-out", () =>
+    model.posts(({ id }) => ({ id }), {
+      where: (posts) => {
+        const drafts = posts.status.is("draft");
+        const mine = posts.authorId.is(1);
+
+        return mine === undefined ? drafts : mine;
+      },
+    }),
+  );
+  await failure("foreign/boolean-condition", () =>
+    model.posts({ where: (() => true) as never }),
+  );
+  await failure("foreign/order-without-direction", () =>
+    model.posts({ orderBy: (posts) => posts.id as never }),
+  );
+  await failure("foreign/order-nested-object", () =>
+    model.posts({ orderBy: { author: { name: "asc" } } as never }),
+  );
+  await failure("foreign/in-variadic", () =>
+    model.posts({
+      where: ((posts: { id: Record<string, Called> }) =>
+        posts.id.in!(1, 2)) as never,
+    }),
+  );
+  await failure("foreign/relation-key", async () => {
+    await called(model.posts.insert)({ slug: "s", title: "t", author: 1 });
+  });
+  await failure("foreign/relation-key-update", () =>
+    called(model.posts.update)({ author: 1 }, { where: { id: 1 } }),
+  );
+  await failure("foreign/connect-or-create-where", async () => {
+    await called(model.posts.insert)({
+      slug: "s",
+      title: "t",
+      author: {
+        connectOrCreate: {
+          where: { email: "a" },
+          create: { email: "a", name: "A" },
+        },
+      },
+    });
+  });
+  await failure("foreign/transaction-rollback", () =>
+    model.$transaction(async (transaction) => methods(transaction).rollback!()),
+  );
+  await failure("foreign/on-conflict-do-update", () =>
+    methods(model.users.insert({ email: "a", name: "A" })).onConflictDoUpdate!({
+      target: "email",
+      set: { name: "B" },
+    }),
+  );
+  await failure("foreign/on-conflict-callback", () =>
+    called(model.users.insert({ email: "a", name: "A" }).onConflict)(() => {}),
+  );
+  await failure("foreign/subquery-without-fields", () =>
+    model.users({
+      where: (users) =>
+        exists(
+          model.posts({
+            where: (posts) => posts.authorId.is(users.id),
+          }) as never,
+        ),
+    }),
+  );
+  await invalidSchema("column-called", () =>
+    schema({ records: table({ id: called(int)() }) }),
+  );
+  await invalidSchema("column-modifier-called", () =>
+    schema({ records: table({ id: called(int.primaryKey)() }) }),
+  );
+  await invalidSchema("column-foreign-modifier", () =>
+    schema({
+      records: table({ id: int.auto, name: methods(text).notNull!() }),
+    }),
+  );
+  await invalidSchema("table-name-argument", () =>
+    schema({
+      records: called(table)("records", { id: int.auto }),
+    } as never),
+  );
+  await invalidSchema("enum-list", () =>
+    schema({
+      records: table({ id: int.auto, kind: called(oneOf)(["a", "b"]) }),
+    }),
+  );
+  await invalidSchema("default-sql-text", () =>
+    schema({
+      records: table({
+        id: int.auto,
+        at: timestamptz.default("now()" as never),
+      }),
+    }),
   );
 
   return golden;

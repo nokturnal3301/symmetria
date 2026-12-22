@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { delimiter, join, posix, resolve } from "node:path";
 import { postgres } from "../support/postgres";
 
 const root = resolve(import.meta.dir, "../..");
@@ -61,9 +61,13 @@ try {
       archive.files.every(
         (file) =>
           file.path.startsWith("dist/") ||
-          ["package.json", "README.md", "LICENSE"].includes(file.path),
+          ["package.json", "README.md", "AGENTS.md", "LICENSE"].includes(
+            file.path,
+          ),
       ),
     );
+    // The cheat sheet for coding agents, where an agent looks for it.
+    assert(archive.files.some((file) => file.path === "AGENTS.md"));
     assert(
       !archive.files.some(
         (file) => file.path.endsWith(".ts") && !file.path.endsWith(".d.ts"),
@@ -382,6 +386,89 @@ console.log("Installed package runtime and declarations verified.");
   await run([binary, "inspect", "users", "--json"]);
   await run([join(root, "node_modules/.bin/tsc"), "--noEmit"]);
   await run([join(root, "node_modules/.bin/tsc"), "-p", "tsconfig.node.json"]);
+
+  // Declaration output. A project with `declaration: true` (project
+  // references, a database package of a monorepo) writes the types of its
+  // tables, schema, shapes and queries into `.d.ts` files, and those can only
+  // mention names the published entry exports. declarations.ts is compiled
+  // that way against the installed package, and declarations-use.ts against
+  // the emitted file, with the row types it expects.
+  for (const name of ["declarations.ts", "declarations-use.ts"]) {
+    await Bun.write(
+      join(directory, "declared", name),
+      await Bun.file(join(import.meta.dir, name)).text(),
+    );
+  }
+  await Bun.write(
+    join(directory, "tsconfig.declarations.json"),
+    JSON.stringify({
+      extends: "./tsconfig.json",
+      compilerOptions: {
+        noEmit: false,
+        declaration: true,
+        emitDeclarationOnly: true,
+        rootDir: "declared",
+        outDir: "emitted",
+      },
+      include: ["declared/declarations.ts"],
+    }),
+  );
+  await Bun.write(
+    join(directory, "tsconfig.emitted.json"),
+    JSON.stringify({
+      extends: "./tsconfig.json",
+      include: ["emitted/declarations.d.ts", "emitted/declarations-use.ts"],
+    }),
+  );
+  // Each line of compilers writes an inferred type in a way of its own, so
+  // the two steps run with the workspace's TypeScript and with every other
+  // one at hand: a 5.x or 6.x in the workspace's package store, and the
+  // compilers named in SYMMETRIA_TEST_TSC (paths of `tsc` scripts, separated
+  // like the entries of PATH). A compiler that does not answer within the
+  // time `run` allows fails the test, as an error does.
+  const compilers: string[][] = [
+    [join(root, "node_modules/.bin/tsc")],
+    ...[
+      ...new Bun.Glob(
+        "node_modules/.bun/typescript@[56].*/node_modules/typescript/bin/tsc",
+      ).scanSync({ cwd: root, absolute: true, onlyFiles: false }),
+      ...(process.env.SYMMETRIA_TEST_TSC ?? "")
+        .split(delimiter)
+        .filter((path) => path !== "")
+        .map((path) => resolve(root, path)),
+    ].map((path) => ["node", path]),
+  ];
+  const declared: string[] = [];
+
+  for (const compiler of compilers) {
+    await rm(join(directory, "emitted"), { recursive: true, force: true });
+    await run([...compiler, "-p", "tsconfig.declarations.json"]);
+    await Bun.write(
+      join(directory, "emitted/declarations-use.ts"),
+      await Bun.file(join(directory, "declared/declarations-use.ts")).text(),
+    );
+    await run([...compiler, "-p", "tsconfig.emitted.json"]);
+    declared.push((await run([...compiler, "--version"])).trim());
+  }
+
+  console.log(`Declarations emitted and used with ${declared.join(", ")}.`);
+
+  // The bundler renames a type whose name another declaration or a type
+  // parameter of any module also has (`Columns` became `Columns$1`), and the
+  // renamed name is what errors and hovers print. Give such a type a name of
+  // its own and export it under the public one.
+  const renamed = new Set<string>();
+  for (const file of new Bun.Glob("*.d.ts").scanSync(
+    join(directory, "node_modules/symmetria/dist"),
+  )) {
+    const text = await Bun.file(
+      join(directory, "node_modules/symmetria/dist", file),
+    ).text();
+    for (const match of text.matchAll(/\b[A-Za-z_]\w*\$\d+\b/g)) {
+      renamed.add(match[0]);
+    }
+  }
+  assert.deepEqual([...renamed].sort(), []);
   console.log(await run([process.execPath, "smoke.ts"]));
   console.log(await run(["node", "smoke.ts"]));
 

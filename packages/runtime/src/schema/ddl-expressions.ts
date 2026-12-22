@@ -12,6 +12,7 @@ import {
 import { expressionSqlType } from "../query/plan/metadata";
 import { canonicalType } from "../query/codecs/type-names";
 import { closedRawSql } from "../query/expressions/raw-text";
+import { readsClock } from "../query/expressions/time";
 
 /** A sql`` template with values inside its comments or quoted text must still end in plain SQL. */
 const closedRaw = (
@@ -149,6 +150,13 @@ export const ddlExpressions = (
       case "raw":
         if (node.wraps || node.readOnce) {
           return valueSQL(node.parts[1] as ValueNode);
+        }
+
+        // An index keeps what was true when a row was written.
+        if (options.index && readsClock(node)) {
+          throw new Error(
+            "symmetria: an index cannot read now() or today(): PostgreSQL requires the expressions and the condition of an index to be immutable, and the time moves; compare with the time in the query instead",
+          );
         }
 
         return closedRaw(

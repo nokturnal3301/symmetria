@@ -1,6 +1,7 @@
 /** Type-level API of queries: scopes, projections, relations, options and the query handle. */
 import type {
   COLUMN_EXPRESSION,
+  Condition,
   ExpressionValue,
   Ordering,
   Decimal,
@@ -34,6 +35,7 @@ import type {
 import type { ReusableShape } from "./projections";
 import type { PartialSearch } from "../search";
 import type { Inherited, WriteValue } from "../../schema/infer";
+import type { StringKeys } from "../../schema/graph";
 import type { shapeExpressions } from "./projections";
 
 type SchemaRows = Record<string, Record<string, unknown>>;
@@ -41,7 +43,6 @@ type SchemaRelations = Record<
   string,
   Record<string, { target: string; many?: boolean }>
 >;
-type StringKeys<Value> = keyof Value & string;
 type ScopeEntry = {
   row: Record<string, unknown>;
   table: string;
@@ -66,42 +67,78 @@ export type RootScope<Rows extends SchemaRows, RootTable extends string> = {
     root: true;
   };
 };
-/** Query columns of a row: values a read returns, computed and compared as the row's traits say. */
-export type Columns<
+/**
+ * Query columns of a row: values a read returns, computed and compared as the
+ * row's traits say. Declared as QueryColumns and exported as Columns too:
+ * the bundled declarations rename a type whose name a type parameter of any
+ * module also has, and `Columns` is such a name.
+ */
+export type QueryColumns<
   Row extends Record<string, unknown>,
   Nullable extends boolean = false,
   Alias extends string = string,
 > = {
-  readonly [ColumnName in StringKeys<Row>]: QueryColumn<
+  readonly [ColumnName in StringKeys<Row>]: SourceColumn<
     Row[ColumnName] | (Nullable extends true ? null : never),
     ColumnName,
-    RowColumnTraits<Row, ColumnName>
-  > & {
-    readonly [COLUMN_ORIGIN]: {
-      readonly alias: Alias;
-      readonly name: ColumnName;
-    };
-    // The ordering of a column remembers it: a unique index on a descending
-    // column is a key of the table all the same.
-    readonly ascending: Ordering<ColumnName>;
-    readonly descending: Ordering<ColumnName>;
-    readonly asc: Ordering<ColumnName>;
-    readonly desc: Ordering<ColumnName>;
-  };
+    RowColumnTraits<Row, ColumnName>,
+    Alias
+  >;
 };
+/**
+ * A column of a query's source: a query column that knows the table (or
+ * alias) it belongs to. An interface, so that TypeScript writes it by name in
+ * errors and in the declarations of an exported shape or query, where the
+ * same column as an anonymous type cannot be written at all.
+ */
+export interface SourceColumn<
+  Value,
+  Name extends string,
+  Traits,
+  Alias extends string,
+> extends QueryColumn<Value, Name, Traits> {
+  readonly [COLUMN_ORIGIN]: {
+    readonly alias: Alias;
+    readonly name: Name;
+  };
+  // The ordering of a column remembers it: a unique index on a descending
+  // column is a key of the table all the same.
+  /**
+   * Sorts by the column, smallest first (`ASC`); `.nullsFirst` or `.nullsLast`
+   * after it places the NULLs. Not `asc(column)`.
+   *
+   * @example
+   * db.posts({ orderBy: ({ title }) => title.ascending }); // => ORDER BY "posts"."title" ASC
+   */
+  readonly ascending: Ordering<Name>;
+  /**
+   * Sorts by the column, largest first (`DESC`); `.nullsLast` after it keeps
+   * the NULLs at the end. Not `desc(column)`.
+   *
+   * @example
+   * db.posts({ orderBy: ({ price }) => price.descending.nullsLast }); // => "price" DESC NULLS LAST
+   */
+  readonly descending: Ordering<Name>;
+  /** Short for `ascending`. */
+  readonly asc: Ordering<Name>;
+  /** Short for `descending`. */
+  readonly desc: Ordering<Name>;
+}
+export type { QueryColumns as Columns };
 export const RELATION_SOURCE = Symbol("symmetria.query.relation");
 declare const FOREIGN_KEY_SOURCE: unique symbol;
-type ForeignKeyReference<
+/** What a foreign-key column adds to its query column: the relation it stands for, as a JOIN takes it. */
+export interface ForeignKeyReference<
   Target extends string = string,
   Alias extends string = string,
   Nullable extends boolean = boolean,
-> = SelectedColumn & {
+> extends SelectedColumn {
   readonly [FOREIGN_KEY_SOURCE]: {
     readonly target: Target;
     readonly alias: Alias;
     readonly nullable: Nullable;
   };
-};
+}
 export type JoinReference<
   Target extends string = string,
   Alias extends string = string,
@@ -109,11 +146,18 @@ export type JoinReference<
 > =
   | RelationReference<Target, Alias, Nullable>
   | ForeignKeyReference<Target, Alias, Nullable>;
-export type RelationReference<
+/**
+ * What a relation adds to its columns: the JOIN it stands for. An interface,
+ * as `ForeignKeyReference` is: TypeScript writes an interface by its name
+ * and never member by member. Written out, `owner` leads into the plan's own
+ * types, which refer to each other without end; TypeScript 7 did not return
+ * from an exported value whose declaration reached them.
+ */
+export interface RelationReference<
   Target extends string = string,
   Alias extends string = string,
   Nullable extends boolean = boolean,
-> = {
+> {
   readonly [RELATION_SOURCE]: {
     readonly target: Target;
     readonly alias: Alias;
@@ -123,7 +167,7 @@ export type RelationReference<
     readonly nullable: Nullable;
     readonly explicitAlias?: boolean;
   };
-};
+}
 type SmartNullable<Entry, Relation> = Entry extends { optionalSource: true }
   ? true
   : Relation extends { origin: `forward:${string}`; nullable: false }
@@ -157,6 +201,18 @@ type RelationQuery<
   Path extends string,
   Paginated extends boolean = false,
 > = {
+  /**
+   * A relation called like a table. With a shape it is a nested list (an
+   * object or `null` for a to-one relation), read in the same statement; with
+   * options alone it is the relation filtered, sorted or limited, to call
+   * again or to count. A limit applies per parent row. Not `include`.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({
+   *   name,
+   *   latest: posts(({ title }) => ({ title }), { orderBy: { id: "desc" }, limit: 3 }),
+   * }));
+   */
   <
     const Options extends QueryOptions<
       RelatedColumns<Rows, Relations, Target>,
@@ -190,21 +246,26 @@ type RelationQuery<
       Many,
       FilteredPath<Options, Path>
     >;
-  <Shape extends Record<string, unknown>>(
-    shape: ReusableShape<Target, Shape>,
-    options?: QueryOptions<
-      RelatedColumns<Rows, Relations, Target>,
-      ShapeTools<Rows, Relations>,
-      SelectedFields<ShapeSelection<Shape>>
-    >,
-  ): QueryColumn<
+  // A reusable shape; see AfterShape for why it is written over `Source`.
+  <Source>(
+    shape: Source & ShapeOfTable<Source, Target>,
+    ...options: AfterShape<
+      Source,
+      [
+        options?: QueryOptions<
+          RelatedColumns<Rows, Relations, Target>,
+          ShapeTools<Rows, Relations>,
+          SelectedFields<ShapeSelection<ReusableFields<Source, Target>>>
+        >,
+      ]
+    >
+  ): NestedColumn<
     Many extends true
-      ? ProjectionRow<ShapeSelection<Shape>>[]
-      : ProjectionRow<ShapeSelection<Shape>> | null,
+      ? ProjectionRow<ShapeSelection<ReusableFields<Source, Target>>>[]
+      : ProjectionRow<ShapeSelection<ReusableFields<Source, Target>>> | null,
     Alias,
-    ProjectionTraits<ShapeSelection<Shape>>
-  > &
-    NestedResult;
+    ProjectionTraits<ShapeSelection<ReusableFields<Source, Target>>>
+  >;
   <
     const Shape extends Record<string, unknown>,
     const Options extends QueryOptions<
@@ -214,11 +275,13 @@ type RelationQuery<
     > = {},
   >(
     shape: (
-      columns: RelatedColumns<Rows, Relations, Target>,
-      tools: ProjectionTools<
-        Rows,
-        Relations,
-        RelatedColumns<Rows, Relations, Target>
+      columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+      tools: NoInfer<
+        ProjectionTools<
+          Rows,
+          Relations,
+          RelatedColumns<Rows, Relations, Target>
+        >
       >,
     ) => Shape & ValidShape<Shape>,
     options?: QueryOptions<
@@ -242,67 +305,142 @@ type RelationQuery<
             ? true
             : false
       >
-    : QueryColumn<
+    : NestedColumn<
         Many extends true
           ? ProjectionRow<ShapeSelection<Shape>>[]
           : ProjectionRow<ShapeSelection<Shape>> | null,
         Alias,
         ProjectionTraits<ShapeSelection<Shape>>
-      > &
-        NestedResult;
+      >;
+  /**
+   * How many related rows each parent has, as a field of its row (0 for
+   * none); the parent rows are not multiplied. It is a call, not `_count`.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({ name, written: posts.count() }));
+   */
   readonly count: () => QueryColumn<number, "count">;
+  /**
+   * The sum over the related rows as decimal text, `null` for none: a
+   * property per numeric column, or a callback for an expression.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({ name, views: posts.sum.views }));
+   */
   readonly sum: (<
     Expression extends SelectedColumn<number | bigint | Decimal | null>,
   >(
     selector: (
-      columns: RelatedColumns<Rows, Relations, Target>,
+      columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
     ) => Expression & Summable<Expression>,
   ) => QueryColumn<Decimal | null, "sum">) &
     AggregateFields<Rows[Target], "sum">;
+  /**
+   * The average over the related rows as decimal text, `null` for none: a
+   * property per numeric column, or a callback for an expression.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({ name, typical: posts.average.views }));
+   */
   readonly average: (<
     Expression extends SelectedColumn<number | bigint | Decimal | null>,
   >(
     selector: (
-      columns: RelatedColumns<Rows, Relations, Target>,
+      columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
     ) => Expression & Summable<Expression>,
   ) => QueryColumn<Decimal | null, "average">) &
     AggregateFields<Rows[Target], "average">;
+  /**
+   * The smallest value among the related rows, in the column's own type,
+   * `null` for none: a property per column, or a callback.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({ name, first: posts.minimum.createdAt }));
+   */
   readonly minimum: (<Expression extends SelectedColumn>(
-    selector: (columns: RelatedColumns<Rows, Relations, Target>) => Expression,
+    selector: (
+      columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+    ) => Expression,
   ) => QueryColumn<
     ExpressionValue<Expression> | null,
     "minimum",
     TraitsOf<Expression>
   >) &
     AggregateFields<Rows[Target], "minimum">;
+  /**
+   * The largest value among the related rows, in the column's own type,
+   * `null` for none: a property per column, or a callback.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({ name, latest: posts.maximum.createdAt }));
+   */
   readonly maximum: (<Expression extends SelectedColumn>(
-    selector: (columns: RelatedColumns<Rows, Relations, Target>) => Expression,
+    selector: (
+      columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+    ) => Expression,
   ) => QueryColumn<
     ExpressionValue<Expression> | null,
     "maximum",
     TraitsOf<Expression>
   >) &
     AggregateFields<Rows[Target], "maximum">;
+  /**
+   * Whether the parent has a related row, as a boolean field. To filter by
+   * it, use `some()` in `where`.
+   *
+   * @example
+   * db.users(({ name, posts }) => ({ name, hasPosts: posts.exists() }));
+   */
   readonly exists: () => QueryColumn<boolean, "exists">;
-} & (Paginated extends true
-  ? {}
-  : {
-      readonly some: (
-        predicate?: (
-          columns: RelatedColumns<Rows, Relations, Target>,
-        ) => Predicate | PredicateList,
-      ) => Predicate;
-      readonly none: (
-        predicate?: (
-          columns: RelatedColumns<Rows, Relations, Target>,
-        ) => Predicate | PredicateList,
-      ) => Predicate;
-      readonly every: (
-        predicate: (
-          columns: RelatedColumns<Rows, Relations, Target>,
-        ) => Predicate | PredicateList,
-      ) => Predicate;
-    });
+} & NamedRelation<
+  NestedColumn<
+    Many extends true
+      ? ProjectionRow<QueryColumns<Rows[Target]>>[]
+      : ProjectionRow<QueryColumns<Rows[Target]>> | null,
+    Alias,
+    ProjectionTraits<QueryColumns<Rows[Target]>>
+  >
+> &
+  (Paginated extends true
+    ? {}
+    : {
+        /**
+         * Parents with at least one related row that matches (`EXISTS`); without
+         * a condition, with any related row. Not `{ posts: { some: {} } }`.
+         *
+         * @example
+         * db.users({ where: ({ posts }) => posts.some(({ views }) => views.above(0)) });
+         */
+        readonly some: (
+          predicate?: (
+            columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+          ) => Condition | PredicateList,
+        ) => Predicate;
+        /**
+         * Parents with no related row that matches (`NOT EXISTS`); without a
+         * condition, with no related row at all.
+         *
+         * @example
+         * db.users({ where: ({ posts }) => posts.none(({ state }) => state.is("draft")) });
+         */
+        readonly none: (
+          predicate?: (
+            columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+          ) => Condition | PredicateList,
+        ) => Predicate;
+        /**
+         * Parents whose related rows all match; a parent without related rows
+         * qualifies too.
+         *
+         * @example
+         * db.users({ where: ({ posts }) => posts.every(({ state }) => state.is("published")) });
+         */
+        readonly every: (
+          predicate: (
+            columns: NoInfer<RelatedColumns<Rows, Relations, Target>>,
+          ) => Condition | PredicateList,
+        ) => Predicate;
+      });
 type RelationMethods =
   | "as"
   | "count"
@@ -326,7 +464,7 @@ type RelationPath<
   ? {}
   : [Path] extends [never]
     ? {}
-    : Omit<Columns<Rows[Target], Nullable, Path>, RelationMethods> &
+    : Omit<QueryColumns<Rows[Target], Nullable, Path>, RelationMethods> &
         RelationFields<
           Rows,
           Relations,
@@ -346,6 +484,13 @@ type RelationExpressions<
 > = RelationReference<Target, Alias, Nullable> &
   RelationQuery<Rows, Relations, Target, Alias, Many, Path> &
   RelationPath<Rows, Relations, Target, Nullable, Many, Path> & {
+    /**
+     * The relation under a name of its own, for a JOIN that must be told from
+     * another JOIN of the same table.
+     *
+     * @example
+     * db.posts(({ title, editor }, { leftJoin }) => ({ title, reviewer: leftJoin(editor.as("reviewer")).name }));
+     */
     readonly as: <const Name extends string>(
       name: Name,
     ) => RelationExpressions<
@@ -395,19 +540,40 @@ type RelationFields<
     Relations[TableName][Name] extends { many: true } ? true : false,
     `${Path}.${Name}`
   >;
-};
-type RelatedColumns<
+} & WholeSource<
+    Exclude<keyof Relations[TableName], keyof Rows[TableName] | Excluded> &
+      string
+  >;
+declare const WHOLE_SOURCE: unique symbol;
+/**
+ * The mark of a source that has relations. A relation is a field when it is
+ * named (`{ title, author }`), and a projection that returns its source or
+ * spreads it would promise every relation, while JavaScript copies only the
+ * columns. The mark is copied with them and is no field, so such a
+ * projection is refused, with the way to spread the columns.
+ */
+type WholeSource<RelationNames> = [RelationNames] extends [never]
+  ? {}
+  : { readonly [WHOLE_SOURCE]: SourceRelations };
+/** What the mark holds: an object type, so the refusal keeps its sentence. */
+interface SourceRelations {
+  readonly relations: true;
+}
+/** Why a projection that holds the mark of its source is refused. */
+type WholeSourceRefused =
+  "a source is not returned or spread whole: spread its columns with the row tool, as in (post, { row }) => ({ ...row })";
+export type RelatedColumns<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
   TableName extends string,
-> = Columns<Rows[TableName]> &
+> = QueryColumns<Rows[TableName]> &
   RelationFields<Rows, Relations, TableName, false, TableName>;
 export type CallbackScope<
   Scope extends QueryScope,
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
 > = {
-  readonly [AliasName in keyof Scope]: Columns<
+  readonly [AliasName in keyof Scope]: QueryColumns<
     Scope[AliasName]["row"],
     Scope[AliasName]["nullable"],
     AliasName & string
@@ -435,8 +601,23 @@ declare const QUERY_TRAITS: unique symbol;
 type NestedQuery = QueryReference & {
   readonly [QUERY_RESULT]: Record<string, unknown>;
 };
+declare const RELATION_ROW: unique symbol;
+/**
+ * A relation as a projection field: returned by its name, it selects the
+ * related row's own columns, as `relation((row) => row)` does. `Related` is
+ * the field that call returns: an object or `null` for a to-one relation, a
+ * list for a to-many one. (No type parameter is called `Column`: the bundled
+ * declarations would rename the `Column` interface to make room for it.)
+ */
+export interface NamedRelation<Related> {
+  readonly [RELATION_ROW]: Related;
+}
 export type ProjectionObject = {
-  readonly [name: string]: SelectedColumn | ProjectionObject | NestedQuery;
+  readonly [name: string]:
+    | SelectedColumn
+    | ProjectionObject
+    | NestedQuery
+    | NamedRelation<SelectedColumn>;
 };
 export type Projection = ColumnSelection | ProjectionObject;
 /**
@@ -448,11 +629,13 @@ type FieldTraits<Field> = Field extends SelectedColumn
   ? TraitsOf<Field>
   : Field extends { readonly [QUERY_TRAITS]: infer Traits }
     ? Traits
-    : Field extends ProjectionObject
-      ? string extends keyof Field
-        ? {}
-        : ProjectionTraits<Field>
-      : {};
+    : Field extends NamedRelation<infer Related>
+      ? TraitsOf<Related>
+      : Field extends ProjectionObject
+        ? string extends keyof Field
+          ? {}
+          : ProjectionTraits<Field>
+        : {};
 /**
  * The traits of a projection's fields that have any, so a derived table or CTE
  * built from it computes and compares its columns like their sources.
@@ -495,26 +678,101 @@ export type ProjectionRow<Selection extends Projection> =
           ? ExpressionValue<Selection[Name]>
           : Selection[Name] extends NestedQuery
             ? Selection[Name][typeof QUERY_RESULT][]
-            : Selection[Name] extends ProjectionObject
-              ? ProjectionRow<Selection[Name]>
-              : never;
+            : Selection[Name] extends NamedRelation<infer Related>
+              ? ExpressionValue<Related>
+              : Selection[Name] extends ProjectionObject
+                ? ProjectionRow<Selection[Name]>
+                : never;
       };
 /**
  * Predicates combined with AND. Falsy entries (`undefined`, `null`, `false`,
  * `""`, `0`, such as `q && …` with an empty `q`) are skipped, so optional
  * filters need no branching.
  */
-export type PredicateList = readonly (Predicate | SkippedPredicate)[];
+export type PredicateList = readonly (Condition | SkippedPredicate)[];
 /** Query options as values; `QueryOptions` also takes a callback for each. */
 export type ShapeControls = {
-  readonly where?: Predicate | PredicateList;
+  /**
+   * Which rows: a callback that returns a condition or a list of conditions
+   * (all must hold), or an object of equalities. Not `{ views: { gt: 10 } }`.
+   * Conditions are not joined with `&&` or `||`, which are JavaScript's:
+   * return a list, or use `and()` and `or()`.
+   *
+   * @example
+   * db.posts({ where: ({ state, views }) => [state.is("published"), views.above(10)] });
+   * db.posts({ where: { state: "draft", editorId: null } }); // => "state" = $1 AND "posts"."editor_id" IS NULL
+   */
+  readonly where?: Condition | PredicateList;
+  /**
+   * The order of the rows: a callback that returns `column.ascending` or
+   * `.descending` (one or a list), or an object of directions over columns
+   * and selected fields. Not `{ author: { name: "asc" } }`.
+   *
+   * @example
+   * db.posts({ orderBy: ({ author, id }) => [author.name.ascending, id.descending] });
+   * db.users(({ name, posts }) => ({ name, written: posts.count() }), { orderBy: { written: "desc" } });
+   */
   readonly orderBy?: Ordering | readonly [Ordering, ...Ordering[]];
+  /**
+   * At most this many rows (`LIMIT`); on a relation, per parent row. Not
+   * `take`. Without `orderBy` the rows are any rows.
+   *
+   * @example
+   * db.posts({ orderBy: { id: "desc" }, limit: 20 }); // => ORDER BY "posts"."id" DESC LIMIT 20
+   */
   readonly limit?: number | Parameter<number>;
+  /**
+   * Skips this many rows (`OFFSET`). Not `skip`. `page()` reads deep pages
+   * without slowing down.
+   *
+   * @example
+   * db.posts({ orderBy: { id: "asc" }, limit: 20, offset: 40 }); // => LIMIT 20 OFFSET 40
+   */
   readonly offset?: number | Parameter<number>;
+  /**
+   * `GROUP BY`: every plain column selected beside an aggregate. A query
+   * that leaves one out is refused when it is compiled.
+   *
+   * @example
+   * db.posts(({ state }, { count }) => ({ state, total: count() }), {
+   *   groupBy: ({ state }) => [state],
+   * }); // => GROUP BY "posts"."state"
+   */
   readonly groupBy?: ColumnSelection;
-  readonly having?: Predicate | PredicateList;
+  /**
+   * A condition on the groups, after aggregation (`HAVING`). Its tools hold
+   * `selected`, the fields the projection returned.
+   *
+   * @example
+   * db.posts(({ state }, { count }) => ({ state, total: count() }), {
+   *   groupBy: ({ state }) => [state],
+   *   having: (_, { selected }) => selected.total.above(1),
+   * }); // => HAVING COUNT(*) > $1
+   */
+  readonly having?: Condition | PredicateList;
+  /**
+   * `SELECT DISTINCT`: each combination of the selected fields once.
+   *
+   * @example
+   * db.posts(({ state }) => ({ state }), { distinct: true });
+   */
   readonly distinct?: boolean;
+  /**
+   * Locks the rows it reads until the transaction ends (`FOR UPDATE`):
+   * `true`, or `{ skipLocked, noWait, of }`. Read with `tx` inside
+   * `$transaction`.
+   *
+   * @example
+   * db.posts({ orderBy: { id: "asc" }, limit: 1, forUpdate: { skipLocked: true } }); // => FOR UPDATE SKIP LOCKED
+   */
   readonly forUpdate?: boolean | RowLockOptions;
+  /**
+   * `FOR SHARE`: others can read the rows but not change them until the
+   * transaction ends. Takes what `forUpdate` takes.
+   *
+   * @example
+   * db.posts({ where: { id: 1 }, forShare: true }); // => FOR SHARE
+   */
   readonly forShare?: boolean | RowLockOptions;
 };
 /**
@@ -528,11 +786,14 @@ export type QueryOptions<Columns, Tools, Selected = {}> = {
     | OptionValue<Name, Columns>
     | (Name extends "orderBy" | "groupBy" | "having"
         ? (
-            columns: Columns,
-            tools: Tools & { readonly selected: Selected },
-            selected: Selected,
+            columns: NoInfer<Columns>,
+            tools: NoInfer<Tools & { readonly selected: Selected }>,
+            selected: NoInfer<Selected>,
           ) => OptionValue<Name, Columns>
-        : (columns: Columns, tools: Tools) => OptionValue<Name, Columns>);
+        : (
+            columns: NoInfer<Columns>,
+            tools: NoInfer<Tools>,
+          ) => OptionValue<Name, Columns>);
 };
 /** What an option accepts: `where` and `orderBy` also take an object keyed by field. */
 type OptionValue<Name extends keyof ShapeControls, Columns> =
@@ -586,12 +847,23 @@ type ProjectionTools<
   Relations extends SchemaRelations,
   Source,
 > = ShapeTools<Rows, Relations> & {
-  /** Every column of the source, for `{ ...row, extra }`. */
+  /**
+   * Every column of the source, for `{ ...row, extra }`.
+   *
+   * @example
+   * db.posts(({ author }, { row }) => ({ ...row, author: author.name }));
+   */
   readonly row: RowColumns<Source>;
 };
 declare const NESTED_RESULT: unique symbol;
 /** Marks a relation selected with a shape: rows or an object, not a value to sort or group by. */
-type NestedResult = { readonly [NESTED_RESULT]: true };
+export interface NestedResult {
+  readonly [NESTED_RESULT]: true;
+}
+/** A relation selected with a shape, as a field: its rows (or its one object) as JSON. */
+export interface NestedColumn<Value, Name extends string, Traits>
+  extends QueryColumn<Value, Name, Traits>,
+    NestedResult {}
 /** The scalar fields of a projection, as its option callbacks receive them. */
 export type SelectedFields<Selection> = Selection extends ProjectionObject
   ? {
@@ -602,16 +874,61 @@ export type SelectedFields<Selection> = Selection extends ProjectionObject
         : never]: Selection[Name];
     }
   : {};
+/**
+ * The signature of a query that takes a reusable shape is written over the
+ * type of its first argument, with these three helpers. When that argument is
+ * not a reusable shape, the signature asks for more arguments than any call
+ * has, so it does not fit by their number. TypeScript 5 and 6 then leave it
+ * out of the signatures a failed call is compared with, and a mistake in the
+ * options of a callback query is reported on the option itself, not as "no
+ * overload matches this call" on the table's name.
+ */
+type AfterShape<Source, Rest extends readonly unknown[]> = [Source] extends [
+  ReusableShape<string, unknown>,
+]
+  ? Rest
+  : [never, never, never];
+/** A reusable shape fits the table it was made for; the error names both tables. */
+type ShapeOfTable<Source, TableName extends string> = [Source] extends [
+  ReusableShape<string, unknown>,
+]
+  ? ReusableShape<TableName, unknown>
+  : unknown;
+/** The fields of a reusable shape of the table. */
+type ReusableFields<Source, TableName extends string> = [Source] extends [
+  ReusableShape<TableName, infer Shape extends Record<string, unknown>>,
+]
+  ? Shape
+  : never;
 type ValidQueryOptions<Options> = {
   [Name in Exclude<keyof Options, keyof QueryOptions<never, never>>]: never;
 };
 /** A projection holds fields only; controls belong to the options object. */
 type ValidShape<Shape> = {
-  [Name in keyof Shape]: Name extends `$${string}`
-    ? never
-    : ProjectionObject[string];
+  [Name in keyof Shape]: Name extends typeof WHOLE_SOURCE
+    ? WholeSourceRefused
+    : Name extends `$${string}`
+      ? never
+      : ValidField<Shape[Name]>;
 };
-/** The row type of a reusable shape, a built query or a prepared query result. */
+/**
+ * What a field may be. A function left uncalled (`comments.count`, a tool
+ * such as `count`, a column's method) is refused in a sentence on that
+ * field; a relation and a query are callable and are fields.
+ */
+type ValidField<Field> = Field extends (...parameters: never[]) => unknown
+  ? Field extends ProjectionObject[string]
+    ? ProjectionObject[string]
+    : "a function is not a field: call it, as in comments.count()"
+  : ProjectionObject[string];
+/**
+ * The row type of a reusable shape, a built query or a prepared query result.
+ *
+ * @example
+ * import type { InferShape } from "symmetria";
+ * const card = db.users.shape(({ id, name }) => ({ id, name }));
+ * type Card = InferShape<typeof card>; // { id: number; name: string }
+ */
 export type InferShape<Source> =
   Source extends ReusableShape<string, infer Selection>
     ? ProjectionRow<ShapeSelection<Selection>>
@@ -620,22 +937,88 @@ export type InferShape<Source> =
         ? Row
         : Result
       : never;
+/** A table's or a query's projection callback, `(source, tools) => fields`, read from its call signature. */
+type ShapeCallback<Source> = Source extends (
+  shape: infer Shape,
+  options?: never,
+) => unknown
+  ? Extract<Shape, (...parameters: never[]) => unknown>
+  : never;
+/**
+ * What a query callback of a table receives first: its columns and relations.
+ * Names the parameter of a helper that builds fields or conditions:
+ * `const isRecent = (post: InferSource<typeof db.posts>) => post.createdAt.above(since)`.
+ *
+ * @example
+ * import type { InferSource } from "symmetria";
+ * const isPopular = (post: InferSource<typeof db.posts>) => post.views.above(1000n);
+ * db.posts({ where: isPopular });
+ */
+export type InferSource<Source> =
+  ShapeCallback<Source> extends (
+    source: infer Columns,
+    ...rest: never[]
+  ) => unknown
+    ? Columns
+    : never;
+/**
+ * The options a table's query takes (`where`, `orderBy`, `limit`, …):
+ * `const page: InferOptions<typeof db.posts> = { orderBy: { id: "desc" }, limit: 20 }`.
+ *
+ * @example
+ * import type { InferOptions } from "symmetria";
+ * const newest: InferOptions<typeof db.posts> = { orderBy: { id: "desc" }, limit: 20 };
+ * db.posts(({ title }) => ({ title }), newest);
+ */
+export type InferOptions<Source> = Source extends (
+  shape: never,
+  options?: infer Options,
+) => unknown
+  ? NonNullable<Options>
+  : never;
 
 type ShapeSelection<Shape> = {
-  [Name in keyof Shape as Name extends `$${string}` ? never : Name]: Extract<
-    Shape[Name],
-    ProjectionObject[string]
-  >;
+  [Name in keyof Shape as Name extends `$${string}`
+    ? never
+    : Name]: SelectedField<Shape[Name]>;
 };
+/**
+ * A field as a query holds it. A relation returned by its name becomes the
+ * nested result its row shape returns, so a query or a reusable shape that
+ * holds one is written by that result's name, not by the relation's whole
+ * type, in an error and in a declaration file.
+ */
+type SelectedField<Field> =
+  Field extends NamedRelation<infer Related extends SelectedColumn>
+    ? Related
+    : Extract<Field, ProjectionObject[string]>;
 type ShapeJoin<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
   Nullable extends boolean,
 > = {
+  /**
+   * A JOIN of a relation or of a foreign-key column, inside this query; it
+   * returns the joined columns. `innerJoin` keeps the rows that have a match,
+   * `leftJoin` keeps every row and makes the joined columns nullable.
+   *
+   * @example
+   * db.posts(({ title, editor }, { innerJoin }) => ({ title, editor: innerJoin(editor).name }));
+   */
   <Target extends keyof Rows & string, Alias extends string>(
     relation: JoinReference<Target, Alias>,
-  ): Columns<Rows[Target], Nullable, Alias> &
+  ): QueryColumns<Rows[Target], Nullable, Alias> &
     RelationFields<Rows, Relations, Target, Nullable, Alias>;
+  /**
+   * A JOIN of a table, an alias, a CTE or a derived table, with its ON
+   * condition.
+   *
+   * @example
+   * db.posts(({ id, title, authorId }, { leftJoin }) => {
+   *   const earlier = leftJoin(db.posts, (other) => [other.authorId.is(authorId), other.id.below(id)]);
+   *   return { title, earlierId: earlier.id };
+   * });
+   */
   <
     Row extends Record<string, unknown>,
     Alias extends string,
@@ -644,29 +1027,48 @@ type ShapeJoin<
     source: TableSource<Row, Alias, TableName>,
     /** Required for a new JOIN; omitted to refer to an existing JOIN with the same explicit alias. */
     condition?: (
-      columns: Columns<Row, false, Alias>,
-    ) => Predicate | PredicateList,
-  ): Columns<Row, Nullable, Alias> &
+      columns: QueryColumns<Row, false, Alias>,
+    ) => Condition | PredicateList,
+  ): QueryColumns<Row, Nullable, Alias> &
     RelationFields<Rows, Relations, TableName, Nullable, Alias>;
 };
 export type ShapeJoins<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
 > = {
+  /**
+   * The JOIN the relation calls for: INNER for a required key, LEFT for an
+   * optional one or a to-many relation. Returns the joined columns.
+   *
+   * @example
+   * db.posts(({ title, author }, { join }) => ({ title, name: join(author).name }));
+   */
   readonly join: <
     Target extends keyof Rows & string,
     Alias extends string,
     Nullable extends boolean,
   >(
     relation: JoinReference<Target, Alias, Nullable>,
-  ) => Columns<Rows[Target], Nullable, Alias> &
+  ) => QueryColumns<Rows[Target], Nullable, Alias> &
     RelationFields<Rows, Relations, Target, Nullable, Alias>;
+  /** INNER JOIN inside this query: rows without a match are left out. */
   readonly innerJoin: ShapeJoin<Rows, Relations, false>;
+  /**
+   * LEFT JOIN inside this query: every row stays, the joined columns are nullable.
+   */
   readonly leftJoin: ShapeJoin<Rows, Relations, true>;
+  /** CROSS JOIN: every row with every row of the source, without ON. */
   readonly crossJoin: {
+    /**
+     * Every row with every row of the source, without ON: a table, an alias,
+     * a CTE or a derived table, or a relation for its table.
+     *
+     * @example
+     * db.users(({ name }, { crossJoin }) => ({ name, label: crossJoin(db.tags).label }));
+     */
     <Target extends keyof Rows & string, Alias extends string>(
       source: JoinReference<Target, Alias>,
-    ): Columns<Rows[Target], false, Alias> &
+    ): QueryColumns<Rows[Target], false, Alias> &
       RelationFields<Rows, Relations, Target, false, Alias>;
     <
       Row extends Record<string, unknown>,
@@ -674,7 +1076,7 @@ export type ShapeJoins<
       TableName extends string,
     >(
       source: TableSource<Row, Alias, TableName>,
-    ): Columns<Row, false, Alias> &
+    ): QueryColumns<Row, false, Alias> &
       RelationFields<Rows, Relations, TableName, false, Alias>;
   };
 };
@@ -683,7 +1085,12 @@ export type ShapeTools<
   Relations extends SchemaRelations,
 > = ShapeJoins<Rows, Relations> &
   typeof shapeExpressions & {
-    /** Adds `IS NOT NULL` (for JSON, not JSON null either) and returns the column typed non-null. */
+    /**
+     * Adds `IS NOT NULL` (for JSON, not JSON null either) and returns the column typed non-null.
+     *
+     * @example
+     * db.posts(({ editorId }, { whereNotNull }) => ({ editorId: whereNotNull(editorId) }));
+     */
     readonly whereNotNull: <Expression extends SelectedColumn>(
       column: Expression,
     ) => QueryColumn<
@@ -711,7 +1118,11 @@ type RootColumns<
   Relations extends SchemaRelations,
 > = {
   [Alias in keyof Scope]: Scope[Alias] extends { root: true }
-    ? Columns<Scope[Alias]["row"], Scope[Alias]["nullable"], Alias & string> &
+    ? QueryColumns<
+        Scope[Alias]["row"],
+        Scope[Alias]["nullable"],
+        Alias & string
+      > &
         RelationFields<
           Rows,
           Relations,
@@ -725,36 +1136,106 @@ type RootColumns<
 type Terminals<Selection extends Projection> = Preparable<
   ProjectionRow<Selection>[]
 > & {
+  /**
+   * The query compiled once, to run many times. For values that change
+   * between runs use the `prepare()` function, which takes parameters.
+   *
+   * @example
+   * const drafts = db.posts({ where: { state: "draft" } }).prepare();
+   * await drafts();
+   */
   readonly prepare: () => PreparedQuery<ProjectionRow<Selection>[]>;
+  /**
+   * The statement and its parameters, without running it; needs no
+   * connection.
+   *
+   * @example
+   * const { sql, parameters } = db.posts({ where: { state: "draft" } }).toSQL();
+   */
   readonly toSQL: () => CompiledQuery;
+  /**
+   * Runs the query; `await query` does the same.
+   *
+   * @example
+   * const rows = await db.posts({ orderBy: { id: "asc" }, limit: 10 }).execute();
+   */
   readonly execute: () => Promise<ProjectionRow<Selection>[]>;
   /** Queries are thenable: `await query` executes it like `execute()`. */
   readonly then: Awaitable<ProjectionRow<Selection>[]>["then"];
   readonly catch: Awaitable<ProjectionRow<Selection>[]>["catch"];
   readonly finally: Awaitable<ProjectionRow<Selection>[]>["finally"];
   readonly [Symbol.toStringTag]: string;
+  /**
+   * The query's `{ sql, parameters, compileMs }`; with `execute` or `explain`
+   * it also runs it or asks PostgreSQL for its plan. In a terminal, without
+   * options, it opens a browser of them.
+   *
+   * @example
+   * const report = await db.posts({ limit: 5 }).inspect({ interactive: false, explain: true });
+   */
   readonly inspect: (
     options?: InspectQueryOptions,
   ) => Promise<QueryInspection<ProjectionRow<Selection>>>;
+  /**
+   * The first row, or `null`; reads one row. Sort the query, or which row is
+   * first is not defined.
+   *
+   * @example
+   * const newest = await db.posts({ orderBy: { id: "desc" } }).first();
+   */
   readonly first: () => Promise<ProjectionRow<Selection> | null>;
+  /**
+   * Exactly one row: rejects with `NotFoundError` for none and with
+   * `TooManyRowsError` for more than one.
+   *
+   * @example
+   * const { title } = await db.posts.byId(1)(({ title }) => ({ title })).one();
+   */
   readonly one: () => Promise<ProjectionRow<Selection>>;
+  /**
+   * One row or `null`; rejects with `TooManyRowsError` for more than one.
+   *
+   * @example
+   * const user = await db.users({ where: ({ email }) => email.toLowerCase().is("ada@x.io") }).maybeOne();
+   */
   readonly maybeOne: () => Promise<ProjectionRow<Selection> | null>;
   /**
    * `SELECT COUNT(*)` with the same filters; LIMIT, OFFSET, GROUP BY and
    * DISTINCT count result rows. With `forUpdate`/`forShare` it locks the rows
    * it counts (with `skipLocked`, it counts the rows it could lock).
+   *
+   * @example
+   * const published = await db.posts(({ id }) => ({ id }), { where: { state: "published" } }).count();
    */
   readonly count: () => Promise<number>;
   /**
    * `SELECT 1 … LIMIT 1`: whether at least one row matches. With
    * `forUpdate`/`forShare` it locks every row the query selects.
+   *
+   * @example
+   * const any = await db.posts(({ id }) => ({ id }), { where: { state: "draft" } }).exists();
    */
   readonly exists: () => Promise<boolean>;
-  /** One keyset page; `after` moves forward, `before` backward (never both). */
+  /**
+   * One keyset page; `after` moves forward, `before` backward (never both).
+   *
+   * The `orderBy` must end in a unique key. Not `skip` and `cursor`.
+   *
+   * @example
+   * const list = db.posts(({ id, title }) => ({ id, title }), { orderBy: ({ id }) => id.descending });
+   * const page = await list.page({ size: 20 }); // { items, nextCursor, previousCursor }
+   * if (page.nextCursor) await list.page({ size: 20, after: page.nextCursor });
+   */
   readonly page: (
     options: PageOptions<ProjectionRow<Selection>>,
   ) => Promise<Page<ProjectionRow<Selection>>>;
-  /** Iterate keyset pages: `for await (const page of query.pages({ size: 100 }))`. */
+  /**
+   * Iterate keyset pages: `for await (const page of query.pages({ size: 100 }))`.
+   *
+   * @example
+   * const list = db.posts(({ id, title }) => ({ id, title }), { orderBy: ({ id }) => id.ascending });
+   * for await (const page of list.pages({ size: 500 })) void page.items;
+   */
   readonly pages: (options: {
     size: number;
     after?: PageCursor<ProjectionRow<Selection>> | null | undefined;
@@ -762,6 +1243,9 @@ type Terminals<Selection extends Projection> = Preparable<
   /**
    * Rows through a server-side cursor: `for await (const row of query.stream({ size: 1000 }))`.
    * Works for any SELECT; a connection stays reserved until iteration ends.
+   *
+   * @example
+   * for await (const row of db.posts(({ id, title }) => ({ id, title })).stream()) void row.id;
    */
   readonly stream: (options?: {
     size?: number;
@@ -773,53 +1257,86 @@ type Terminals<Selection extends Projection> = Preparable<
     idleTimeoutMs?: number;
   }) => AsyncIterable<ProjectionRow<Selection>>;
 };
+/**
+ * A query. Its fields and its table come first among the type parameters and
+ * the schema last: an editor shows the beginning of a long type, and the
+ * beginning should say what the query reads.
+ */
 export type Query<
+  Selection extends Projection | undefined,
+  RootTable extends string,
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
-  RootTable extends string,
   Scope extends QueryScope = RootScope<Rows, RootTable>,
-  Selection extends Projection | undefined = undefined,
 > = {
   /**
-   * Aggregates over the source as one object instead of an array of one row:
-   * `orders.aggregate((order, { sum }) => ({ total: sum(order.amount) }))`.
+   * Aggregates over the query's rows as one object, not an array of one row.
+   *
+   * @example
+   * const { total, views } = await db
+   *   .posts({ where: { state: "published" } })
+   *   .aggregate((post, { count, sum }) => ({ total: count(), views: sum(post.views) }));
    */
   readonly aggregate: <const Shape extends Record<string, unknown>>(
     shape: (
-      columns: RootColumns<Scope, Rows, Relations>,
-      tools: ProjectionTools<
-        Rows,
-        Relations,
-        RootColumns<Scope, Rows, Relations>
+      columns: NoInfer<RootColumns<Scope, Rows, Relations>>,
+      tools: NoInfer<
+        ProjectionTools<Rows, Relations, RootColumns<Scope, Rows, Relations>>
       >,
     ) => Shape & ValidShape<Shape>,
   ) => Promise<ProjectionRow<ShapeSelection<Shape>>>;
+  /**
+   * A read. Call the table with the shape you want back, then the options;
+   * with options alone it reads whole rows. Nothing runs until it is awaited.
+   * Not `findMany({ where, select, include })`, not `select().from()`.
+   *
+   * @example
+   * const feed = db.posts(({ id, title, author }) => ({ id, title, author: author.name }), {
+   *   where: ({ views }) => views.above(10),
+   *   orderBy: ({ createdAt }) => createdAt.descending,
+   *   limit: 20,
+   * });
+   * const rows = await feed; // { id: number; title: string; author: string }[]
+   */
   (
     options: QueryOptions<
       RootColumns<Scope, Rows, Relations>,
       ShapeTools<Rows, Relations>,
       SelectedFields<Selection>
     >,
-  ): Query<Rows, Relations, RootTable, Scope, Selection> &
-    // Options without fields read the root's own columns.
-    ([Selection] extends [undefined]
-      ? Terminals<RowColumns<RootColumns<Scope, Rows, Relations>>>
-      : unknown);
-  <Shape extends Record<string, unknown>>(
-    shape: ReusableShape<RootTable, Shape>,
-    options?: QueryOptions<
-      RootColumns<Scope, Rows, Relations>,
-      ShapeTools<Rows, Relations>,
-      SelectedFields<ShapeSelection<Shape>>
-    >,
-  ): Query<Rows, Relations, RootTable, Scope, ShapeSelection<Shape>>;
+  ): OptionsQuery<Selection, RootTable, Rows, Relations, Scope>;
+  // A reusable shape; see AfterShape for why it is written over `Source`.
+  /**
+   * The fields of a reusable shape, made with `table.shape()`.
+   *
+   * @example
+   * const card = db.posts.shape(({ id, title }) => ({ id, title }));
+   * db.posts(card, { orderBy: { id: "desc" }, limit: 10 });
+   */
+  <Source>(
+    shape: Source & ShapeOfTable<Source, RootTable>,
+    ...options: AfterShape<
+      Source,
+      [
+        options?: QueryOptions<
+          RootColumns<Scope, Rows, Relations>,
+          ShapeTools<Rows, Relations>,
+          SelectedFields<ShapeSelection<ReusableFields<Source, RootTable>>>
+        >,
+      ]
+    >
+  ): Query<
+    ShapeSelection<ReusableFields<Source, RootTable>>,
+    RootTable,
+    Rows,
+    Relations,
+    Scope
+  >;
   <const Shape extends Record<string, unknown>>(
     shape: (
-      columns: RootColumns<Scope, Rows, Relations>,
-      tools: ProjectionTools<
-        Rows,
-        Relations,
-        RootColumns<Scope, Rows, Relations>
+      columns: NoInfer<RootColumns<Scope, Rows, Relations>>,
+      tools: NoInfer<
+        ProjectionTools<Rows, Relations, RootColumns<Scope, Rows, Relations>>
       >,
     ) => Shape & ValidShape<Shape>,
     options?: QueryOptions<
@@ -832,26 +1349,57 @@ export type Query<
       >
     >,
   ): Query<
-    Rows,
-    Relations,
-    RootTable,
-    Scope,
     keyof ShapeSelection<Shape> extends never
       ? Selection
-      : ShapeSelection<Shape>
+      : ShapeSelection<Shape>,
+    RootTable,
+    Rows,
+    Relations,
+    Scope
   >;
 } & (Selection extends Projection
   ? QueryReference &
       Terminals<Selection> & {
         readonly [QUERY_RESULT]: ProjectionRow<Selection>;
         readonly [QUERY_TRAITS]: ProjectionTraits<Selection>;
+        /**
+         * The query as a derived table under a name: read from it or join it.
+         *
+         * @example
+         * const recent = db
+         *   .posts(({ authorId }) => ({ authorId }), { orderBy: { id: "desc" }, limit: 100 })
+         *   .as("recent");
+         * recent(({ authorId }, { count }) => ({ authorId, n: count() }), { groupBy: ({ authorId }) => [authorId] });
+         */
         readonly as: <const AliasName extends string>(
           name: AliasName,
         ) => DerivedQuery<Rows, Relations, DerivedRow<Selection>, AliasName>;
+        /**
+         * The query as a named `WITH` query, read or joined like a table. A window
+         * function's result is filtered this way.
+         *
+         * @example
+         * const ranked = db
+         *   .posts(({ id, authorId }, { rowNumber }) => ({ id, place: rowNumber().over({ partitionBy: [authorId] }) }))
+         *   .cte("ranked");
+         * ranked({ where: ({ place }) => place.atMost(3) });
+         */
         readonly cte: <const Name extends string>(
           name: Name,
           options?: { materialized?: boolean },
         ) => DerivedQuery<Rows, Relations, DerivedRow<Selection>, Name>;
+        /**
+         * `WITH RECURSIVE`: this query is the start, and the callback's query,
+         * which reads the rows found so far, is the step; both select the same
+         * fields.
+         *
+         * @example
+         * const { nodes } = schema({ nodes: table({ id: int.auto, parent: maybe(self.children), children: many }) });
+         * const root = nodes(({ id }) => ({ id }), { where: { id: 1 } });
+         * const tree = root.recursive("tree", (found) =>
+         *   nodes(({ id, parentId }, { innerJoin }) => (innerJoin(found, (above) => parentId.is(above.id)), { id })),
+         * );
+         */
         readonly recursive: <const Name extends string>(
           name: Name,
           step: (
@@ -864,6 +1412,14 @@ export type Query<
       } & ([SingleSelectedColumn<Selection>] extends [never]
         ? {}
         : ScalarQuery<ExpressionValue<SingleSelectedColumn<Selection>>> & {
+            /**
+             * The query as one value inside another query: it selects one field and
+             * at most one row, and is `null` when it finds none.
+             *
+             * @example
+             * const most = db.posts(({ views }) => ({ views }), { orderBy: { views: "desc" }, limit: 1 }).scalar();
+             * db.posts({ where: ({ views }) => views.is(most) });
+             */
             readonly scalar: () => QueryColumn<
               ExpressionValue<SingleSelectedColumn<Selection>> | null,
               "scalar",
@@ -871,38 +1427,87 @@ export type Query<
             >;
           })
   : {
-      /** `SELECT COUNT(*)` over the source and its filters. */
+      /**
+       * `SELECT COUNT(*)` over the source and its filters.
+       *
+       * @example
+       * const drafts = await db.posts({ where: { state: "draft" } }).count();
+       */
       readonly count: () => Promise<number>;
-      /** Whether at least one row matches the source and its filters. */
+      /**
+       * Whether at least one row matches the source and its filters.
+       *
+       * @example
+       * const taken = await db.users({ where: { email: "ada@x.io" } }).exists();
+       */
       readonly exists: () => Promise<boolean>;
+      /**
+       * The table under another name, as a query and as a source to join: how a
+       * table is joined with itself.
+       *
+       * @example
+       * const other = db.posts.as("other");
+       * db.posts(({ title, authorId }, { leftJoin }) => ({
+       *   title,
+       *   also: leftJoin(other, ({ authorId: writer }) => writer.is(authorId)).title,
+       * }));
+       */
       readonly as: <const AliasName extends string>(
         name: AliasName,
-      ) => Query<
-        Rows,
-        Relations,
-        RootTable,
-        {
-          [Alias in AliasName]: {
-            row: RootRow<Scope>;
-            table: RootTable;
-            nullable: false;
-            root: true;
-          };
-        }
-      > &
-        TableSource<RootRow<Scope>, AliasName, RootTable>;
+      ) => AliasedSource<AliasName, RootRow<Scope>, RootTable, Rows, Relations>;
     });
 
-type DerivedQuery<
+/**
+ * The results of a query's calls have names of their own. TypeScript writes a
+ * named type by its name, in an error and in the declaration of an exported
+ * query; the same type as an anonymous intersection is written out member by
+ * member, which for a query never ends.
+ */
+/** A query called with options alone: without fields of its own it reads the root's columns. */
+export type OptionsQuery<
+  Selection extends Projection | undefined,
+  RootTable extends string,
+  Rows extends SchemaRows,
+  Relations extends SchemaRelations,
+  Scope extends QueryScope,
+> = Query<Selection, RootTable, Rows, Relations, Scope> &
+  ([Selection] extends [undefined]
+    ? Terminals<RowColumns<RootColumns<Scope, Rows, Relations>>>
+    : unknown);
+/** `table.as("name")`: the table under another name, as a query and as a source to join. */
+export type AliasedSource<
+  AliasName extends string,
+  Row extends Record<string, unknown>,
+  RootTable extends string,
+  Rows extends SchemaRows,
+  Relations extends SchemaRelations,
+> = Query<
+  undefined,
+  RootTable,
+  Rows,
+  Relations,
+  {
+    [Alias in AliasName]: {
+      row: Row;
+      table: RootTable;
+      nullable: false;
+      root: true;
+    };
+  }
+> &
+  TableSource<Row, AliasName, RootTable>;
+
+export type DerivedQuery<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
   Row extends Record<string, unknown>,
   AliasName extends string,
 > = Query<
-  Rows,
-  Relations,
+  undefined,
   // A projected source has no base-table identity, even if its alias matches one.
   string,
+  Rows,
+  Relations,
   {
     [Alias in AliasName]: {
       row: Row;
@@ -924,13 +1529,13 @@ type SearchInput<Declared> = Declared extends { readonly meaning: true }
 /** Rows of a search, best first. `partial` is set when a search asked for could not be used. */
 export type SearchRows<Row> = Row[] & { readonly partial?: PartialSearch };
 
-export type SearchQuery<Row> = Awaitable<SearchRows<Row>> & {
+export type TableSearchQuery<Row> = Awaitable<SearchRows<Row>> & {
   readonly execute: () => Promise<SearchRows<Row>>;
   /** The statement, once the question's embedding is known. */
   readonly toSQL: () => Promise<{ sql: string; parameters: unknown[] }>;
 };
 
-type SearchOptions<Columns, Tools, Searches> = {
+type TableSearchOptions<Columns, Tools, Searches> = {
   readonly where?: QueryOptions<Columns, Tools>["where"];
   /** How many rows to return; 10 unless given. */
   readonly limit?: number;
@@ -955,44 +1560,68 @@ export type TableSearch<
   RootTable extends string,
   Searches,
 > = {
+  /**
+   * @example
+   * import { bm25 } from "symmetria/search";
+   * const notes = table({ id: int.auto, body: text }).search(({ body }) => ({ about: { words: bm25(body) } }));
+   * const library = createDatabase({ schema: schema({ notes }), driver: postgres(process.env.DATABASE_URL!) });
+   * const hits = await library.notes.search({ about: "undo a migration", limit: 5 }); // rows, best first
+   */
   (
-    options: SearchOptions<
+    options: TableSearchOptions<
       RootColumns<RootScope<Rows, RootTable>, Rows, Relations>,
       ShapeTools<Rows, Relations>,
       Searches
     >,
-  ): SearchQuery<
+  ): TableSearchQuery<
     ProjectionRow<
       RowColumns<RootColumns<RootScope<Rows, RootTable>, Rows, Relations>>
     >
   >;
-  <Shape extends Record<string, unknown>>(
-    shape: ReusableShape<RootTable, Shape>,
-    options: SearchOptions<
-      RootColumns<RootScope<Rows, RootTable>, Rows, Relations>,
-      ShapeTools<Rows, Relations>,
-      Searches
-    >,
-  ): SearchQuery<ProjectionRow<ShapeSelection<Shape>>>;
+  <Source>(
+    shape: Source & ShapeOfTable<Source, RootTable>,
+    ...options: AfterShape<
+      Source,
+      [
+        options: TableSearchOptions<
+          RootColumns<RootScope<Rows, RootTable>, Rows, Relations>,
+          ShapeTools<Rows, Relations>,
+          Searches
+        >,
+      ]
+    >
+  ): TableSearchQuery<
+    ProjectionRow<ShapeSelection<ReusableFields<Source, RootTable>>>
+  >;
   <const Shape extends Record<string, unknown>>(
     shape: (
-      columns: RootColumns<RootScope<Rows, RootTable>, Rows, Relations>,
-      tools: ProjectionTools<
-        Rows,
-        Relations,
+      columns: NoInfer<
         RootColumns<RootScope<Rows, RootTable>, Rows, Relations>
       >,
+      tools: NoInfer<
+        ProjectionTools<
+          Rows,
+          Relations,
+          RootColumns<RootScope<Rows, RootTable>, Rows, Relations>
+        >
+      >,
     ) => Shape & ValidShape<Shape>,
-    options: SearchOptions<
+    options: TableSearchOptions<
       RootColumns<RootScope<Rows, RootTable>, Rows, Relations>,
       ShapeTools<Rows, Relations>,
       Searches
     >,
-  ): SearchQuery<ProjectionRow<ShapeSelection<Shape>>>;
+  ): TableSearchQuery<ProjectionRow<ShapeSelection<Shape>>>;
   /**
    * Computes the embeddings that are missing, such as those of rows written
    * before the search was declared or whose text an UPDATE changed. Resolves
    * to the number of rows it embedded.
+   *
+   * @example
+   * import { voyage4 } from "symmetria/voyage";
+   * const notes = table({ id: int.auto, body: text }).search(({ body }) => ({ by: { meaning: voyage4(body) } }));
+   * const library = createDatabase({ schema: schema({ notes }), driver: postgres(process.env.DATABASE_URL!) });
+   * const embedded = await library.notes.search.reindex({ batch: 50 }); // how many rows it embedded
    */
   readonly reindex: (options?: {
     readonly where?: QueryOptions<
@@ -1021,7 +1650,7 @@ export type QueryTable<
   KeyNames extends StringKeys<Rows[RootTable]> = "id" &
     StringKeys<Rows[RootTable]>,
   UniqueKeys = {},
-> = Query<Rows, Relations, RootTable> &
+> = Query<undefined, RootTable, Rows, Relations> &
   TableSource<Rows[RootTable], RootTable, RootTable> &
   TableMutations<
     Rows[RootTable],
@@ -1032,21 +1661,43 @@ export type QueryTable<
     keyof UniqueKeys & string,
     KeyNames | (UniqueKeys[keyof UniqueKeys] & string)
   > & {
+    /**
+     * A projection to reuse: pass it to the table, to a relation of that
+     * table or to `returning()`. `InferShape<typeof card>` is its row type.
+     *
+     * @example
+     * const card = db.users.shape(({ id, name, posts }) => ({ id, name, written: posts.count() }));
+     * db.users(card, { limit: 10 });
+     * db.posts(({ title, author }) => ({ title, author: author(card) }));
+     */
     readonly shape: <const Shape extends ProjectionObject>(
       callback: (
-        columns: RelatedColumns<Rows, Relations, RootTable>,
-        tools: ProjectionTools<
-          Rows,
-          Relations,
-          RelatedColumns<Rows, Relations, RootTable>
+        columns: NoInfer<RelatedColumns<Rows, Relations, RootTable>>,
+        tools: NoInfer<
+          ProjectionTools<
+            Rows,
+            Relations,
+            RelatedColumns<Rows, Relations, RootTable>
+          >
         >,
       ) => Shape &
         (keyof Shape extends never ? never : unknown) & {
-          [Name in keyof Shape]: Name extends `$${string}`
-            ? never
-            : Shape[Name];
+          [Name in keyof Shape]: Name extends typeof WHOLE_SOURCE
+            ? WholeSourceRefused
+            : Name extends `$${string}`
+              ? never
+              : Shape[Name];
         },
-    ) => ReusableShape<RootTable, Shape>;
+    ) => ReusableShape<RootTable, ShapeSelection<Shape>>;
+    /**
+     * A query for the row with a unique key, one function per key: a unique
+     * column (`by.email`) or a unique index by its name (`by.slug`). Like
+     * `byId()`, it is read, updated or deleted.
+     *
+     * @example
+     * db.users.by.email("ada@x.io").update({ active: false }); // => WHERE "users"."email" = $2
+     * db.posts.by.slug({ authorId: 1, title: "Hi" }); // => "author_id" = $1 AND "posts"."title" = $2
+     */
     readonly by: {
       readonly [Name in keyof UniqueKeys & string]: (
         value: LookupKey<
@@ -1058,6 +1709,15 @@ export type QueryTable<
   } & ([KeyNames] extends [never]
     ? {}
     : {
+        /**
+         * A query for the row with this primary key, to update, delete, lock or
+         * read with a shape. Awaited, it is an array like every query: `get(id)`
+         * is the row. Not `update({ where: { id }, data })`.
+         *
+         * @example
+         * db.posts.byId(1).update({ title: "Hi" }); // => SET "title" = $1 WHERE "posts"."id" = $2
+         * db.posts.byId(1)(({ title, author }) => ({ title, author: author.name })); // => "posts"."id" = $1
+         */
         readonly byId: (
           value: LookupKey<Rows[RootTable], KeyNames>,
         ) => KeyLookup<Rows, Relations, RootTable, Insert>;
@@ -1120,36 +1780,48 @@ type KeyRead<
   UniqueKeys,
   Missing,
 > = {
+  /**
+   * One row by its key: the primary key's value, or an object of the columns
+   * of the primary key or of one unique key. `get()` rejects with
+   * `NotFoundError` when there is none, `find()` resolves to `null`. A shape
+   * as the second argument selects fields. Not `findUnique({ where })`.
+   *
+   * @example
+   * const post = await db.posts.get(1);
+   * const user = await db.users.find({ email: "ada@x.io" }, ({ id, name }) => ({ id, name }));
+   */
   (
     value:
       | LookupKey<Rows[RootTable], KeyNames>
       | KeyObject<Rows[RootTable], KeyNames, UniqueKeys>,
-  ): Promise<ProjectionRow<Columns<Rows[RootTable]>> | Missing>;
+  ): Promise<ProjectionRow<QueryColumns<Rows[RootTable]>> | Missing>;
   <const Shape extends Record<string, unknown>>(
     value:
       | LookupKey<Rows[RootTable], KeyNames>
       | KeyObject<Rows[RootTable], KeyNames, UniqueKeys>,
     shape: (
-      columns: RelatedColumns<Rows, Relations, RootTable>,
-      tools: ProjectionTools<
-        Rows,
-        Relations,
-        RelatedColumns<Rows, Relations, RootTable>
+      columns: NoInfer<RelatedColumns<Rows, Relations, RootTable>>,
+      tools: NoInfer<
+        ProjectionTools<
+          Rows,
+          Relations,
+          RelatedColumns<Rows, Relations, RootTable>
+        >
       >,
     ) => Shape & ValidShape<Shape>,
   ): Promise<ProjectionRow<ShapeSelection<Shape>> | Missing>;
 };
-type KeyLookup<
+export type KeyLookup<
   Rows extends SchemaRows,
   Relations extends SchemaRelations,
   TableName extends string,
   Insert extends Record<string, unknown>,
 > = Query<
+  QueryColumns<Rows[TableName]>,
+  TableName,
   Rows,
   Relations,
-  TableName,
-  RootScope<Rows, TableName>,
-  Columns<Rows[TableName]>
+  RootScope<Rows, TableName>
 > &
   Pick<
     TableMutations<

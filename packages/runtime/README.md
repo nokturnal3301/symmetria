@@ -1,8 +1,10 @@
 # Symmetria
 
-Build PostgreSQL queries in TypeScript. Select a field from a related table,
-return a nested list or calculate a total in one SQL statement. TypeScript
-infers the result from the fields you select.
+Symmetria is a type-safe, SQL-first query builder for PostgreSQL and TypeScript
+on Node.js and Bun. Select a field from a related table, return a nested list or
+calculate a total in one SQL statement. TypeScript infers the result from the
+fields you select. Tables, relations, transactions and migrations cover the work
+you would give to an ORM.
 
 **PostgreSQL 14+ · Node.js 24.11+ or Bun 1.4.4+ · ESM · MIT**
 
@@ -22,6 +24,11 @@ in the [live profiler](#inspect-and-profile).
 with hand-written SQL, Drizzle, Kysely and Prisma. The benchmark checks that
 each returns the same rows, then times reads and writes on the same dataset.
 
+**[AI coding agents](#ai-coding-agents)** · The package ships a cheat sheet,
+`node_modules/symmetria/AGENTS.md`, and
+[llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) lists every guide
+as plain Markdown.
+
 ## Install
 
 For Node.js, install the runtime and node-postgres:
@@ -40,11 +47,9 @@ The core has no runtime dependencies. You can compile queries offline with just
 `symmetria`. Add the matching version of `symmetria-kit` when you need the
 migration CLI or interactive inspector.
 
-Version 4.2.2 fixes short pgvector result sets, duplicate search results and
-skipped rows when paging. It also keeps prepared values consistent across large
-writes. If you store `null` elements in `jsonb[]` or embed foreign keys that
-PostgreSQL can change, see the
-[upgrade notes](https://github.com/nokturnal3301/symmetria/blob/main/CHANGELOG.md#422--2026-12-21).
+Before you upgrade, read the
+[changelog](https://github.com/nokturnal3301/symmetria/blob/main/CHANGELOG.md).
+Each release starts with what an existing project has to change.
 
 ## Define a schema
 
@@ -350,16 +355,46 @@ that guarantee. With PgBouncer, check the
 
 ## Capabilities
 
-| I need to…                                                  | Reference                                                                                    |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Map existing SQL names or join tables without a foreign key | [Schemas and relations](https://nokturnal3301.github.io/symmetria/api-schema.html)           |
-| Model enums, JSON, constraints and indexes                  | [Columns and indexes](https://nokturnal3301.github.io/symmetria/api-columns.html)            |
-| Map every enum label to a result with `.match()`            | [Enum mappings](https://nokturnal3301.github.io/symmetria/api-select.html#enum-mappings)     |
-| Batch reads, paginate or stream an export                   | [Relations and pagination](https://nokturnal3301.github.io/symmetria/api-reads.html)         |
-| Upsert rows, insert a graph or retry a transaction          | [Writes and transactions](https://nokturnal3301.github.io/symmetria/api-writes.html)         |
-| Rank or group results in PostgreSQL                         | [Aggregates, windows and CTEs](https://nokturnal3301.github.io/symmetria/api-analytics.html) |
-| Search by text, vectors or both                             | [Search and pgvector](https://nokturnal3301.github.io/symmetria/api-search.html)             |
-| Handle specific PostgreSQL failures                         | [Error classes](https://nokturnal3301.github.io/symmetria/api-types.html#error-classes)      |
+| I need to…                                                    | Reference                                                                                                             |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Map existing SQL names or join tables without a foreign key   | [Schemas and relations](https://nokturnal3301.github.io/symmetria/api-schema.html)                                    |
+| Model enums, JSON, constraints and indexes                    | [Columns and indexes](https://nokturnal3301.github.io/symmetria/api-columns.html)                                     |
+| Map every enum label to a result with `.match()`              | [Enum mappings](https://nokturnal3301.github.io/symmetria/api-select.html#enum-mappings)                              |
+| Batch reads, paginate or stream an export                     | [Relations and pagination](https://nokturnal3301.github.io/symmetria/api-reads.html)                                  |
+| Upsert rows, insert a graph or retry a transaction            | [Writes and transactions](https://nokturnal3301.github.io/symmetria/api-writes.html)                                  |
+| Rank or group results in PostgreSQL                           | [Aggregates, windows and CTEs](https://nokturnal3301.github.io/symmetria/api-analytics.html)                          |
+| Search by text, vectors or both                               | [Search and pgvector](https://nokturnal3301.github.io/symmetria/api-search.html)                                      |
+| Handle PostgreSQL failures and rejected values (`ValueError`) | [Error classes](https://nokturnal3301.github.io/symmetria/api-types.html#error-classes)                               |
+| Search text, change its case or join it                       | [Text methods](https://nokturnal3301.github.io/symmetria/api-analytics.html#text-methods)                             |
+| Compare with the database's clock                             | [Current time and intervals](https://nokturnal3301.github.io/symmetria/api-analytics.html#current-time-and-intervals) |
+
+## AI coding agents
+
+A coding agent knows Prisma and Drizzle better than Symmetria and tends to write
+their API. This package ships a cheat sheet for it,
+`node_modules/symmetria/AGENTS.md`: one page of tested code for the installed
+version and the mistakes to avoid
+([read it online](https://nokturnal3301.github.io/symmetria/agents.md)).
+
+With [Symmetria Kit](https://www.npmjs.com/package/symmetria-kit),
+`symmetria init` adds a short block of rules to your project's `AGENTS.md` and
+to the agent files it already has (`CLAUDE.md`, `GEMINI.md` and the rule files
+of Cursor, Copilot, Windsurf and Zed), and `symmetria agents` refreshes it after
+an upgrade.
+
+The type declarations in this package carry a description and a tested example
+for the public API. An editor shows them when you hover over a function or a
+method, and an agent that reads `dist/*.d.ts` finds them next to the signature.
+A call in another library's shape, such as `where: { views: { gt: 10 } }` or
+`findMany()`, throws with the Symmetria form in its message.
+
+The documentation is published as text too:
+[llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) links every page
+as Markdown,
+[llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt) holds
+the everyday parts in one file and
+[llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt) all of
+it.
 
 ## License
 

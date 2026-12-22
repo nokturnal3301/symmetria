@@ -12,7 +12,7 @@ import {
   type Migration,
   type MigrationState,
 } from "./files";
-import { detectDrift, formatDriftFindings } from "./drift";
+import { detectDrift, formatDriftFindings, unmanagedHint } from "./drift";
 import {
   emptySnapshot,
   snapshotHash,
@@ -21,6 +21,7 @@ import {
 import {
   addErrorNote,
   applyStatements,
+  MigrationExecutionError,
   DEFAULT_LOCK_TIMEOUT_MS,
   DEFAULT_STATEMENT_TIMEOUT_MS,
   executeSQL,
@@ -34,6 +35,7 @@ import {
   type ExecutionStep,
 } from "./execution";
 import { verifyBoundary } from "./verify";
+import type { UnmanagedObject } from "./unmanaged";
 
 export type MigratorOptions = ExecutionOptions & {
   driver: Driver;
@@ -44,6 +46,11 @@ export type MigratorOptions = ExecutionOptions & {
   verificationDatabaseUrl?: string;
   /** Undeclared tables that adoption and repair leave out of their schema comparison. */
   ignoreTables?: readonly string[];
+  /**
+   * Objects the schema cannot declare that adoption and repair accept in the
+   * database (see UnmanagedObject); migrate and rollback never touch them.
+   */
+  unmanaged?: readonly UnmanagedObject[];
   /** Milliseconds the verification server may take to accept a connection. */
   connectionTimeoutMs?: number;
 };
@@ -106,6 +113,99 @@ const withoutEmbeddingRecords = (
     columns: table.columns.map(({ embedding: _record, ...column }) => column),
   })),
 });
+
+/**
+ * The journal records a migration where the local chain has another one, or
+ * none. Three histories lead here, and the message tells them apart by what
+ * the local chain holds: a chain squashed or rewritten since the database
+ * applied it (adopt records the new one, after checking the schema), a
+ * migration applied from another branch whose files are not here (get them),
+ * or a chain reordered by a merge (give the new migration a later ID).
+ */
+const historyMismatch = (
+  id: string,
+  position: number,
+  migrations: readonly Migration[],
+): Error => {
+  // Every earlier journal entry matched its local migration, so the ID can
+  // only be found further on in the local chain.
+  const local = migrations.findIndex((migration) => migration.id === id);
+  const here = migrations[position]?.id;
+  const applied = `the database applied it as migration ${position + 1}`;
+  const adopt =
+    "run adopt (`symmetria adopt`, adopt() in the API): it checks that the database schema matches the local chain, then records that chain as applied";
+  const [found, advice] =
+    local >= 0
+      ? [
+          `${applied}, where the local chain has "${here}"; locally it comes later, as migration ${local + 1}`,
+          `"${here}" was added before a migration that is already applied (two branches merged, or a directory renamed): give it an ID after the applied ones. If the history was rewritten on purpose, ${adopt}`,
+        ]
+      : [
+          here === undefined
+            ? `${applied}, and the local chain has ${migrations.length === 1 ? "one migration" : `${migrations.length} migrations`}, none with that ID`
+            : `${applied}, where the local chain has "${here}", and no local migration has that ID`,
+          `If the local history was squashed or rewritten, ${adopt}. If the migration was applied from another branch, get its files here instead; and if this is another project's database, check the database URL and the migrations directory`,
+        ];
+
+  return new Error(
+    `symmetria: applied migration "${id}" is missing or out of order in the local chain: ${found}. ${advice}`,
+  );
+};
+
+/**
+ * PostgreSQL's "it already exists" errors for what a migration creates: a
+ * table or index (42P07), a type, constraint, trigger or extension object
+ * (42710), a schema (42P06), a column (42701), a function (42723).
+ */
+const DUPLICATE_OBJECT_STATES = new Set([
+  "42P07",
+  "42710",
+  "42P06",
+  "42701",
+  "42723",
+]);
+
+const EXISTING_SCHEMA_NOTE =
+  "The database already holds what this migration creates, and its journal records no applied migration: the schema was built outside these migrations (an existing database, another tool, or a journal that was dropped). Compare it with the chain first (`symmetria drift`), then record the chain as applied instead of running it (`symmetria adopt`, adopt() in the API).";
+
+const idList = (ids: readonly string[]): string =>
+  ids.map((id) => `"${id}"`).join(", ");
+
+/** What the run had committed before a failure, as a sentence after a note; empty when nothing. */
+const completedNote = (
+  direction: "up" | "down",
+  completed: readonly string[],
+): string =>
+  completed.length
+    ? ` ${direction === "up" ? "Applied" : "Reverted"} earlier in this run, in transactions that had committed, and kept: ${idList(completed)}.`
+    : "";
+
+/**
+ * What a failed transaction of a run undid: the failing migration, and the
+ * migrations that shared its transaction (a batch), which are pending again
+ * (or still applied, for a rollback).
+ */
+const failedGroupNote = (
+  direction: "up" | "down",
+  rolledBack: readonly string[],
+  completed: readonly string[],
+): string => {
+  const others = rolledBack.slice(0, -1);
+  const failed = rolledBack.at(-1)!;
+  const undone = others.length
+    ? `PostgreSQL rolled back the whole transaction, which also held ${idList(others)} (migrations of one batch share a transaction): ${
+        direction === "up"
+          ? `${others.length === 1 ? "it is" : "they are"} pending again, and nothing of "${failed}" is applied`
+          : `${others.length === 1 ? "it is" : "they are"} still applied, and nothing of "${failed}" is reverted`
+      }.`
+    : `PostgreSQL rolled back the transaction of "${failed}": nothing of it is ${direction === "up" ? "applied" : "reverted"}.`;
+
+  return `${undone}${
+    completed.length
+      ? completedNote(direction, completed)
+      : " The schema and data are as they were before the command."
+  }`;
+};
 
 /** Names the migrations whose identical schema hash makes a baseline ambiguous. */
 const ambiguousBaseline = (migrations: readonly Migration[]): Error =>
@@ -257,9 +357,7 @@ export const migrator = (options: MigratorOptions) => {
       const migration = migrations[position];
 
       if (!migration || migration.id !== entry.id) {
-        throw new Error(
-          `symmetria: applied migration "${entry.id}" is missing or out of order in the local chain`,
-        );
+        throw historyMismatch(entry.id, position, migrations);
       }
 
       const edited =
@@ -279,7 +377,7 @@ export const migrator = (options: MigratorOptions) => {
       // is running the migration.
       if (!incomplete && entry.state === "incomplete") {
         throw new Error(
-          `symmetria: migration "${entry.id}" is incomplete (${entry.direction}, ${entry.statement} confirmed statements${edited ? "; its files changed since it ran" : ""}): it stopped part-way, and no other process is running it (none holds the migration lock). Inspect the database and use repair`,
+          `symmetria: migration "${entry.id}" is incomplete (${entry.direction}, ${entry.statement} confirmed ${entry.statement === 1 ? "statement" : "statements"}${edited ? "; its files changed since it ran" : ""}): it stopped part-way, and no other process is running it (none holds the migration lock). Inspect the database and use repair`,
         );
       }
 
@@ -363,11 +461,14 @@ export const migrator = (options: MigratorOptions) => {
         metadataSchema,
         metadataTable,
         ...(options.ignoreTables ? { ignoreTables: options.ignoreTables } : {}),
+        ...(options.unmanaged ? { unmanaged: options.unmanaged } : {}),
       });
 
       if (findings.length) {
+        const hint = unmanagedHint(findings);
+
         throw new Error(
-          `symmetria: schema does not match the adoption/recovery target\n${formatDriftFindings(findings)}`,
+          `symmetria: schema does not match the adoption/recovery target\n${formatDriftFindings(findings)}${hint ? `\n${hint}` : ""}`,
         );
       }
     } else {
@@ -650,8 +751,40 @@ export const migrator = (options: MigratorOptions) => {
           }
         }
 
-        for (const migration of group) {
-          await applyStatements(tx.execute, migration, direction, options);
+        for (const [position, migration] of group.entries()) {
+          try {
+            await applyStatements(tx.execute, migration, direction, options);
+          } catch (error) {
+            // The transaction ends with this failure and takes back every
+            // migration that ran in it: the error says which, and what the
+            // run had already committed.
+            if (error instanceof MigrationExecutionError) {
+              const rolledBack = group
+                .slice(0, position + 1)
+                .map((entry) => entry.id);
+
+              error.outcome = { rolledBack, completed: [...completed] };
+              addErrorNote(
+                error,
+                failedGroupNote(direction, rolledBack, completed),
+              );
+
+              // A first migration that finds its objects there: the schema
+              // was built by other means, and adopt is what records it.
+              if (
+                direction === "up" &&
+                !history.length &&
+                !completed.length &&
+                migration === migrations[0] &&
+                DUPLICATE_OBJECT_STATES.has(error.sqlState ?? "")
+              ) {
+                addErrorNote(error, EXISTING_SCHEMA_NOTE);
+              }
+            }
+
+            throw error;
+          }
+
           await record(tx.execute, migration, direction);
         }
 
@@ -714,6 +847,16 @@ export const migrator = (options: MigratorOptions) => {
           await record(session.execute, migration, direction);
         } catch (error) {
           await recordFailure(link, migration, error);
+
+          // After the journal has the failure itself: what it left behind is
+          // for whoever reads the error now.
+          if (error instanceof MigrationExecutionError) {
+            addErrorNote(
+              error,
+              `Nothing was rolled back: "${migration.id}" runs with transaction: "none", so each of its statements committed as it finished and those before statement ${error.statement} stay ${direction === "up" ? "applied" : "reverted"}. The journal records the migration as incomplete: inspect the database, then use repair.${completedNote(direction, completed)}`,
+            );
+          }
+
           throw error;
         } finally {
           // A session that failed cannot be set back, and is not used again.

@@ -10,7 +10,7 @@ import {
   index,
   and,
   or,
-  sql,
+  now,
 } from "symmetria";
 import { testDatabase } from "symmetria-kit/testing";
 
@@ -52,18 +52,17 @@ const db = isolated.database;
 
 const claim = (worker: string, size: number) =>
   db.$transaction(async (transaction) => {
-    // One database clock, independent of worker-machine clock skew.
-    const now = sql<Date>`CURRENT_TIMESTAMP`;
+    // now() is the database's clock, independent of worker-machine clock skew.
     const candidates = await transaction.jobs(
       (job) => ({
         id: job.id,
       }),
       {
         where: (job) => [
-          job.availableAt.atMost(now),
+          job.availableAt.atMost(now()),
           or(
             job.state.is.queued,
-            and(job.state.is.running, job.leaseUntil.atMost(now)),
+            and(job.state.is.running, job.leaseUntil.atMost(now())),
           ),
         ],
         orderBy: (job) => [job.availableAt.ascending, job.id.ascending],
@@ -82,7 +81,7 @@ const claim = (worker: string, size: number) =>
         state: "running",
         worker,
         leaseToken,
-        leaseUntil: sql<Date>`CURRENT_TIMESTAMP + interval '30 seconds'`,
+        leaseUntil: now().plus("30 seconds"),
         attempts: job.attempts.plus(1),
       }))
       .where((job) => job.id.in(candidates.map((candidate) => candidate.id)))
@@ -111,7 +110,7 @@ const acknowledge = async (claimed: ClaimedJob): Promise<boolean> => {
         job.id.is(claimed.id),
         job.state.is.running,
         job.leaseToken.is(claimed.leaseToken),
-        job.leaseUntil.above(sql<Date>`CURRENT_TIMESTAMP`),
+        job.leaseUntil.above(now()),
       ),
     );
 
@@ -144,7 +143,7 @@ try {
   assert.ok(abandoned);
   // Simulate a crashed worker's expired lease without waiting thirty seconds.
   await db.jobs
-    .update({ leaseUntil: sql<Date>`CURRENT_TIMESTAMP - interval '1 second'` })
+    .update({ leaseUntil: now().minus("1 second") })
     .where((job) => job.id.is(abandoned.id));
 
   const [first, second] = await Promise.all([

@@ -5,6 +5,7 @@ export const pages = [
   ["examples", "Examples", "examples/README.md", "Guides"],
   ["advanced", "Advanced recipes", "docs/advanced.md"],
   ["performance", "Query performance", "docs/performance.md"],
+  ["benchmarks", "Benchmark results", "benchmarks/report/README.md"],
   ["switching", "From Prisma & Drizzle", "docs/switching.md"],
   ["reference", "API reference", "docs/reference.md", "Reference"],
   ["frameworks", "Framework starters", "starters/README.md", "Integrations"],

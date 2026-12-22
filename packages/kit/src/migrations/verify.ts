@@ -18,6 +18,11 @@ import {
 import { loadMigrationState, type MigrationState } from "./files";
 import { migrator, REFUSED_STATES } from "./runner";
 import {
+  unmanagedObjects,
+  withoutUnmanaged,
+  type UnmanagedObject,
+} from "./unmanaged";
+import {
   credentialsSpilled,
   parsePostgresUrl,
   SPILLED_ADVICE,
@@ -42,6 +47,12 @@ export type VerifyOptions = ExecutionOptions & {
    * catalog comparisons; tables the latest snapshot declares are compared.
    */
   ignoreTables?: readonly string[];
+  /**
+   * Objects the schema cannot declare (see UnmanagedObject): accepted when a
+   * migration with custom SQL creates them, where the comparison with the
+   * latest snapshot would otherwise report them.
+   */
+  unmanaged?: readonly UnmanagedObject[];
   /**
    * Milliseconds the server of `url` may take to accept a connection; without
    * it a server that does not answer is waited for as long as the operating
@@ -386,10 +397,16 @@ type BoundaryOptions = ExecutionOptions & {
   metadataSchema?: string;
   metadataTable?: string;
   ignoreTables?: readonly string[];
+  unmanaged?: readonly UnmanagedObject[];
   connectionTimeoutMs?: number;
 };
 
-/** Reconstruct an older boundary by replaying SQL; no historical snapshots are persisted. */
+/**
+ * Reconstruct an older boundary by replaying SQL; no historical snapshots are
+ * persisted. The replay builds no unmanaged object, unless a migration with
+ * custom SQL does: both catalogs are compared without what the `unmanaged`
+ * entries accept.
+ */
 const readBoundary = async (
   options: BoundaryOptions,
 ): Promise<{ expected: unknown; actual: unknown }> => {
@@ -401,7 +418,12 @@ const readBoundary = async (
     options.ignoreTables,
     options.state.snapshot,
   );
-  const actual = await readCatalog({ ...options, schemaName, ignoreTables });
+  const unmanaged = unmanagedObjects(options.unmanaged);
+  const actual = await withoutUnmanaged(
+    await readCatalog({ ...options, schemaName, ignoreTables }),
+    unmanaged,
+    { execute: options.execute, schemaName },
+  );
   const expected = await disposableDatabase(
     options.url,
     schemaName,
@@ -412,12 +434,16 @@ const readBoundary = async (
         });
       }
 
-      return readCatalog({
-        ...options,
-        execute: driver.execute,
-        schemaName,
-        ignoreTables,
-      });
+      return withoutUnmanaged(
+        await readCatalog({
+          ...options,
+          execute: driver.execute,
+          schemaName,
+          ignoreTables,
+        }),
+        unmanaged,
+        { execute: driver.execute, schemaName },
+      );
     },
     options,
   );

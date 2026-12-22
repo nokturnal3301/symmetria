@@ -21,12 +21,20 @@ const BATCH = 100;
 const DEFAULT_SIZE = 1536;
 
 export type GoogleOptions = RequestOptions & {
+  /**
+   * The key to send; `GEMINI_API_KEY` or `GOOGLE_API_KEY` is read without it.
+   */
   readonly apiKey?: string;
   /** Embedding length; sent as `outputDimensionality`. */
   readonly size?: number;
+  /** Another address for the same API, such as a gateway. */
   readonly baseUrl?: string;
 };
 
+/**
+ * A Google Gemini embedding model by its name, for a table's `.search()`:
+ * call the result with the columns whose text describes a row.
+ */
 export const google = (model: string, options: GoogleOptions = {}) => {
   const size = options.size ?? DEFAULT_SIZE;
   const request = requestOptions(model, options);
@@ -66,4 +74,12 @@ export const google = (model: string, options: GoogleOptions = {}) => {
   );
 };
 
+/**
+ * Google's `gemini-embedding-001`, asked for 1,536 numbers for each text;
+ * the key is read from `GEMINI_API_KEY` or `GOOGLE_API_KEY`.
+ *
+ * @example
+ * import { geminiEmbedding } from "symmetria/google";
+ * table({ id: int.auto, body: text }).search(({ body }) => ({ about: { meaning: geminiEmbedding(body) } }));
+ */
 export const geminiEmbedding = google("gemini-embedding-001");

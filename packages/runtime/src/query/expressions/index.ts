@@ -10,6 +10,7 @@
   type TraitsOf,
   type StoredValue,
   type TraitedRow,
+  type RowTraits,
   type RowColumnTraits,
   type ValueNode,
   type ExpressionDescription,
@@ -35,6 +36,11 @@ export {
   type VectorQuery,
   type QueryColumn,
   type ScalarQuery,
+  type BooleanColumn,
+  type DateTraits,
+  type IntervalOperand,
+  type TextOperand,
+  type TextMatchOptions,
 } from "./column-types";
 export {
   predicate,
@@ -58,6 +64,7 @@ export {
 } from "./windows";
 export {
   type SkippedPredicate,
+  type Condition,
   type OptionalPredicate,
   presentPredicates,
   and,
@@ -78,6 +85,7 @@ export {
   dateTrunc,
   searchDocument,
 } from "./functions";
+export { now, today } from "./time";
 export {
   type SqlTag,
   sql,

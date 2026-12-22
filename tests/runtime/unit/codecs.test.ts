@@ -6,6 +6,8 @@ import {
   codecFor,
   createRowDecoder,
   numericCodec,
+  timestampFromPattern,
+  timestampFromText,
   type RuntimeCodec,
 } from "../../../packages/runtime/src/query/codecs";
 import { canonicalType } from "../../../packages/runtime/src/query/codecs/type-names";
@@ -501,4 +503,143 @@ test("a json value refuses NaN and Infinity at any depth instead of writing null
   ).toBe(
     '{"a":null,"b":"NaN","c":"null","d":"1970-01-01T00:00:00.000Z","f":[null,1.5]}',
   );
+});
+
+test("the timestamp fast path reads every text exactly as the pattern does", () => {
+  const instant = (text: string) => timestampFromText(text)?.toISOString();
+
+  // What PostgreSQL prints, per driver and inside JSON.
+  expect(instant("2026-12-21 22:22:40.47591+00")).toBe(
+    "2026-12-21T22:22:40.475Z",
+  );
+  expect(instant("2026-12-21T22:22:40.47591+00:00")).toBe(
+    "2026-12-21T22:22:40.475Z",
+  );
+  expect(instant("2026-12-21 22:22:40")).toBe("2026-12-21T22:22:40.000Z");
+  expect(instant("2026-12-21 22:22:40.5")).toBe("2026-12-21T22:22:40.500Z");
+  expect(instant("2026-12-21 22:22:40.05+05:30")).toBe(
+    "2026-12-21T16:52:40.050Z",
+  );
+  expect(instant("2026-12-21 22:22:40-0800")).toBe("2026-12-22T06:22:40.000Z");
+  expect(instant("2026-12-21T22:22:40Z")).toBe("2026-12-21T22:22:40.000Z");
+  expect(instant("0099-01-01 00:00:00")).toBe("0099-01-01T00:00:00.000Z");
+  expect(instant("0100-01-01 00:00:00")).toBe("0100-01-01T00:00:00.000Z");
+  expect(instant("0044-03-15 12:00:00 BC")).toBe("-000043-03-15T12:00:00.000Z");
+  expect(instant("12026-12-21 22:22:40")).toBe("+012026-12-21T22:22:40.000Z");
+  expect(instant("1883-11-18 12:00:00-04:56:02")).toBe(
+    "1883-11-18T16:56:02.000Z",
+  );
+  expect(instant("2026-12-21 22:22")).toBe("2026-12-21T22:22:00.000Z");
+
+  for (const text of [
+    "infinity",
+    "-infinity",
+    "",
+    "2026-12-21",
+    "2026-12-21 22:22:40.",
+    "2026-12-21 22:22:40.5 Z",
+    "2026-12-21T22:22:40+0",
+    "2026-12-21T22:22:40+00:0",
+    "2026-12-21X22:22:40",
+    " 2026-12-21 22:22:40",
+    "2026-12-21 22:22:40 ",
+    "2026-1\u0968-21 22:22:40",
+    "2026-12-21 22:22:40\n",
+    "２０２６-12-21 22:22:40",
+  ]) {
+    expect(timestampFromText(text)).toBeUndefined();
+    expect(timestampFromPattern(text)).toBeUndefined();
+  }
+
+  let seed = 12345;
+  const random = (below: number) => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+
+    return seed % below;
+  };
+  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+  const zone = (form: number): string => {
+    const sign = random(2) ? "+" : "-";
+    const hours = pad(random(16));
+    const minutes = pad(random(60));
+    const seconds = pad(random(60));
+
+    return [
+      "",
+      "Z",
+      `${sign}${hours}`,
+      `${sign}${hours}:${minutes}`,
+      `${sign}${hours}${minutes}`,
+      `${sign}${hours}:${minutes}:${seconds}`,
+      `${sign}${hours}${minutes}${seconds}`,
+    ][form]!;
+  };
+  const damage = "x:- +Z.9T\n";
+  let compared = 0;
+  let dates = 0;
+
+  const compare = (text: string) => {
+    const expected = timestampFromPattern(text);
+    const actual = timestampFromText(text);
+
+    if (
+      expected === undefined || actual === undefined
+        ? expected !== actual
+        : !Object.is(expected.getTime(), actual.getTime())
+    ) {
+      throw new Error(
+        `timestampFromText(${JSON.stringify(text)}) is ${actual?.toISOString()}, the pattern reads ${expected?.toISOString()}`,
+      );
+    }
+
+    compared += 1;
+    dates += expected ? 1 : 0;
+  };
+
+  for (let round = 0; round < 12_000; round++) {
+    // Years below 100 and past 9999 beside the usual four digits.
+    const era = random(12);
+    const year =
+      era === 0
+        ? pad(random(120), 4)
+        : era === 1
+          ? String(10_000 + random(290_000))
+          : pad(1000 + random(9000), 4);
+    const day = `${year}-${pad(1 + random(12))}-${pad(1 + random(31))}`;
+    const time = `${pad(random(24))}:${pad(random(60))}`;
+    const seconds = random(20) ? `:${pad(random(61))}` : "";
+
+    // Every precision from none to microseconds, with every zone form.
+    for (let precision = 0; precision <= 6; precision++) {
+      const fraction =
+        precision && seconds
+          ? `.${pad(random(10 ** precision), precision)}`
+          : "";
+
+      for (let form = 0; form < 7; form++) {
+        let text = `${day}${random(2) ? "T" : " "}${time}${seconds}${fraction}${zone(form)}${random(25) ? "" : " BC"}`;
+
+        // One text in five is damaged: a character dropped, doubled or replaced.
+        if (random(5) === 0) {
+          const at = random(text.length);
+          const how = random(3);
+
+          text =
+            how === 0
+              ? text.slice(0, at) + text.slice(at + 1)
+              : how === 1
+                ? text.slice(0, at) + text[at] + text.slice(at)
+                : text.slice(0, at) +
+                  damage[random(damage.length)] +
+                  text.slice(at + 1);
+        }
+
+        compare(text);
+      }
+    }
+  }
+
+  expect(compared).toBe(588_000);
+  // Most texts are timestamps: the comparison is not of two refusals.
+  expect(dates).toBeGreaterThan(400_000);
 });

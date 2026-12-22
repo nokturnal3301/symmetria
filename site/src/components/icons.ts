@@ -10,6 +10,7 @@ const paths = {
   table:
     "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 10h18M9 10v10",
   aggregate: "M4 19v-7m7 7V4m7 15V8",
+  benchmarks: "M3 3v18h18M8 17v-5m5 5V7m5 10v-8",
   insert:
     "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM7 12h10m-5-5v10",
   trace:

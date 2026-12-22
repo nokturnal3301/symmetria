@@ -7,11 +7,23 @@ export type BindableSchema = {
 };
 
 export type DatabaseOptions<Model extends BindableSchema> = {
+  /** What `schema()` returned. */
   readonly schema: Model;
+  /**
+   * The connection pool: `postgres()` from `symmetria/pg` or `symmetria/bun`.
+   */
   readonly driver: Driver;
 };
 
-/** Bind a reusable schema to a driver, retaining its inferred query API and scopes. */
+/**
+ * Binds a schema to a connection pool: the returned `db` has the schema's
+ * tables and runs their queries through the driver. `db.$close()` closes
+ * the pool.
+ *
+ * @example
+ * import { postgres } from "symmetria/pg";
+ * const db = createDatabase({ schema: appSchema, driver: postgres({ url: process.env.DATABASE_URL! }) });
+ */
 export const createDatabase = <Model extends BindableSchema>({
   schema: model,
   driver,

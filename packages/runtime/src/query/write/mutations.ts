@@ -29,6 +29,15 @@ import {
   readPredicate,
   valueNode,
 } from "../expressions";
+import {
+  pauseCollecting,
+  resumeCollecting,
+  startCollecting,
+  stopCollecting,
+  unusedConditions,
+  type BuiltConditions,
+} from "../expressions/core";
+import { FOREIGN_WRITE_METHODS, foreignMethods } from "../expressions/idioms";
 import { shapeFrame } from "../select/scope";
 import { type PredicateList } from "../select/types";
 import { joinedFilter } from "../select/joins";
@@ -51,6 +60,13 @@ import {
   PREPARE_QUERY,
   type MutationBinding,
 } from "../select/prepared";
+
+/** What every write inherits; see `FOREIGN_WRITE_METHODS`. */
+export const foreignWrite = foreignMethods(
+  Object.prototype,
+  () => "write",
+  FOREIGN_WRITE_METHODS,
+);
 
 export const createMutation = (
   kind: MutationPlan["kind"],
@@ -78,6 +94,9 @@ export const createMutation = (
     callback: () => Result,
   ): Result => {
     const previous = shapeFrame.bindings;
+    // What a callback of the write builds belongs to no filter callback the
+    // write may be built inside; its own where() collects for itself.
+    const collecting = pauseCollecting();
     shapeFrame.bindings = previous
       ? () => ({ ...previous(), ...local() })
       : local;
@@ -86,6 +105,7 @@ export const createMutation = (
       return callback();
     } finally {
       shapeFrame.bindings = previous;
+      resumeCollecting(collecting);
     }
   };
 
@@ -96,31 +116,52 @@ export const createMutation = (
    */
   const wherePredicate = (
     callback: (row: RuntimeScope[string]) => Predicate | PredicateList,
+    /** The callback as the application wrote it, when `callback` wraps it. */
+    written: unknown,
   ): { description: PredicateDescription; filter: PredicateDescription } => {
-    // An array combines with AND, like the where option of a query.
-    const evaluate = (row: RuntimeScope[string]): Predicate => {
-      const result = callback(row);
+    // An array combines with AND, like the where option of a query. A
+    // condition the callback lost to `&&`, to `!` or to a missing `return`
+    // is refused once its result is read (`a && b` would write the rows of
+    // `b` alone); see `unusedConditions`.
+    const evaluate = (row: RuntimeScope[string]): PredicateDescription => {
+      const outer = startCollecting();
+      let built: BuiltConditions;
+      let result: Predicate | PredicateList;
 
-      return Array.isArray(result) ? and(...result) : (result as Predicate);
+      try {
+        result = callback(row);
+      } finally {
+        built = stopCollecting(outer);
+      }
+
+      // Nothing reads a result that is no condition (`!condition` is
+      // false): what the callback built is reported before the result is.
+      if (!result) {
+        unusedConditions(built, `${kind}() where`, result, written);
+      }
+
+      const description = readPredicate(
+        Array.isArray(result) ? and(...result) : (result as Predicate),
+      );
+
+      unusedConditions(built, `${kind}() where`, result, written);
+
+      return description;
     };
 
     if (!options.context) {
-      const description = readPredicate(
-        ownOccurrences(
-          () => bindings,
-          () => evaluate(scope[root.alias]!),
-        ),
+      const description = ownOccurrences(
+        () => bindings,
+        () => evaluate(scope[root.alias]!),
       );
 
       return { description, filter: description };
     }
 
     const context = options.context(initialPlan(root));
-    const description = readPredicate(
-      ownOccurrences(
-        () => context.plan.bindings,
-        () => evaluate(context.scope()[root.alias]!),
-      ),
+    const description = ownOccurrences(
+      () => context.plan.bindings,
+      () => evaluate(context.scope()[root.alias]!),
     );
 
     if (!context.plan.joins.length) {
@@ -268,6 +309,9 @@ export const createMutation = (
     };
 
     const builder = freeze({
+      // Inherited, never own: `onConflictDoUpdate()` and other libraries'
+      // spellings, each of which throws what to write instead.
+      __proto__: foreignWrite,
       [WITH_EMBEDDINGS]: withEmbeddings,
       returning: (selector?: unknown, ...names: unknown[]) =>
         build(
@@ -293,13 +337,27 @@ export const createMutation = (
         callback: (
           row: RuntimeScope[string],
         ) => Predicate | readonly Predicate[],
+        // The `where` option reaches here inside a callback of the
+        // library's: this is the one the application wrote, whose text
+        // tells a dropped condition from one left out on purpose.
+        written?: unknown,
       ) => {
         if (kind === "insert") {
           throw new Error("symmetria: INSERT has no WHERE clause");
         }
 
+        // `.where({ id: 1 })`: the object form is an option of the write.
+        if (typeof callback !== "function") {
+          throw new Error(
+            `symmetria: ${kind}().where() takes a callback: .where(({ id }) => id.is(1)). An object of equalities is the where option: ${kind === "update" ? "update(values, { where: { id: 1 } })" : "delete({ where: { id: 1 } })"}`,
+          );
+        }
+
         const next = derive(() => {
-          const { description, filter } = wherePredicate(callback);
+          const { description, filter } = wherePredicate(
+            callback,
+            typeof written === "function" ? written : callback,
+          );
           const everyRow = truth(filter, root) === true;
           const filtered =
             !everyRow || !!state.unrestricted || conditioned(state);

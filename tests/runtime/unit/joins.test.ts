@@ -13,7 +13,7 @@ test("callback query emits explicit projections and distinct joins to the same t
   expect(articles.toSQL()).toEqual({
     sql: [
       'SELECT "posts"."title" AS "title", "author"."name" AS "authorName", "editor"."name" AS "editorName"',
-      'FROM "posts" AS "posts"',
+      'FROM "posts"',
       'LEFT JOIN "users" AS "author" ON "posts"."author_id" = "author"."id"',
       'LEFT JOIN "users" AS "editor" ON "posts"."editor_id" = "editor"."id"',
       'WHERE "posts"."title" = $1',
@@ -89,9 +89,9 @@ test("many-to-many left join expands into two left joins through the junction", 
   expect(compiled.sql).toBe(
     [
       'SELECT "posts"."title" AS "title", "tags"."name" AS "tagName"',
-      'FROM "posts" AS "posts"',
-      'LEFT JOIN "post_tags" AS "__symmetria_junction_0" ON "posts"."id" = "__symmetria_junction_0"."post_id"',
-      'LEFT JOIN "tags" AS "tags" ON "__symmetria_junction_0"."tag_id" = "tags"."id"',
+      'FROM "posts"',
+      'LEFT JOIN "post_tags" ON "posts"."id" = "post_tags"."post_id"',
+      'LEFT JOIN "tags" ON "post_tags"."tag_id" = "tags"."id"',
     ].join("\n"),
   );
   const reversed = model
@@ -102,10 +102,10 @@ test("many-to-many left join expands into two left joins through the junction", 
     })
     .toSQL();
   expect(reversed.sql).toContain(
-    'INNER JOIN "post_tags" AS "__symmetria_junction_0" ON "tags"."id" = "__symmetria_junction_0"."tag_id"',
+    'INNER JOIN "post_tags" ON "tags"."id" = "post_tags"."tag_id"',
   );
   expect(reversed.sql).toContain(
-    'INNER JOIN "posts" AS "posts" ON "__symmetria_junction_0"."post_id" = "posts"."id"',
+    'INNER JOIN "posts" ON "post_tags"."post_id" = "posts"."id"',
   );
 });
 
@@ -327,7 +327,7 @@ test("runtime rejects invalid predicates and duplicate joins even when types are
     }),
   ).toThrow(/not a column or relation/);
   // @ts-expect-error compilation requires a projection
-  expect(() => model.posts.toSQL()).toThrow(/select/);
+  expect(() => model.posts.toSQL()).toThrow(/is a table, not a query/);
 });
 
 test("execution is explicit and passes the compiled query to the configured adapter", async () => {

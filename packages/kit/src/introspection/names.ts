@@ -340,6 +340,9 @@ export const conventionalNames = {
   /** Automatic index on one column, named after the column's SQL name. */
   columnIndex: (table: string, column: string) =>
     objectName(table, column, "idx"),
+  /** Automatic index of a junction's second key, which holds both keys. */
+  junctionIndex: (table: string, second: string, first: string) =>
+    objectName(table, second, first, "idx"),
   enumeration: (table: string, column: string) =>
     objectName(table, column, "enum"),
 };

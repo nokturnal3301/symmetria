@@ -5,6 +5,7 @@
  */ import type { Casing } from "symmetria";
 import { normalizeSqlType } from "../migrations/drift";
 import type { CatalogConstraint } from "../migrations/catalog";
+import { definitionText, type UnmanagedObject } from "../migrations/unmanaged";
 import type { IndexDetailRow, PullCatalog } from "./catalog";
 import {
   chooseCasing,
@@ -134,6 +135,22 @@ export const domainValueType = (baseType: string): string | undefined => {
 /** How many names a warning that covers many objects spells out. */
 export const LISTED_NAMES = 10;
 
+/** What a warning says of an object `pull` lists as unmanaged. */
+export const UNMANAGED_NOTE =
+  "it stays in the database as it is and is listed in the module's `unmanaged` export, which the migration config takes; migrations do not create it";
+/** The same, after a message that already says what migrations do. */
+export const UNMANAGED_LISTED =
+  "it is listed in the module's `unmanaged` export, which the migration config takes, so drift and adopt leave it as it is";
+
+/** The entry for a constraint the schema leaves undeclared. */
+export const unmanagedConstraint = (
+  constraint: CatalogConstraint,
+): UnmanagedObject => ({
+  table: constraint.table_name,
+  constraint: constraint.name,
+  definition: definitionText(constraint.definition),
+});
+
 export const renameFix = (table: string, from: string, to: string) =>
   `ALTER TABLE ${quoteSql(table)} RENAME CONSTRAINT ${quoteSql(from)} TO ${quoteSql(to)};`;
 
@@ -166,8 +183,23 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
   const warnings: PullWarning[] = [];
   const skippedTables: PulledSchema["skippedTables"] = [];
   const schemaIndexes: PulledSchema["schemaIndexes"] = [];
+  // What the warnings list as unmanaged, each object once.
+  const unmanaged = new Map<string, UnmanagedObject>();
   const warn = (warning: PullWarning) => {
     warnings.push(warning);
+
+    if (warning.unmanaged) {
+      const { reason: _reason, ...object } = warning.unmanaged;
+      const key = JSON.stringify(
+        Object.entries(object)
+          .filter(([name]) => name !== "generated" && name !== "definition")
+          .sort(([left], [right]) => (left < right ? -1 : 1)),
+      );
+
+      if (!unmanaged.has(key)) {
+        unmanaged.set(key, warning.unmanaged);
+      }
+    }
   };
 
   // Enums of this schema are declared with oneOf(). A column owns its enum when
@@ -270,7 +302,7 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           table: object.name,
           message:
             state === "enabled"
-              ? `"${object.name}" has row-level security enabled${listed}; the schema declares neither, so a database built from this schema leaves every row of the table visible and writable`
+              ? `"${object.name}" has row-level security enabled${listed}; the schema declares neither, so a database built from this schema leaves every row of the table visible and writable. Do not pass rowSecurity: false to schema() unless the application always connects as a role the policies do not apply to: that option promises that no policy hides rows, and count() and exists() then leave out the JOINs that would notice a hidden row. With the option, drift reports the table until the migration config vouches for it: unmanaged: [{ table: ${JSON.stringify(object.name)}, rowSecurity: true }]`
               : `"${object.name}" has ${policies.length === 1 ? "policy" : "policies"} ${quotedList(policies)} but row-level security is not enabled; the schema does not declare policies and migrations neither create nor drop them`,
         });
         break;
@@ -654,7 +686,8 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           table: table.sqlName,
           column: constraint.columns.join(", "),
           object: constraint.name,
-          message: `foreign key "${constraint.name}" is kept as a plain column: ${reason}`,
+          message: `foreign key "${constraint.name}" is kept as a plain column: ${reason}; ${UNMANAGED_NOTE}`,
+          unmanaged: unmanagedConstraint(constraint),
         });
       }
     }
@@ -681,7 +714,8 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           table: table.sqlName,
           column: columnName,
           object: other.name,
-          message: `foreign key "${other.name}" is not declared: "${table.sqlName}.${columnName}" has more than one foreign key and the schema declares one per column, here "${declared.constraint.name}" (${declared.constraint.name === expected ? "the one with the name the schema gives the key" : "the first by name"}); migrations neither create nor drop "${other.name}", and a database built from this schema lacks it (${other.definition})`,
+          message: `foreign key "${other.name}" is not declared: "${table.sqlName}.${columnName}" has more than one foreign key and the schema declares one per column, here "${declared.constraint.name}" (${declared.constraint.name === expected ? "the one with the name the schema gives the key" : "the first by name"}); migrations neither create nor drop "${other.name}", and a database built from this schema lacks it (${other.definition}); ${UNMANAGED_LISTED}`,
+          unmanaged: unmanagedConstraint(other),
         });
       }
     }
@@ -905,14 +939,17 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
       return { unique: true, comments };
     };
 
-    // What `.index` creates: one ascending key with default operator class and
+    // What `.index` creates: ascending keys with default operator class and
     // collation, no storage parameters. Anything else is declared through
     // `.indexes()` with its options.
-    const plainIndexOn = (columnName: string) =>
+    const plainIndexOver = (...columnNames: string[]) =>
       table.indexes.find(
         (entry) =>
-          entry.keys.length === 1 &&
-          entry.keys[0] === columnIdentifier(columnName) &&
+          entry.keys.length === columnNames.length &&
+          columnNames.every(
+            (columnName, position) =>
+              entry.keys[position] === columnIdentifier(columnName),
+          ) &&
           !entry.is_unique &&
           entry.method === "btree" &&
           entry.predicate === null &&
@@ -923,25 +960,84 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           entry.collations.every((collation) => collation === null) &&
           !entry.reloptions?.length,
       );
+    const plainIndexOn = (columnName: string) => plainIndexOver(columnName);
+    /** The index a column or reference gets by itself, if the database has it. */
+    const ownIndex = (columnName: string) => {
+      const candidate = plainIndexOn(columnName);
+
+      return candidate?.index_name ===
+        conventionalNames.columnIndex(table.sqlName, columnName)
+        ? candidate
+        : undefined;
+    };
+    // Notes for the `// pull:` comment of an index declared further down.
+    const indexNotes = new Map<string, string[]>();
+    /**
+     * Whether an index serves every lookup by a column, as the schema reads
+     * it (leadingColumn in the runtime): a btree over every row that leads
+     * with the column itself under its default operator class and collation.
+     */
+    const servesLookups = (entry: IndexDetailRow, columnName: string) =>
+      entry.method === "btree" &&
+      entry.predicate === null &&
+      entry.keys[0] === columnIdentifier(columnName) &&
+      (entry.opclasses[0] ?? null) === null &&
+      (entry.collations[0] ?? null) === null;
 
     const indexFor = (columnName: string, unique: boolean): boolean => {
       if (unique || primaryKeyColumns.includes(columnName)) {
         return false;
       }
 
-      const candidate = plainIndexOn(columnName);
+      const candidate = ownIndex(columnName);
 
-      if (
-        candidate &&
-        candidate.index_name ===
-          conventionalNames.columnIndex(table.sqlName, columnName)
-      ) {
+      if (candidate) {
         consumedIndexes.add(candidate.index_name);
 
         return true;
       }
 
       return false;
+    };
+
+    /**
+     * Whether a reference is declared with its own index. The schema leaves
+     * that index out when another one already serves lookups by the column
+     * (a btree over every row that leads with the column under its default
+     * operator class and collation; see leadingColumn in the runtime). So an
+     * own index the database has next to such an index (what releases before
+     * that rule created) is not the reference's: it is declared like any
+     * other index, under its name, and then is the index that serves the
+     * lookups. Without an own index in the database the answer comes after
+     * the table's indexes are declared (see below).
+     */
+    const referenceIndexFor = (
+      columnName: string,
+      unique: boolean,
+    ): boolean => {
+      if (unique || primaryKeyColumns.includes(columnName)) {
+        return false;
+      }
+
+      const candidate = ownIndex(columnName);
+
+      if (!candidate) {
+        return false;
+      }
+
+      const other = table.indexes.find(
+        (entry) => entry !== candidate && servesLookups(entry, columnName),
+      );
+
+      if (other) {
+        indexNotes.set(candidate.index_name, [
+          `declared because "${other.index_name}" starts with the same column: without this line that index alone serves lookups by it`,
+        ]);
+      } else {
+        consumedIndexes.add(candidate.index_name);
+      }
+
+      return true;
     };
 
     for (const column of table.columns) {
@@ -964,7 +1060,7 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
             : { column: reference.column }),
           nullable: !column.not_null,
           unique,
-          index: indexFor(column.column_name, unique),
+          index: referenceIndexFor(column.column_name, unique),
           comments,
         };
         const onDelete = ON_DELETE[reference.constraint.on_delete];
@@ -1063,32 +1159,59 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
         return rank(left) - rank(right);
       });
 
-      const second = declared.members[1] as PulledReference;
+      const [first, second] = declared.members as [
+        PulledReference,
+        PulledReference,
+      ];
       second.index = false;
-      const leading = table.indexes.find(
-        (entry) =>
-          entry.keys[0] === columnIdentifier(second.sqlName) ||
-          entry.keys[0]?.startsWith(`${columnIdentifier(second.sqlName)} `),
+      // The schema gives a junction an index on its second key and its
+      // first, `<table>_<second>_<first>_idx`, unless lookups by the second
+      // key already have an index by the rule every reference follows: the
+      // key is unique, or a declared index serves them (see servesLookups).
+      // So that index is the automatic one only when no other index serves
+      // them; next to one that does, it is declared like any other, and the
+      // junction then gets none by itself. A partial index, an expression,
+      // another method or a named operator class stands for nothing.
+      const serving = table.indexes.filter((entry) =>
+        servesLookups(entry, second.sqlName),
       );
-      const expected = conventionalNames.columnIndex(
+      const expected = conventionalNames.junctionIndex(
         table.sqlName,
         second.sqlName,
+        first.sqlName,
       );
 
       // Prisma names a junction's key `_AToB_AB_pkey`; the schema derives `_AToB_pkey`.
       primaryKeyName(table, declared, warn);
 
-      if (leading && plainIndexOn(second.sqlName)?.index_name === expected) {
-        consumedIndexes.add(expected);
-      } else if (!leading) {
-        warn({
-          code: "junction-index",
-          table: table.sqlName,
-          column: second.sqlName,
-          object: expected,
-          message: `junction "${table.sqlName}" gets an automatic index "${expected}" on its second key, which the database does not have`,
-          fix: `CREATE INDEX ${quoteSql(expected)} ON ${quoteSql(table.sqlName)} (${quoteSql(second.sqlName)});`,
-        });
+      // A unique second key has its constraint's index: the schema adds none.
+      if (!second.unique) {
+        if (
+          serving.length === 1 &&
+          serving[0]!.index_name === expected &&
+          plainIndexOver(second.sqlName, first.sqlName) === serving[0]
+        ) {
+          consumedIndexes.add(expected);
+        } else if (!serving.length) {
+          warn({
+            code: "junction-index",
+            table: table.sqlName,
+            column: second.sqlName,
+            object: expected,
+            message: `junction "${table.sqlName}" gets an automatic index "${expected}" on its second key and its first, which the database does not have`,
+            fix: `CREATE INDEX ${quoteSql(expected)} ON ${quoteSql(table.sqlName)} (${quoteSql(second.sqlName)}, ${quoteSql(first.sqlName)});`,
+          });
+        } else {
+          // The index on the second key alone, as releases before the
+          // two-key index created it: declared as the database has it.
+          const earlier = ownIndex(second.sqlName);
+
+          if (earlier) {
+            indexNotes.set(earlier.index_name, [
+              `the one-column index of an earlier release: without this line the junction gets "${expected}" on both keys`,
+            ]);
+          }
+        }
       }
     } else {
       primaryKey(table, declared, warn);
@@ -1134,7 +1257,8 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           code: "unique-constraint",
           table: table.sqlName,
           object: constraint.name,
-          message: `${described} is NULLS NOT DISTINCT${deferred ? ` and ${deferred}` : ""}, which the schema cannot declare; the constraint stays undeclared, and a database built from this schema lacks it`,
+          message: `${described} is NULLS NOT DISTINCT${deferred ? ` and ${deferred}` : ""}, which the schema cannot declare; the constraint stays undeclared, and a database built from this schema lacks it; ${UNMANAGED_LISTED}`,
+          unmanaged: unmanagedConstraint(constraint),
         });
       } else if (deferred) {
         // No fix either: replacing the constraint by the index would make
@@ -1143,7 +1267,8 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           code: "unique-constraint",
           table: table.sqlName,
           object: constraint.name,
-          message: `${described} is ${deferred}, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the ${constraint.initially_deferred ? "transaction" : "statement (or of the transaction, after SET CONSTRAINTS)"}: a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared`,
+          message: `${described} is ${deferred}, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the ${constraint.initially_deferred ? "transaction" : "statement (or of the transaction, after SET CONSTRAINTS)"}: a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared; ${UNMANAGED_LISTED}`,
+          unmanaged: unmanagedConstraint(constraint),
         });
       } else {
         warn({
@@ -1158,6 +1283,7 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
       if (row) {
         declareIndex(row, indexTools, {
           exact: true,
+          owned: true,
           ...(deferred
             ? {
                 comments: [
@@ -1191,7 +1317,8 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
         code: "exclusion",
         table: table.sqlName,
         object: constraint.name,
-        message: `exclusion constraint "${constraint.name}" cannot be declared`,
+        message: `exclusion constraint "${constraint.name}" cannot be declared; ${UNMANAGED_NOTE}`,
+        unmanaged: unmanagedConstraint(constraint),
       });
     }
 
@@ -1207,7 +1334,40 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
         continue;
       }
 
-      declareIndex(index, indexTools, {});
+      const notes = indexNotes.get(index.index_name);
+
+      declareIndex(index, indexTools, notes ? { comments: notes } : {});
+    }
+
+    // A reference without an own index in the database is declared with
+    // `.noIndex`, unless a declared index leads with its column: the schema
+    // then gives the reference no index either, and nothing needs saying.
+    if (!table.junction) {
+      const tableIndexes = [
+        ...declared.indexes,
+        ...schemaIndexes
+          .filter((entry) => entry.table === declared.key)
+          .map((entry) => entry.index),
+      ];
+
+      for (const member of declared.members) {
+        if (
+          member.kind === "reference" &&
+          !member.index &&
+          !member.unique &&
+          !primaryKeyColumns.includes(member.sqlName) &&
+          tableIndexes.some(
+            (index) =>
+              index.method === "btree" &&
+              !index.where &&
+              index.keys[0]?.kind === "column" &&
+              index.keys[0].source === `${member.key}Id` &&
+              !index.keys[0].opclass,
+          )
+        ) {
+          member.index = true;
+        }
+      }
     }
 
     tables.push(declared);
@@ -1234,6 +1394,34 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
     });
   }
 
+  // COMMENT ON text of the declared tables and their columns: the schema has
+  // no place for it, and one entry says how much is left behind.
+  const comments = (catalog.comments ?? []).filter((row) =>
+    declaredTables.has(row.table_name),
+  );
+
+  if (comments.length) {
+    const onTables = comments.filter((row) => row.column_name === null);
+    const onColumns = comments.filter((row) => row.column_name !== null);
+    const counted = (count: number, what: string) =>
+      `${count} on ${count === 1 ? `a ${what}` : `${what}s`}`;
+    const names = comments.map((row) =>
+      row.column_name === null
+        ? row.table_name
+        : `${row.table_name}.${row.column_name}`,
+    );
+
+    warn({
+      code: "comment",
+      message: `${comments.length} ${comments.length === 1 ? "comment" : "comments"} (${[
+        ...(onTables.length ? [counted(onTables.length, "table")] : []),
+        ...(onColumns.length ? [counted(onColumns.length, "column")] : []),
+      ].join(
+        ", ",
+      )}) ${comments.length === 1 ? "is" : "are"} not carried over: the schema has no place for COMMENT ON text, so the generated module does not hold ${comments.length === 1 ? "it" : "them"} and a database built from this schema lacks ${comments.length === 1 ? "it" : "them"}; the database keeps ${comments.length === 1 ? "its comment" : "its comments"} (${listedNames(names)})`,
+    });
+  }
+
   for (const extension of catalog.extensions) {
     if (
       extension.schema !== catalog.schemaName &&
@@ -1256,5 +1444,6 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
     extensions: catalog.extensions.map((extension) => extension.name),
     skippedTables,
     warnings,
+    unmanaged: [...unmanaged.values()],
   };
 };

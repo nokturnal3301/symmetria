@@ -59,24 +59,34 @@ const rethrow = (error: unknown): never => {
 };
 
 /**
- * The pool whose database failures are `QueryError`s. The adapters see their
- * own driver errors first (to discard a broken connection); everything above
- * them, and the application, gets the class.
+ * The pool whose database failures are `QueryError`s that name the statement
+ * they answer. The adapters see their own driver errors first (to discard a
+ * broken connection); everything above them, and the application, gets the
+ * class.
  */
-const classified = (pool: PostgresPool): PostgresPool => ({
-  execute: (query) => pool.execute(query).catch(rethrow),
-  connect: async () => {
-    const connection = await pool.connect().catch(rethrow);
+const classified = (pool: PostgresPool): PostgresPool => {
+  const execute =
+    (run: PostgresConnection["execute"]): PostgresConnection["execute"] =>
+    (query) =>
+      run(query).catch((error: unknown) => {
+        throw queryError(error, query);
+      });
 
-    return {
-      ...connection,
-      execute: (query) => connection.execute(query).catch(rethrow),
-    };
-  },
-  cancel: (pid) => pool.cancel(pid),
-  close: () => pool.close(),
-  max: pool.max,
-});
+  return {
+    execute: execute((query) => pool.execute(query)),
+    connect: async () => {
+      const connection = await pool.connect().catch(rethrow);
+
+      return {
+        ...connection,
+        execute: execute((query) => connection.execute(query)),
+      };
+    },
+    cancel: (pid) => pool.cancel(pid),
+    close: () => pool.close(),
+    max: pool.max,
+  };
+};
 
 /** SQL compilation and row codecs are shared; adapters own only the transport. */
 export const createPostgresDriver = (

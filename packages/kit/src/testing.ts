@@ -18,6 +18,7 @@ import {
 export type TestDatabaseOptions<Model> = {
   /** PostgreSQL connection URL; the test schema is created inside this database. */
   readonly url: string;
+  /** What `schema()` returned: its tables are created in the test schema. */
   readonly schema: Model;
   /** Prefix of the generated schema name (default "symmetria_test"). */
   readonly prefix?: string;
@@ -33,7 +34,11 @@ export type TestDatabaseOptions<Model> = {
 };
 
 export type TestDatabase<Model extends BindableSchema> = {
+  /**
+   * The schema bound to the test pool: what `createDatabase()` would return.
+   */
   readonly database: ReturnType<Model[typeof SCHEMA_BIND]>;
+  /** The test pool itself. */
   readonly driver: PostgresDriver;
   /** The isolated PostgreSQL schema that holds the tables. */
   readonly namespace: string;
@@ -130,6 +135,12 @@ const installExtensions = async (
  * fresh pool whose search_path points at it, and dropped on close(). The
  * extensions the declaration needs are installed when missing, and their
  * schemas follow the test schema on the search_path.
+ *
+ * @example
+ * import { testDatabase } from "symmetria-kit/testing";
+ * const fixture = await testDatabase({ url: process.env.TEST_DATABASE_URL!, schema: appSchema });
+ * await fixture.database.users.insert({ email: "ada@x.io", name: "Ada" });
+ * await fixture.close();
  */
 export const testDatabase = async <
   Model extends BindableSchema & { readonly $snapshot: () => SchemaSnapshot },

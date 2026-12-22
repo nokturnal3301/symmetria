@@ -12,7 +12,9 @@ import {
   collectDataErrors,
   dataError,
   throwDataErrors,
+  valueSubject,
 } from "../codecs/deferred";
+import { callSite, withoutCallSite, type CallSite } from "../../call-site";
 import { compileTemplate, executeCompiled } from "../compile";
 import { batchCollectors } from "../plan/batching";
 import {
@@ -27,6 +29,8 @@ import {
   type ScopePredicate,
   type ValueNode,
 } from "../expressions";
+import { objectForScalar } from "../expressions/idioms";
+import { ValueError } from "../../errors";
 import { createMutation } from "../write/mutations";
 import { upsertFields, upsertKey } from "../write/upsert";
 import type { AtomicRunner, MutationOptions } from "../write/types";
@@ -38,11 +42,18 @@ import type {
   TableBinding,
 } from "../plan/types";
 import { executorProfiling } from "../../observability/profiling";
-import { boundMethodDescriptors, extendBuilder } from "../expressions/callable";
+import { boundMethodDescriptors } from "../expressions/callable";
 import { createContext } from "./context";
 import type { ShapeCallback } from "./joins";
 import { equalityPredicates, plainRecord, takesArray } from "./shape";
-import { createQueryFactory } from "./query";
+import {
+  createQuery,
+  queryPrototype,
+  queryState,
+  readFailure,
+  readRow,
+  type QueryBinding,
+} from "./query";
 import {
   NO_SCOPES,
   createTableRegistry,
@@ -98,7 +109,10 @@ const restricted = (
 
   for (const name of Object.keys(options)) {
     if (name !== "where") {
-      throw new Error(`symmetria: unknown ${kind}() option "${name}"`);
+      // `delete({ id: 1 })`: a filter given as the options themselves.
+      throw new Error(
+        `symmetria: unknown ${kind}() option "${name}"; the option is where: ${kind}(${kind === "update" ? "values, " : ""}{ where: { id: 1 } })`,
+      );
     }
   }
 
@@ -108,7 +122,11 @@ const restricted = (
     return mutation;
   }
 
-  return (mutation as WriteBuilder).where((row) => {
+  return (
+    mutation as WriteBuilder & {
+      where(callback: (row: never) => unknown, written: unknown): object;
+    }
+  ).where((row: RuntimeScope[string]) => {
     const value = typeof where === "function" ? where(row) : where;
 
     if (!plainRecord(value)) {
@@ -130,7 +148,7 @@ const restricted = (
 
     // One condition is that condition, as `.where()` would write it.
     return predicates.length === 1 ? predicates[0] : predicates;
-  });
+  }, where);
 };
 
 /** A lookup as `get()` and `find()` use it. */
@@ -145,6 +163,12 @@ type LookupKey = {
   readonly keys: readonly ColumnSnapshot[];
   readonly values: readonly unknown[];
 };
+
+/**
+ * How a lookup reads its row: `one()` and `maybeOne()` ask for two rows and
+ * refuse a second one, `first()` asks for one.
+ */
+type LookupRead = "one" | "maybeOne" | "first";
 
 /** A whole-row key lookup compiled once: its plan, SQL and where the key's values go. */
 type LookupTemplate = {
@@ -180,9 +204,80 @@ const lookupsOf = (schemaTables: SchemaTables, tableName: string) => {
   return lookups;
 };
 
+/**
+ * `byId(7).one()` is `get(7)`: while a lookup is still the plan its table
+ * built for the key (no shape, no options), its row comes from the statement
+ * compiled once for that key. `byId(7).first()` likewise, from the same
+ * statement with its own LIMIT 1. A plan belongs to one table of one bound
+ * database, so one map serves them all.
+ */
+const lookupKeys = new WeakMap<SelectPlan, LookupKey>();
+
+/** What a table of one bound database does for its key lookups; kept on each of them. */
+type TableLookups = {
+  readonly row: (
+    handle: QueryHandle,
+    read: LookupRead,
+  ) => Promise<Record<string, unknown> | null>;
+  readonly update: (
+    handle: QueryHandle,
+    values:
+      | Record<string, unknown>
+      | ((row: RuntimeScope[string]) => Record<string, unknown>),
+    options: unknown,
+  ) => object;
+  readonly delete: (handle: QueryHandle, options: unknown) => object;
+};
+
+const lookupsOfHandle = (handle: QueryHandle): TableLookups =>
+  queryState(handle).owner as TableLookups;
+
+/**
+ * The methods of a key lookup beside a query's own, on one prototype for
+ * every table of every bound database: each reads its table from the lookup.
+ */
+const lookupPrototype: object = Object.freeze(
+  Object.create(
+    queryPrototype,
+    boundMethodDescriptors({
+      one(this: QueryHandle) {
+        return lookupsOfHandle(this).row(this, "one");
+      },
+      maybeOne(this: QueryHandle) {
+        return lookupsOfHandle(this).row(this, "maybeOne");
+      },
+      first(this: QueryHandle) {
+        return lookupsOfHandle(this).row(this, "first");
+      },
+      update(
+        this: QueryHandle,
+        values:
+          | Record<string, unknown>
+          | ((row: RuntimeScope[string]) => Record<string, unknown>),
+        options?: unknown,
+      ) {
+        return lookupsOfHandle(this).update(this, values, options);
+      },
+      delete(this: QueryHandle, options?: unknown) {
+        return lookupsOfHandle(this).delete(this, options);
+      },
+    }),
+  ),
+);
+
+/** A table's own members, beside what every query has. */
+export type TableMembers = Readonly<Record<string, unknown>>;
+
 /** The table handles of one bound database, each created when first asked for. */
 export type QueryTables = {
-  readonly table: (tableName: string) => object;
+  /**
+   * A table's handle. `extend` adds to the members it is made with (or
+   * replaces some), in one step: a handle is built once and then frozen.
+   */
+  readonly table: (
+    tableName: string,
+    extend?: (members: TableMembers) => TableMembers,
+  ) => object;
   /**
    * Runs a table's `$scope()` callback now, so a mistake in it is reported
    * by `$scope()` itself rather than by the first query on that table.
@@ -204,12 +299,8 @@ export const createQueryTables = (
 ): QueryTables => {
   const profile = executorProfiling(executor);
   const registry = createTableRegistry(schemaTables, scopes);
-  const { createQuery, queryPrototype } = createQueryFactory(
-    registry,
-    executor,
-    profile,
-    hold,
-  );
+  // What every query of this database carries: nothing else is built for it.
+  const bound: QueryBinding = { registry, executor, profile, hold };
 
   const roots = new Map<string, { root: TableBinding; plan: SelectPlan }>();
 
@@ -226,7 +317,10 @@ export const createQueryTables = (
     return entry;
   };
 
-  const createTable = (table: TableSnapshot): object => {
+  const createTable = (
+    table: TableSnapshot,
+    extend?: (members: TableMembers) => TableMembers,
+  ): object => {
     const { root, plan: rootPlan } = rootOf(table.name);
     const lookupTemplates = lookupsOf(schemaTables, table.name);
     const mutationOptions: MutationOptions = freeze({
@@ -234,73 +328,51 @@ export const createQueryTables = (
       scope: () => registry.scopePredicates(root),
       context: (plan: SelectPlan) => createContext(registry, plan),
     });
-    // `byId(7).one()` is `get(7)`: while the lookup is still the plan
-    // keyLookup built (no shape, no options), its row comes from the statement
-    // compiled once for the key.
-    const lookupKeys = new WeakMap<SelectPlan, LookupKey>();
-    // Starts when awaited, as the query's own one() does.
-    const lookupRow = (handle: QueryHandle, required: boolean) => {
-      const key = lookupKeys.get(handle[QUERY_STATE].plan);
+    const lookups: TableLookups = {
+      // Starts when awaited, as the query's own one() does.
+      row: (handle, read) => {
+        const state = queryState(handle);
+        const key = lookupKeys.get(state.plan);
+        // A lookup and its terminal are written as one expression
+        // (`byId(7).one()`): where the lookup was made is where its row
+        // was asked for.
+        const site = state.site ?? callSite();
 
-      return deferredRead(
-        () =>
-          key && canCompileRow(key)
-            ? compiledRow(key, required)
-            : (
-                Reflect.get(
-                  queryPrototype,
-                  required ? "one" : "maybeOne",
-                  handle,
-                ) as () => Promise<Record<string, unknown> | null>
-              )(),
-        executor,
-      );
+        return deferredRead(
+          () =>
+            key && canCompileRow(key)
+              ? compiledRow(key, read, site)
+              : readRow(handle, read, site),
+          executor,
+        );
+      },
+      update: (handle, values, options) => {
+        const plan = handle[QUERY_STATE].plan;
+
+        return restricted(
+          "update",
+          createMutation("update", plan.root, values, executor, {
+            ...mutationOptions,
+            scope: () => plan.predicates,
+            ...(plan.failure ? { failure: plan.failure } : {}),
+          }),
+          options,
+        );
+      },
+      delete: (handle, options) => {
+        const plan = handle[QUERY_STATE].plan;
+
+        return restricted(
+          "delete",
+          createMutation("delete", plan.root, {}, executor, {
+            ...mutationOptions,
+            scope: () => plan.predicates,
+            ...(plan.failure ? { failure: plan.failure } : {}),
+          }),
+          options,
+        );
+      },
     };
-    const lookupPrototype = Object.freeze(
-      Object.create(
-        queryPrototype,
-        boundMethodDescriptors({
-          one(this: QueryHandle) {
-            return lookupRow(this, true);
-          },
-          maybeOne(this: QueryHandle) {
-            return lookupRow(this, false);
-          },
-          update(
-            this: QueryHandle,
-            values:
-              | Record<string, unknown>
-              | ((row: RuntimeScope[string]) => Record<string, unknown>),
-            options?: unknown,
-          ) {
-            const plan = this[QUERY_STATE].plan;
-
-            return restricted(
-              "update",
-              createMutation("update", plan.root, values, executor, {
-                ...mutationOptions,
-                scope: () => plan.predicates,
-                ...(plan.failure ? { failure: plan.failure } : {}),
-              }),
-              options,
-            );
-          },
-          delete(this: QueryHandle, options?: unknown) {
-            const plan = this[QUERY_STATE].plan;
-
-            return restricted(
-              "delete",
-              createMutation("delete", plan.root, {}, executor, {
-                ...mutationOptions,
-                scope: () => plan.predicates,
-                ...(plan.failure ? { failure: plan.failure } : {}),
-              }),
-              options,
-            );
-          },
-        }),
-      ),
-    );
 
     /**
      * Key lookups build their plan directly instead of materializing a column
@@ -321,11 +393,14 @@ export const createQueryTables = (
       }
 
       return createQuery(
+        bound,
         failure ? freeze({ ...plan, failure }) : plan,
         false,
         false,
         lookupPrototype,
         plan.root === root,
+        callSite(),
+        lookups,
       );
     };
 
@@ -357,12 +432,33 @@ export const createQueryTables = (
           )
         ) {
           dataError(
-            new Error(
+            new ValueError(
               `symmetria: ${label} "${keys[position]!.name}" takes one value, received an array`,
+              "invalid",
+              table.name,
+              keys[position]!.name,
             ),
           );
 
           return null;
+        }
+
+        // `find({ email: { contains: "x" } })`: a key is one value.
+        if (typeof value === "object" && value !== null && !node) {
+          const refused = objectForScalar(
+            value,
+            keys[position]!.sqlType,
+            binding.codecs[keys[position]!.name],
+            `${label} "${keys[position]!.name}"`,
+            table.name,
+            keys[position]!.name,
+          );
+
+          if (refused) {
+            dataError(refused);
+
+            return null;
+          }
         }
 
         if (value !== null && value !== undefined) {
@@ -370,8 +466,11 @@ export const createQueryTables = (
         }
 
         dataError(
-          new Error(
+          new ValueError(
             `symmetria: ${label} "${keys[position]!.name}" cannot be null or undefined`,
+            "null",
+            table.name,
+            keys[position]!.name,
           ),
         );
 
@@ -404,7 +503,15 @@ export const createQueryTables = (
         });
 
       const predicates = keys.map((column, position): PredicateDescription => {
-        const right = valueNode(values[position], binding.codecs[column.name]);
+        // A key its column's codec rejects names the column.
+        const outer = valueSubject([table.name, column.name]);
+        let right: ValueNode;
+
+        try {
+          right = valueNode(values[position], binding.codecs[column.name]);
+        } finally {
+          valueSubject(outer);
+        }
 
         return freeze({
           kind: "comparison",
@@ -688,9 +795,14 @@ export const createQueryTables = (
 
     const compiledRow = (
       key: LookupKey,
-      required: boolean,
+      read: LookupRead,
+      site: CallSite | undefined,
     ): Promise<Record<string, unknown> | null> => {
-      const name = key.keys.map((column) => column.name).join("\0");
+      const required = read === "one";
+      // first() sends LIMIT 1 and takes the row as it comes; the others send
+      // LIMIT 2 and refuse a second row. A column name holds no "\0".
+      const rowLimit = read === "first" ? 1 : 2;
+      const name = `${rowLimit}\0${key.keys.map((column) => column.name).join("\0")}`;
       let template = lookupTemplates.get(name);
 
       if (!template) {
@@ -716,7 +828,7 @@ export const createQueryTables = (
               });
             }),
           ),
-          2,
+          rowLimit,
         );
         const statement = compileTemplate(plan, (node) => node);
 
@@ -735,20 +847,41 @@ export const createQueryTables = (
       }
 
       const { plan, sql, slots } = template;
-      const parameters = throwDataErrors(() =>
-        slots.map((slot) =>
-          cloneParameter(
-            "position" in slot
-              ? encodeValue(key.values[slot.position], slot.codec)
-              : slot.value,
-          ),
-        ),
-      );
+      let parameters: unknown[];
 
-      return executeCompiled(plan, { sql, parameters }, executor).then(
+      try {
+        parameters = throwDataErrors(() =>
+          slots.map((slot) => {
+            if (!("position" in slot)) {
+              return cloneParameter(slot.value);
+            }
+
+            // A key its column's codec rejects names the column.
+            const outer = valueSubject([
+              table.name,
+              key.keys[slot.position]!.name,
+            ]);
+
+            try {
+              return cloneParameter(
+                encodeValue(key.values[slot.position], slot.codec),
+              );
+            } finally {
+              valueSubject(outer);
+            }
+          }),
+        );
+      } catch (error) {
+        throw readFailure(error, site);
+      }
+
+      return executeCompiled(plan, { sql, parameters }, executor, 0, site).then(
         ({ rows }) => {
-          if (rows.length > 1 || (required && !rows.length)) {
-            throw rowCountError(plan, rows.length, required);
+          if (
+            read !== "first" &&
+            (rows.length > 1 || (required && !rows.length))
+          ) {
+            throw readFailure(rowCountError(plan, rows.length, required), site);
           }
 
           return rows[0] ?? null;
@@ -773,14 +906,23 @@ export const createQueryTables = (
         // values can wait for the compiled lookup to bind them at execution.
         const key = resolveKey(value);
         if (shape === undefined && key && canCompileRow(key)) {
-          return deferredRead(() => compiledRow(key, required), executor);
+          // Where get() or find() was called, for the stack of a failure.
+          const site = callSite();
+
+          return deferredRead(
+            () => compiledRow(key, required ? "one" : "maybeOne", site),
+            executor,
+          );
         }
-        lookup = (
-          key ? keyLookup(key.label, key.keys, key.values) : byId(value)
-        ) as LookupQuery;
-        if (shape !== undefined) {
-          lookup = lookup(shape);
-        }
+        // The lookup is a step of this read, whose terminal below records
+        // where the read was asked for.
+        lookup = withoutCallSite(() => {
+          const keyed = (
+            key ? keyLookup(key.label, key.keys, key.values) : byId(value)
+          ) as LookupQuery;
+
+          return shape === undefined ? keyed : keyed(shape);
+        });
       } catch (error) {
         return deferredRead(() => Promise.reject(error), executor);
       }
@@ -788,7 +930,7 @@ export const createQueryTables = (
       return required ? lookup.one() : lookup.maybeOne();
     };
 
-    return extendBuilder(createQuery(rootPlan, true, true), {
+    const members: TableMembers = {
       shape: (callback: ShapeCallback) => {
         if (typeof callback !== "function") {
           throw new Error("symmetria: shape() requires a synchronous callback");
@@ -836,17 +978,31 @@ export const createQueryTables = (
           createMutation("delete", root, {}, executor, mutationOptions),
           options,
         ),
-    });
+    };
+
+    // The table is a query of its own rows with these members as its own,
+    // enumerable ones, made in one step.
+    return createQuery(
+      bound,
+      rootPlan,
+      true,
+      true,
+      queryPrototype,
+      false,
+      undefined,
+      undefined,
+      extend ? extend(members) : members,
+    );
   };
 
   const handles = new Map<string, object>();
 
   return {
-    table: (tableName) => {
+    table: (tableName, extend) => {
       let handle = handles.get(tableName);
 
       if (!handle) {
-        handle = createTable(registry.tablesByName.get(tableName)!);
+        handle = createTable(registry.tablesByName.get(tableName)!, extend);
         handles.set(tableName, handle);
       }
 

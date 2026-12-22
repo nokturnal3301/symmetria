@@ -79,6 +79,11 @@ const vectorColumn = (type: "vector" | "halfvec", dimensions?: number) => {
 /**
  * `vector(1536)` column: embeddings written and read as `number[]`. Dimensions are
  * optional (`vector()` accepts any length) but indexes require a fixed size.
+ *
+ * @example
+ * import { vector } from "symmetria/vector";
+ * const notes = table({ id: int.auto, body: text, embedding: vector(1536) });
+ * schema({ notes }, { extensions: ["vector"] });
  */
 export const vector = (dimensions?: number) =>
   vectorColumn("vector", dimensions);
@@ -89,6 +94,10 @@ export const vector = (dimensions?: number) =>
  * about half the space, and HNSW indexes take up to 4,000 dimensions
  * instead of 2,000; the ranking hardly changes. Indexes use the `halfvec_…`
  * operator classes, such as `halfvec_cosine_ops`.
+ *
+ * @example
+ * import { halfvec } from "symmetria/vector";
+ * table({ id: int.auto, embedding: halfvec(3072) });
  */
 export const halfvec = (dimensions?: number) =>
   vectorColumn("halfvec", dimensions);

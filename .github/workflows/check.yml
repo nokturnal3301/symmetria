@@ -15,6 +15,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The sitemap dates each page by the last commit to its source.
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
@@ -27,6 +30,13 @@ jobs:
       - run: bun install --cwd site --frozen-lockfile
       - run: bunx tsc -p site
       - run: bun run --cwd site build
+        env:
+          # Optional repository variables (Settings → Secrets and variables →
+          # Actions → Variables): the address of a custom domain, and the
+          # token of Search Console's "HTML tag" verification.
+          SITE_URL: ${{ vars.SITE_URL }}
+          GOOGLE_SITE_VERIFICATION: ${{ vars.GOOGLE_SITE_VERIFICATION }}
+      - run: bun run --cwd site check
       - run: bun run --cwd vscode build
       - name: Upload documentation and playground
         if:

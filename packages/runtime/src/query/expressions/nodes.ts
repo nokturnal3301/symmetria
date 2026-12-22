@@ -57,6 +57,8 @@ export declare const SCALAR_VALUE: unique symbol;
 export type ColumnTraits = {
   readonly stored?: unknown;
   readonly numeric?: "float" | "json" | "raw";
+  /** A `date` column or expression, which an interval moves. */
+  readonly date?: true;
   readonly fields?: { readonly [name: string]: ColumnTraits };
   /** The traits of one element of an array of `jsonb(schema)`. */
   readonly element?: ColumnTraits;
@@ -96,7 +98,18 @@ export type StoredFields<Value, Fields> = Value extends readonly (infer Row)[]
  */
 export type TraitedRow<Row, Traits> = keyof Traits extends never
   ? Row
-  : Row & { readonly [ROW_TRAITS]?: Traits };
+  : // The traits are listed column by column, not passed on as the type
+    // that computed them: applied to a table's whole definition, that type
+    // could not be written into the declarations of an exported write.
+    Row & RowTraits<{ [Name in keyof Traits]: Traits[Name] }>;
+
+/**
+ * The traits of a row's columns, under a symbol no row has. Named, so that
+ * the declarations of an exported write refer to it by its name: the same
+ * key written out cannot be put into a `.d.ts` at all. An alias and no
+ * interface: a row is still a `Record<string, unknown>`.
+ */
+export type RowTraits<Traits> = { readonly [ROW_TRAITS]?: Traits };
 
 /** The traits a traited row records for one of its columns. */
 export type RowColumnTraits<Row, Name> = Row extends {
@@ -115,6 +128,12 @@ export type ValueNode =
       readonly value: unknown;
       readonly cast?: string;
       readonly sqlType?: string;
+      /**
+       * A key of the JSON path a `set()` writes to. A statement writes it
+       * out as the text literal a path that reads the key has, and a page
+       * cursor's shape binds it, the form earlier versions sent.
+       */
+      readonly pathKey?: true;
     }
   | {
       readonly kind: "raw";

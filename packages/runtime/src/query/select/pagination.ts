@@ -1,8 +1,12 @@
-import { createHash } from "node:crypto";
-import { ARRAY_DIMENSIONS } from "../codecs";
+import { ARRAY_DIMENSIONS, createRowDecoder } from "../codecs";
+import { throwDataErrors } from "../codecs/deferred";
 import { canonicalType } from "../codecs/type-names";
-import { compileShape, executePlan } from "../compile";
-import type { PredicateDescription, ValueNode } from "../expressions";
+import { compileShape, executePlan, quoteIdentifier } from "../compile";
+import type {
+  ExpressionDescription,
+  PredicateDescription,
+  ValueNode,
+} from "../expressions";
 import type {
   OrderingDescription,
   QueryExecutor,
@@ -11,11 +15,15 @@ import type {
 } from "../plan/types";
 import { derivedBinding } from "../plan/derived";
 import { exactDistanceOrder } from "../plan/distance";
+import { freeze } from "../plan/freeze";
+import { conjuncts } from "../plan/joined-rows";
+import { rebindPlan } from "../plan/occurrence";
 import { postgresRenderer } from "../compile/postgres/render";
 import { expressionSqlType, valueSqlType } from "../plan/metadata";
 import { childNodes, containsNode } from "../plan/traverse";
-import { exactTextParts } from "../write/nested-input";
-import { primaryKeyColumns } from "../../schema/assembly";
+import { compareDecimals, exactTextParts } from "../write/nested-input";
+import { sha256Hex } from "../../hash";
+import { primaryKeyColumns, type ColumnSnapshot } from "../../schema/assembly";
 
 /** What a cursor needs to know about each ORDER BY position. */
 type CursorColumn = {
@@ -462,6 +470,782 @@ const reversed = (ordering: OrderingDescription): OrderingDescription => {
   };
 };
 
+/** Whether NULLs come before the values in this ORDER BY entry. */
+const nullsFirst = (ordering: OrderingDescription): boolean =>
+  (ordering.nulls ?? postgresRenderer.nullsDefault(ordering.direction)) ===
+  "FIRST";
+
+/**
+ * The rows that follow a cursor, as alternatives no two of which share a row;
+ * each is a list of conditions that all hold. The keys before some position
+ * equal the cursor's values: `=`, or IS NULL for a NULL value, which is what
+ * IS NOT DISTINCT FROM answers for either and what an index serves. The key
+ * at that position is further along: after the cursor's value in its
+ * direction, and a run of NOT NULL keys sorted one way as one row comparison,
+ * which is every "the keys before are equal and this one is further" of the
+ * run. A key that may be NULL is compared by itself, never inside a row
+ * comparison, and no comparison passes its NULL rows: where NULLs sort last
+ * they are one more alternative, and a NULL cursor value where NULLs sort
+ * first has the alternative of the rows that hold a value. PostgreSQL reads
+ * each alternative as one range of an index that serves the ORDER BY. Keys
+ * that are all NOT NULL and sorted one way make a single alternative, the
+ * row comparison earlier versions sent.
+ */
+const rowsAfter = (
+  ordering: readonly OrderingDescription[],
+  columns: readonly CursorColumn[],
+  values: readonly (string | null)[],
+  bound: (value: unknown, position: number) => ValueNode,
+): PredicateDescription[][] => {
+  const key = (position: number): ValueNode =>
+    ordering[position]!.expression.node;
+  const tuple = (nodes: ValueNode[]): ValueNode =>
+    nodes.length === 1 ? nodes[0]! : { kind: "tuple", values: nodes };
+  const absent = (position: number): PredicateDescription => ({
+    kind: "nullCheck",
+    value: key(position),
+    negated: false,
+  });
+  /** The keys before `end` are the cursor's. */
+  const same = (end: number): PredicateDescription[] =>
+    values.slice(0, end).map((value, position) =>
+      value === null
+        ? absent(position)
+        : {
+            kind: "comparison",
+            left: key(position),
+            operator: "=",
+            right: bound(value, position),
+          },
+    );
+  const alternatives: PredicateDescription[][] = [];
+
+  for (let start = 0; start < ordering.length; ) {
+    if (values[start] === null) {
+      if (nullsFirst(ordering[start]!)) {
+        alternatives.push([
+          ...same(start),
+          { kind: "nullCheck", value: key(start), negated: true },
+        ]);
+      }
+
+      start++;
+      continue;
+    }
+
+    const { direction } = ordering[start]!;
+    // A NOT NULL key has a value in every cursor.
+    const joins = (position: number): boolean =>
+      columns[position]!.notNull && ordering[position]!.direction === direction;
+    let end = start + 1;
+
+    while (joins(start) && end < ordering.length && joins(end)) {
+      end++;
+    }
+
+    const run = Array.from(
+      { length: end - start },
+      (_, index) => start + index,
+    );
+
+    alternatives.push([
+      ...same(start),
+      {
+        kind: "comparison",
+        left: tuple(run.map(key)),
+        operator: direction === "ASC" ? ">" : "<",
+        right: tuple(run.map((position) => bound(values[position], position))),
+      },
+    ]);
+
+    if (!columns[start]!.notNull && !nullsFirst(ordering[start]!)) {
+      alternatives.push([...same(start), absent(start)]);
+    }
+
+    start = end;
+  }
+
+  return alternatives;
+};
+
+/**
+ * The same rows as one condition, for a page that cannot be read as
+ * branches: the alternatives joined with OR, which PostgreSQL reads as no
+ * index range, behind a bound on the first key, which it does. The bound
+ * repeats what every alternative says of that key: no row before the
+ * cursor's first value follows the cursor. A key that may be NULL where NULLs
+ * sort last has no such bound, its NULL rows follow every value.
+ */
+const afterCondition = (
+  ordering: readonly OrderingDescription[],
+  columns: readonly CursorColumn[],
+  values: readonly (string | null)[],
+  bound: (value: unknown, position: number) => ValueNode,
+  alternatives: readonly PredicateDescription[][],
+): PredicateDescription[] => {
+  const first = ordering[0]!;
+  const value = values[0];
+  const key = first.expression.node;
+  const leading: PredicateDescription[] =
+    alternatives.length < 2
+      ? []
+      : value === null
+        ? nullsFirst(first)
+          ? []
+          : [{ kind: "nullCheck", value: key, negated: false }]
+        : !columns[0]!.notNull && !nullsFirst(first)
+          ? []
+          : [
+              {
+                kind: "comparison",
+                left: key,
+                operator: first.direction === "ASC" ? ">=" : "<=",
+                right: bound(value, 0),
+              },
+            ];
+
+  return [
+    ...leading,
+    {
+      kind: "group",
+      operator: "OR",
+      predicates: alternatives.map((predicates) =>
+        predicates.length === 1
+          ? predicates[0]!
+          : { kind: "group", operator: "AND", predicates },
+      ),
+    },
+  ];
+};
+
+/**
+ * A page after a cursor read as one branch per alternative. Each branch
+ * reads the table with the query's filters and its own alternative, in the
+ * page's order and cut at the page's LIMIT, so with an index that serves the
+ * ORDER BY it starts at the cursor and reads the rows it returns and no
+ * others; a single condition for all alternatives makes PostgreSQL walk the
+ * index from its start and discard every row before the cursor. The branches
+ * are appended (no row is in two of them) and sorted and cut again, which
+ * PostgreSQL does by merging them, and only the rows of the page reach the
+ * projection: the branches return the columns it reads (`columns`) under
+ * their own names and the table's alias, as the page without them reads
+ * them.
+ */
+const branchedPage = (
+  page: SelectPlan,
+  alternatives: readonly PredicateDescription[][],
+  columns: readonly ExpressionDescription[],
+): SelectPlan => {
+  const { root } = page;
+  const [first, ...others] = alternatives.map((alternative) =>
+    freeze({
+      ...page,
+      selection: columns,
+      predicates: freeze([...page.predicates, ...alternative]),
+    }),
+  );
+  const { cte: _cte, cteReference: _reference, ...table } = root;
+  const rows: TableBinding = freeze({
+    ...table,
+    derived: first!,
+    unionAll: freeze(others),
+  });
+
+  return rebindPlan(freeze({ ...page, predicates: freeze([]) }), (binding) =>
+    binding === root ? rows : undefined,
+  );
+};
+
+/** Fields that hold no SQL: schema metadata, result conversion, the names a scope resolves. */
+const SILENT: ReadonlySet<string> = new Set([
+  "bindings",
+  "codec",
+  "codecs",
+  "column",
+  "failure",
+  "projection",
+  "table",
+]);
+
+type ScopeFilter = Extract<PredicateDescription, { kind: "scope" }>;
+
+/** What the parts of a plan read of one table, and what stands in them besides. */
+type TableReads = {
+  /** The table's columns that the nodes read. */
+  readonly columns: Set<ColumnSnapshot>;
+  /** A sql`` template stands among them: hand-written SQL, which may read anything. */
+  handwritten: boolean;
+  /**
+   * The `$scope()` filters met and not entered: what one holds is its
+   * callback's answer of the moment. Null to ask each as it is met.
+   */
+  readonly scopes: ScopeFilter[] | null;
+};
+
+/**
+ * Collects what `value` reads of `root`, nested plans and derived tables
+ * included. Like the walk of plan/joined-rows it follows every field, not the
+ * node kinds it knows, so a kind added later is read too.
+ */
+const collectReads = (
+  value: unknown,
+  root: TableBinding,
+  reads: TableReads,
+  seen: Set<object>,
+): void => {
+  if (!value || typeof value !== "object" || seen.has(value)) {
+    return;
+  }
+
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectReads(item, root, reads, seen);
+    }
+
+    return;
+  }
+
+  // A source: its own columns are schema metadata, its plan is SQL.
+  if ("alias" in value && "table" in value && "codecs" in value) {
+    const source = value as TableBinding;
+
+    collectReads(
+      [source.derived, source.unionAll, source.cte],
+      root,
+      reads,
+      seen,
+    );
+
+    return;
+  }
+
+  const node = value as {
+    readonly kind?: unknown;
+    readonly template?: unknown;
+    readonly description?: {
+      readonly binding: TableBinding;
+      readonly column: ColumnSnapshot;
+    };
+  };
+
+  // Bound values are application data, whatever they look like.
+  if (node.kind === "parameter" || node.kind === "placeholder") {
+    return;
+  }
+
+  if (node.kind === "column" && node.description) {
+    if (node.description.binding === root) {
+      reads.columns.add(node.description.column);
+    } else {
+      collectReads(node.description.binding, root, reads, seen);
+    }
+
+    return;
+  }
+
+  // A `$scope()` filter is rendered as its callback answers when the page
+  // runs, which may be hand-written SQL where the query was built with none.
+  if (node.kind === "scope") {
+    const scope = value as ScopeFilter;
+
+    if (reads.scopes) {
+      reads.scopes.push(scope);
+    } else {
+      try {
+        collectReads(
+          throwDataErrors(() => scope.evaluate(scope.binding)),
+          root,
+          reads,
+          seen,
+        );
+      } catch {
+        // The page fails with it when it runs.
+      }
+    }
+
+    return;
+  }
+
+  if (node.kind === "raw" && node.template) {
+    reads.handwritten = true;
+  }
+
+  for (const field in value) {
+    if (!SILENT.has(field)) {
+      collectReads(
+        (value as Record<string, unknown>)[field],
+        root,
+        reads,
+        seen,
+      );
+    }
+  }
+};
+
+/** What a branch of a page selects, as far as the plan alone tells. */
+type BranchSelection = {
+  /** The columns; null when the query holds hand-written SQL. */
+  readonly columns: readonly ExpressionDescription[] | null;
+  /** The `$scope()` filters of the query, to be asked for each page. */
+  readonly scopes: readonly ScopeFilter[];
+};
+
+const branchSelections = new WeakMap<SelectPlan, BranchSelection>();
+
+/**
+ * The columns a page's projection and ORDER BY read of its table, each under
+ * its SQL name: what a branch selects, so the statement names no column the
+ * page without branches would not name (a role may hold SELECT on some
+ * columns only). The filters are evaluated inside each branch and need no
+ * place in its list.
+ *
+ * Undefined, and the page stays one SELECT as 4.2.2 read it, when the query
+ * holds a sql`` template anywhere: in a field, a filter, a nested query, or
+ * a `$scope()` filter as its callback answers now. Hand-written SQL may name
+ * anything of the table in its scope, a column the schema does not declare
+ * or a system column among them, and the branches are a derived table with
+ * the columns listed here and no others (see "Hand-written SQL" in
+ * plan/joined-rows.ts; the compiler's flag does not exist yet when the form
+ * of a page is chosen). The plan is walked once and the answer kept with
+ * it; a query with `$scope()` filters has their callbacks asked again for
+ * each page, and their answers alone are walked.
+ */
+const branchColumns = (
+  plan: SelectPlan,
+): readonly ExpressionDescription[] | undefined => {
+  const { root } = plan;
+  let selection = branchSelections.get(plan);
+
+  if (selection === undefined) {
+    const seen = new Set<object>();
+    const reads: TableReads = {
+      columns: new Set(),
+      handwritten: false,
+      scopes: [],
+    };
+    // The filters add no column to the list, only what stands in them.
+    const filters: TableReads = { ...reads, columns: new Set() };
+
+    collectReads([plan.selection, plan.ordering], root, reads, seen);
+    collectReads(plan.predicates, root, filters, seen);
+    selection = {
+      columns:
+        reads.handwritten || filters.handwritten
+          ? null
+          : freeze(
+              root.table.columns
+                .filter((column) => reads.columns.has(column))
+                .map((column) =>
+                  freeze({
+                    outputName: column.sqlName,
+                    node: freeze({
+                      kind: "column" as const,
+                      description: freeze({ binding: root, column }),
+                    }),
+                  }),
+                ),
+            ),
+      scopes: reads.scopes!,
+    };
+    branchSelections.set(plan, selection);
+  }
+
+  if (selection.columns && selection.scopes.length) {
+    const answers: TableReads = {
+      columns: new Set(),
+      handwritten: false,
+      scopes: null,
+    };
+    const seen = new Set<object>();
+
+    for (const scope of selection.scopes) {
+      try {
+        collectReads(
+          throwDataErrors(() => scope.evaluate(scope.binding)),
+          root,
+          answers,
+          seen,
+        );
+      } catch {
+        // The page fails with it when it runs.
+      }
+    }
+
+    if (answers.handwritten) {
+      return undefined;
+    }
+  }
+
+  return selection.columns ?? undefined;
+};
+
+/**
+ * Whether a query's filters read a CTE. PostgreSQL computes a CTE that a
+ * statement reads more than once in full, where it folds one read once into
+ * the filter, and every branch would read it.
+ */
+const filtersReadCommonTable = (plan: SelectPlan): boolean => {
+  if (!plan.predicates.length) {
+    return false;
+  }
+
+  let found = false;
+
+  // The walk every rebinding makes: filters, their subqueries, derived tables.
+  rebindPlan({ ...plan, selection: [], ordering: [] }, (binding) => {
+    found ||= !!(binding.cte ?? binding.cteReference);
+
+    return undefined;
+  });
+
+  return found;
+};
+
+/** A bound value: the same for every row of the statement. */
+const fixed = (node: ValueNode): boolean =>
+  node.kind === "parameter" || node.kind === "placeholder";
+
+/**
+ * The table's columns that the filters hold to one value, each with that
+ * value (null for IS NULL): `column = value` or `column IS NULL` among the
+ * conditions that must all hold, on the column itself and against one bound
+ * value. A condition inside OR or NOT, a range and a list hold a column to no
+ * one value. A `$scope()` filter counts by what its callback answers now, as
+ * the statement will run it, not by what it answered when the query was
+ * built.
+ */
+const pinnedColumns = (
+  plan: SelectPlan,
+): Map<ColumnSnapshot, ValueNode | null> => {
+  const pinned = new Map<ColumnSnapshot, ValueNode | null>();
+  const pin = (column: ValueNode, value: ValueNode | null): void => {
+    if (
+      column.kind === "column" &&
+      column.description.binding === plan.root &&
+      !pinned.has(column.description.column)
+    ) {
+      pinned.set(column.description.column, value);
+    }
+  };
+  const visit = (predicate: PredicateDescription): void => {
+    for (const condition of conjuncts(predicate)) {
+      if (condition.kind === "scope") {
+        try {
+          visit(throwDataErrors(() => condition.evaluate(condition.binding)));
+        } catch {
+          // The page fails with it when it runs; it pins nothing here.
+        }
+
+        continue;
+      }
+
+      if (condition.kind === "nullCheck") {
+        if (!condition.negated) {
+          pin(condition.value, null);
+        }
+
+        continue;
+      }
+
+      if (
+        condition.kind !== "comparison" ||
+        condition.operator !== "=" ||
+        condition.bareJson ||
+        condition.nullableParameter
+      ) {
+        continue;
+      }
+
+      if (fixed(condition.right)) {
+        pin(condition.left, condition.right);
+      } else if (fixed(condition.left)) {
+        pin(condition.right, condition.left);
+      }
+    }
+  };
+
+  plan.predicates.forEach(visit);
+
+  return pinned;
+};
+
+/**
+ * Whether the value a filter holds a column to is the one a cursor has for
+ * it, as far as the two tell here: a text, an integer or a boolean by the
+ * cursor's text, which PostgreSQL then reads the same value from, and a
+ * float by its number, since a cursor writes floats in exponent form. A
+ * number is compared only for a column of its own kind, where no row equal
+ * to it differs from it (bound to a numeric column, a float is compared as a
+ * float, and rows of several values equal it). A Date, a prepared parameter
+ * and any other value are not known to be the cursor's.
+ */
+const pinnedTo = (
+  pin: ValueNode | null,
+  value: string | null,
+  column: CursorColumn,
+): boolean => {
+  if (pin === null || value === null) {
+    return pin === null && value === null;
+  }
+
+  if (pin.kind !== "parameter" || pin.cast) {
+    return false;
+  }
+
+  const held = pin.value;
+
+  if (typeof held === "number") {
+    const type = canonicalType(column.sqlType);
+
+    if (type === "real" || type === "double precision") {
+      return Number.isNaN(held) ? /^nan$/i.test(value) : Number(value) === held;
+    }
+
+    return (
+      INTEGER_TYPES.has(type) &&
+      Number.isSafeInteger(held) &&
+      String(held) === value
+    );
+  }
+
+  if (typeof held === "boolean") {
+    return String(held) === value;
+  }
+
+  if (typeof held !== "string" && typeof held !== "bigint") {
+    return false;
+  }
+
+  const text = String(held);
+
+  // A numeric is equal by its value: 1.5 is the 1.500 its column prints.
+  return (
+    text === value ||
+    (/^numeric(?:\(|$)/.test(canonicalType(column.sqlType)) &&
+      compareDecimals(text, value) === 0)
+  );
+};
+
+const NO_COLUMNS: ReadonlySet<ColumnSnapshot> = new Set();
+
+/**
+ * The pinned columns of a page after a cursor, the same for the alternatives
+ * of the rows that follow it (`rowsAfter`) and for the index that must serve
+ * them (`orderServed`). A pinned column that the ORDER BY names counts only
+ * when the cursor has the pinned value for it: every row of the page then
+ * has the cursor's value there, and the key tells no row from the cursor's.
+ * A cursor with another value was issued under another filter value (a
+ * `$scope()` that has changed since), and its page is read with every key,
+ * as before. So is a page whose keys would all be left out: the keys tell
+ * its one row from the cursor's.
+ */
+const pagePins = (
+  plan: SelectPlan,
+  columns: readonly CursorColumn[],
+  values: readonly (string | null)[],
+): ReadonlySet<ColumnSnapshot> => {
+  if (!plan.predicates.length) {
+    return NO_COLUMNS;
+  }
+
+  const held = pinnedColumns(plan);
+
+  if (!held.size) {
+    return NO_COLUMNS;
+  }
+
+  const keys = plan.ordering.map(({ expression: { node } }) =>
+    node.kind === "column" && node.description.binding === plan.root
+      ? node.description.column
+      : undefined,
+  );
+  let matched = 0;
+
+  for (const [position, key] of keys.entries()) {
+    if (key === undefined || !held.has(key)) {
+      continue;
+    }
+
+    if (pinnedTo(held.get(key)!, values[position]!, columns[position]!)) {
+      matched++;
+    } else {
+      held.delete(key);
+    }
+  }
+
+  if (matched === keys.length) {
+    for (const key of keys) {
+      held.delete(key!);
+    }
+  }
+
+  return new Set(held.keys());
+};
+
+type IndexKey = {
+  /** The quoted column name. */
+  readonly column: string;
+  readonly descending: boolean;
+  readonly nullsFirst: boolean;
+};
+
+/** A key of a declared index that is a plain column: `"name"`, `"name" DESC NULLS LAST`. */
+const INDEX_KEY = /^("(?:[^"]|"")+")(?: (ASC|DESC))?(?: NULLS (FIRST|LAST))?$/;
+
+const indexKey = (key: string): IndexKey | undefined => {
+  const parts = INDEX_KEY.exec(key);
+
+  if (!parts) {
+    return undefined;
+  }
+
+  const descending = parts[2] === "DESC";
+
+  return {
+    column: parts[1]!,
+    descending,
+    // PostgreSQL's default: NULLs are larger than every value.
+    nullsFirst: parts[3] ? parts[3] === "FIRST" : descending,
+  };
+};
+
+/**
+ * Whether an index the schema declares returns the table's rows in the
+ * query's order, so that each branch of a page reads one range of it. Without
+ * such an index every branch scans and sorts what the filters leave, where
+ * one SELECT scans it once, and the page stays that one SELECT. The index the
+ * database holds may differ from the declared ones: an index it has and the
+ * schema does not declare is not seen here.
+ *
+ * An index serves when it is the primary key, a unique column or a declared
+ * btree index over all rows (not a partial one: the filters would have to
+ * imply its condition), and its keys, without the columns the filters hold
+ * to one value (`pins`, see `pagePins`), begin with the ORDER BY keys,
+ * without those columns too, each a plain column in its default operator
+ * class, all in the query's directions and NULLS positions or all in the
+ * opposite ones (the index read backward). ORDER BY keys after the ones that
+ * tell every row apart order nothing and are not asked of the index. An
+ * ORDER BY expression is matched to no index.
+ */
+const orderServed = (
+  plan: SelectPlan,
+  pins: ReadonlySet<ColumnSnapshot>,
+): boolean => {
+  const { root } = plan;
+  const { table } = root;
+  const primary = primaryKeyColumns(table);
+  const pinned = new Set(
+    Array.from(pins, (column) => quoteIdentifier(column.sqlName)),
+  );
+  const read = new Set<ColumnSnapshot>();
+  const wanted: IndexKey[] = [];
+
+  for (const ordering of plan.ordering) {
+    const { node } = ordering.expression;
+
+    if (node.kind !== "column" || node.description.binding !== root) {
+      return false;
+    }
+
+    const { column } = node.description;
+
+    if (!pins.has(column)) {
+      wanted.push({
+        column: quoteIdentifier(column.sqlName),
+        descending: ordering.direction === "DESC",
+        nullsFirst: nullsFirst(ordering),
+      });
+    }
+
+    read.add(column);
+
+    if (
+      (column.unique && column.notNull) ||
+      (primary.length > 0 && primary.every((key) => read.has(key)))
+    ) {
+      break;
+    }
+  }
+
+  const indexes: {
+    readonly keys: readonly string[];
+    readonly opclasses?: readonly (string | null)[];
+  }[] = [
+    { keys: primary.map((column) => quoteIdentifier(column.sqlName)) },
+    ...table.columns
+      .filter((column) => column.unique)
+      .map((column) => ({ keys: [quoteIdentifier(column.sqlName)] })),
+    ...(table.indexes ?? []).filter(
+      (index) => index.method === "btree" && index.where === undefined,
+    ),
+  ];
+
+  return indexes.some((index) => {
+    let matched = 0;
+    let forward = true;
+    let backward = true;
+
+    for (const [position, text] of index.keys.entries()) {
+      if (matched === wanted.length) {
+        break;
+      }
+
+      // An expression or another operator class: its order is not known here.
+      const key = index.opclasses?.[position] ? undefined : indexKey(text);
+
+      if (!key) {
+        return false;
+      }
+
+      if (pinned.has(key.column)) {
+        continue;
+      }
+
+      const want = wanted[matched]!;
+
+      forward &&=
+        key.descending === want.descending &&
+        key.nullsFirst === want.nullsFirst;
+      backward &&=
+        key.descending !== want.descending &&
+        key.nullsFirst !== want.nullsFirst;
+
+      if (key.column !== want.column || (!forward && !backward)) {
+        return false;
+      }
+
+      matched++;
+    }
+
+    return matched === wanted.length;
+  });
+};
+
+type RowCopy = (row: Record<string, unknown>) => Record<string, unknown>;
+
+const rowCopies = new WeakMap<SelectPlan["selection"], RowCopy>();
+
+/**
+ * Copies a page's row without its hidden cursor columns. The row is decoded
+ * already, under its full keys, so the copy is a row decoder without codecs:
+ * generated code with literal keys, several times faster than a loop over
+ * the keys, and built once per projection.
+ */
+const rowCopy = (selection: SelectPlan["selection"]): RowCopy => {
+  let copy = rowCopies.get(selection);
+
+  if (!copy) {
+    copy = createRowDecoder(
+      selection.map(({ outputName }) => ({ outputName })),
+    );
+    rowCopies.set(selection, copy);
+  }
+
+  return copy;
+};
+
 export const executePage = async (
   plan: SelectPlan,
   options: {
@@ -558,11 +1342,9 @@ export const executePage = async (
       slot++;
       return typeof value === "bigint" ? { bigint: String(value) } : value;
     });
-    const hash = createHash("sha256").update(shape);
-    if (specials.length) {
-      hash.update("\0").update(JSON.stringify(specials));
-    }
-    fingerprint = hash.digest("hex");
+    fingerprint = sha256Hex(
+      specials.length ? `${shape}\0${JSON.stringify(specials)}` : shape,
+    );
     fingerprints.set(plan, fingerprint);
   }
 
@@ -590,8 +1372,6 @@ export const executePage = async (
   const pagePlan = backward
     ? { ...source, ordering: source.ordering.map(reversed) }
     : source;
-  const predicates = [...pagePlan.predicates];
-
   const cursorValue = (value: unknown, position: number): ValueNode => {
     const column = columns[position]!;
 
@@ -603,10 +1383,22 @@ export const executePage = async (
         : {}),
     };
   };
+  // After a cursor: the alternatives of the rows that follow it, by the keys
+  // that tell them from the cursor's row. A key the filters hold to the
+  // cursor's own value (`pins`) tells none apart: an alternative for it
+  // would ask `"status" = $1 AND "status" < $2`, which no row answers and
+  // PostgreSQL reads the table to find out.
+  let alternatives: PredicateDescription[][] | undefined;
+  let values: (string | null)[] = [];
+  let pins = NO_COLUMNS;
+  let told = {
+    ordering: pagePlan.ordering,
+    columns,
+    values,
+    bound: cursorValue,
+  };
 
   if (cursor != null) {
-    let values: unknown[];
-
     try {
       if (typeof cursor !== "string" || !/^[A-Za-z0-9_-]+$/.test(cursor)) {
         throw new Error();
@@ -636,72 +1428,31 @@ export const executePage = async (
       );
     }
 
-    if (
-      columns.every((column) => column.notNull) &&
-      pagePlan.ordering.every(
-        (ordering) => ordering.direction === pagePlan.ordering[0]!.direction,
-      )
-    ) {
-      const tuple = (nodes: ValueNode[]): ValueNode =>
-        nodes.length === 1 ? nodes[0]! : { kind: "tuple", values: nodes };
+    pins = pagePins(plan, columns, values);
 
-      predicates.push({
-        kind: "comparison",
-        left: tuple(
-          pagePlan.ordering.map((ordering) => ordering.expression.node),
-        ),
-        operator: pagePlan.ordering[0]!.direction === "ASC" ? ">" : "<",
-        right: tuple(values.map(cursorValue)),
-      });
-    } else {
-      const branches: PredicateDescription[] = [];
-      const prefix: PredicateDescription[] = [];
-      pagePlan.ordering.forEach((ordering, position) => {
-        const expression = ordering.expression;
-        const value = values[position];
-        const nullsFirst =
-          (ordering.nulls ??
-            postgresRenderer.nullsDefault(ordering.direction)) === "FIRST";
-        const following: PredicateDescription =
-          value === null
-            ? nullsFirst
-              ? { kind: "nullCheck", value: expression.node, negated: true }
-              : { kind: "group", operator: "OR", predicates: [] }
-            : {
-                kind: "group",
-                operator: "OR",
-                predicates: [
-                  {
-                    kind: "comparison",
-                    left: expression.node,
-                    operator: ordering.direction === "ASC" ? ">" : "<",
-                    right: cursorValue(value, position),
-                  },
-                  ...(!nullsFirst && !columns[position]!.notNull
-                    ? [
-                        {
-                          kind: "nullCheck" as const,
-                          value: expression.node,
-                          negated: false,
-                        },
-                      ]
-                    : []),
-                ],
-              };
-        branches.push({
-          kind: "group",
-          operator: "AND",
-          predicates: [...prefix, following],
-        });
-        prefix.push({
-          kind: "comparison",
-          left: expression.node,
-          operator: "IS NOT DISTINCT FROM",
-          right: cursorValue(value, position),
-        });
-      });
-      predicates.push({ kind: "group", operator: "OR", predicates: branches });
-    }
+    const kept = plan.ordering.flatMap(({ expression: { node } }, position) =>
+      node.kind === "column" &&
+      node.description.binding === plan.root &&
+      pins.has(node.description.column)
+        ? []
+        : [position],
+    );
+
+    told =
+      kept.length === columns.length
+        ? { ...told, values }
+        : {
+            ordering: kept.map((position) => pagePlan.ordering[position]!),
+            columns: kept.map((position) => columns[position]!),
+            values: kept.map((position) => values[position] ?? null),
+            bound: (value, position) => cursorValue(value, kept[position]!),
+          };
+    alternatives = rowsAfter(
+      told.ordering,
+      told.columns,
+      told.values,
+      told.bound,
+    );
   }
 
   const occupied = new Set(
@@ -731,13 +1482,46 @@ export const executePage = async (
       },
     };
   });
+  const page: SelectPlan = {
+    ...pagePlan,
+    selection: [...pagePlan.selection, ...hidden],
+    limit: options.size + 1,
+  };
+  // Branches read the table itself, once each, and pay only where a declared
+  // index serves the ORDER BY. A row lock belongs on the one SELECT that
+  // reads the table, where it takes the rows of the page; a projection read
+  // through a derived table computes its whole input, once; no index serves
+  // an exact distance order; and a CTE in the filters would be computed in
+  // full. Those pages keep one SELECT with one condition.
+  const read =
+    !!alternatives &&
+    alternatives.length > 1 &&
+    source === plan &&
+    !plan.locking &&
+    orderServed(plan, pins) &&
+    !filtersReadCommonTable(plan)
+      ? branchColumns(plan)
+      : undefined;
   const result = await executePlan(
-    {
-      ...pagePlan,
-      selection: [...pagePlan.selection, ...hidden],
-      predicates,
-      limit: options.size + 1,
-    },
+    !alternatives
+      ? page
+      : read
+        ? branchedPage(page, alternatives, read)
+        : {
+            ...page,
+            predicates: [
+              ...page.predicates,
+              ...(alternatives.length === 1
+                ? alternatives[0]!
+                : afterCondition(
+                    told.ordering,
+                    told.columns,
+                    told.values,
+                    told.bound,
+                    alternatives,
+                  )),
+            ],
+          },
     executor,
   );
   if (opaque) {
@@ -776,14 +1560,7 @@ export const executePage = async (
     first && (backward ? more : options.after != null) ? encode(first) : null;
 
   return {
-    items: rows.map((row) =>
-      Object.fromEntries(
-        plan.selection.map((expression) => [
-          expression.outputName,
-          row[expression.outputName],
-        ]),
-      ),
-    ),
+    items: rows.map(rowCopy(plan.selection)),
     nextCursor,
     previousCursor,
   };

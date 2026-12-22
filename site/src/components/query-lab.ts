@@ -40,6 +40,8 @@ type Example = {
 };
 type Lab = {
   title: string;
+  /** What the value beside each sample post is, for the Markdown edition. */
+  legend: string;
   values: Values;
   focus: string | [string, string, string];
   examples: [Example, Example, Example];
@@ -47,6 +49,7 @@ type Lab = {
 const labs: Record<string, Lab> = {
   filters: {
     title: "Try optional filters",
+    legend: "views",
     focus: ["posts.title posts.views", "posts.views", "posts"],
     values: ["42 views", "16 views", "35 views", "0 views"],
     examples: [
@@ -78,6 +81,7 @@ const labs: Record<string, Lab> = {
   },
   visibility: {
     title: "Field or row?",
+    legend: "editor",
     focus: [
       "posts.editor users.name",
       "posts.editor users.active users.name",
@@ -117,6 +121,7 @@ const labs: Record<string, Lab> = {
   },
   joins: {
     title: "Follow the editor",
+    legend: "editor",
     focus: [
       "posts.editor posts.editorId users.name",
       "posts.editor posts.editorId users.id users.name",
@@ -155,6 +160,7 @@ const labs: Record<string, Lab> = {
   },
   search: {
     title: "Compare search modes",
+    legend: "word order",
     focus: "posts.title",
     values: ["In order", "SQL only", "Typed only", "Reversed"],
     examples: [
@@ -190,6 +196,7 @@ const labs: Record<string, Lab> = {
   },
   json: {
     title: "Compare JSON values",
+    legend: "metadata.theme",
     focus: "posts.metadata",
     values: ['"dark"', "Missing key", '"light"', "JSON null"],
     examples: [
@@ -268,9 +275,25 @@ export function queryLab(id: string) {
     </details>
     <details><summary>${icon("database")}Inspect SQL and parameters ${icon("down")}</summary>${cases.join("")}</details>
   </div>`;
+  // The same comparison without the switches: every variant with its SQL.
+  const markdown = [
+    `Sample posts and their ${lab.legend}: ${rows.map((name, i) => `${name} (${values[i]})`).join(", ")}.`,
+    ...examples.map((example) => {
+      const { sql, parameters } = example.query.toSQL();
+      const kept = example.matches.map((n) => rows[n - 1]).join(", ");
+      return `**${example.name}:** \`${example.expression}\` keeps ${example.matches.length} of ${rows.length} posts (${kept}). ${example.explanation}
+
+\`\`\`sql
+${sql}
+\`\`\`
+
+Parameters: \`${JSON.stringify(parameters)}\``;
+    }),
+  ].join("\n\n");
   return {
     html,
     title,
+    markdown,
     body: examples.map((v) => `${v.name}: ${v.expression}`).join(" · "),
   };
 }

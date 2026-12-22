@@ -22,6 +22,7 @@ import {
 } from "../../migrations/snapshot";
 import { normalizedDefinition, renameMaps } from "../../migrations/diff";
 import { runsSQL } from "../../migrations/sql";
+import { agentAction, agentFilesFailed, type AgentFile } from "../agents";
 import {
   heading,
   panel,
@@ -35,6 +36,13 @@ import stringWidth from "string-width";
 
 const equal = (left: unknown, right: unknown): boolean =>
   canonicalJSON(left ?? null) === canonicalJSON(right ?? null);
+
+/** A count with its noun: `1 table`, `2 tables`, `1 index`, `3 indexes`. */
+export const counted = (
+  count: number,
+  singular: string,
+  plural = `${singular}s`,
+): string => `${count} ${count === 1 ? singular : plural}`;
 
 /** Every attribute a migration can change, so a modified column shows what changed. */
 const columnLabel = (column: MigrationColumn): string =>
@@ -160,14 +168,18 @@ export const formatDiff = (
     }
 
     if (!equal(before?.primaryKey ?? [], after?.primaryKey ?? [])) {
+      const previousKey = before?.primaryKey ?? [];
+      const nextKey = after?.primaryKey ?? [];
+
+      // A key that is new or gone has one side: `+ primary key (id)`.
       output.push(
         marker(
-          before?.primaryKey.length
-            ? after?.primaryKey.length
-              ? "~"
-              : "-"
-            : "+",
-          `primary key          (${(before?.primaryKey ?? []).join(", ")}) → (${(after?.primaryKey ?? []).join(", ")})`,
+          previousKey.length ? (nextKey.length ? "~" : "-") : "+",
+          `primary key          ${
+            previousKey.length && nextKey.length
+              ? `(${previousKey.join(", ")}) → (${nextKey.join(", ")})`
+              : `(${(nextKey.length ? nextKey : previousKey).join(", ")})`
+          }`,
         ),
       );
     }
@@ -257,14 +269,19 @@ export const formatDiff = (
       output.push(
         marker(
           before ? (after ? "~" : "-") : "+",
-          `enum ${target === name ? name : `${name} → ${target}`}: ${(before?.values ?? []).join(" | ")} → ${(after?.values ?? []).join(" | ")}`,
+          // A type that is new or gone has one side: `+ enum role: a | b`.
+          `enum ${target === name ? name : `${name} → ${target}`}: ${
+            before && after
+              ? `${before.values.join(" | ")} → ${after.values.join(" | ")}`
+              : (after ?? before)!.values.join(" | ")
+          }`,
         ),
       );
     }
   }
 
   output.push(
-    `  ${style(`${changed} tables changed`, "violet")} ${style("·", "muted")} ${style(`${plan.up.filter(runsSQL).length} SQL statements`, "accent")}`,
+    `  ${style(`${counted(changed, "table")} changed`, "violet")} ${style("·", "muted")} ${style(counted(plan.up.filter(runsSQL).length, "SQL statement"), "accent")}`,
   );
 
   if (color) {
@@ -360,7 +377,7 @@ export const formatSchema = (
           color
             ? heading(
                 table.name,
-                `${table.columns.length} columns${table.name === table.sqlName ? "" : ` · ${table.sqlName}`}`,
+                `${counted(table.columns.length, "column")}${table.name === table.sqlName ? "" : ` · ${table.sqlName}`}`,
                 color,
               )
             : `  ${table.name}${table.name === table.sqlName ? "" : ` (${table.sqlName})`}`,
@@ -423,7 +440,7 @@ export const formatStatus = (
     heading("Migration history", `${statuses.length} total`, color),
     ...statuses.map(
       (entry) =>
-        `  ${style(entry.status === "applied" ? "✓" : "○", entry.status === "applied" ? "success" : "warning")} ${style(terminalText(entry.id).padEnd(36), "strong")} ${style(entry.status, entry.status === "applied" ? "success" : "warning")}${entry.status === "incomplete" ? ` · ${entry.direction} · ${entry.statement} confirmed statements · ${entry.running ? "running in another process" : "repair required"}` : entry.appliedAt ? style(` · ${entry.appliedAt.toISOString()}`, "muted") : ""}`,
+        `  ${style(entry.status === "applied" ? "✓" : "○", entry.status === "applied" ? "success" : "warning")} ${style(terminalText(entry.id).padEnd(36), "strong")} ${style(entry.status, entry.status === "applied" ? "success" : "warning")}${entry.status === "incomplete" ? ` · ${entry.direction} · ${entry.statement} confirmed ${entry.statement === 1 ? "statement" : "statements"} · ${entry.running ? "running in another process" : "repair required"}` : entry.appliedAt ? style(` · ${entry.appliedAt.toISOString()}`, "muted") : ""}`,
     ),
     "",
     `  ${style(`${applied} applied`, "success")} ${style("·", "muted")} ${style(`${pending} pending`, pending ? "warning" : "muted")}${incomplete ? ` · ${style(`${incomplete} incomplete`, "warning")}` : ""}\n`,
@@ -452,6 +469,14 @@ export const formatDashboard = (
 ): string => {
   const { style, brand } = theme(color);
   const tables = details.snapshot?.tables;
+  const relations = (tables ?? []).reduce(
+    (total, table) => total + table.relations.length,
+    0,
+  );
+  const indexes = (tables ?? []).reduce(
+    (total, table) => total + (table.indexes?.length ?? 0),
+    0,
+  );
 
   const count = (
     value: number,
@@ -494,9 +519,9 @@ export const formatDashboard = (
     const cards = [
       card(
         "SCHEMA",
-        `${style(String(tables?.length ?? "—"), "strong")} ${style("tables", "accent")}`,
+        `${style(String(tables?.length ?? "—"), "strong")} ${style(tables?.length === 1 ? "table" : "tables", "accent")}`,
         tables
-          ? `${tables.reduce((total, table) => total + table.relations.length, 0)} relations${cardWidth >= 28 ? ` · ${tables.reduce((total, table) => total + (table.indexes?.length ?? 0), 0)} indexes` : ""}`
+          ? `${counted(relations, "relation")}${cardWidth >= 28 ? ` · ${counted(indexes, "index", "indexes")}` : ""}`
           : "Configure a schema",
         "accent",
       ),
@@ -525,7 +550,7 @@ export const formatDashboard = (
         "CHANGES",
         details.changes === 0
           ? style("✓ In sync", "success")
-          : `${style(String(details.changes ?? "—"), "strong")} ${style("statements", "pink")}`,
+          : `${style(String(details.changes ?? "—"), "strong")} ${style(details.changes === 1 ? "statement" : "statements", "pink")}`,
         style("code → snapshot", "muted"),
         "pink",
       ),
@@ -568,28 +593,22 @@ export const formatDashboard = (
       `${style("Schema      ", "muted")}${
         tables
           ? [
-              count(tables.length, "tables", "accent"),
               count(
-                tables.reduce(
-                  (total, table) => total + table.relations.length,
-                  0,
-                ),
-                "relations",
+                tables.length,
+                tables.length === 1 ? "table" : "tables",
+                "accent",
+              ),
+              count(
+                relations,
+                relations === 1 ? "relation" : "relations",
                 "violet",
               ),
-              count(
-                tables.reduce(
-                  (total, table) => total + (table.indexes?.length ?? 0),
-                  0,
-                ),
-                "indexes",
-                "pink",
-              ),
+              count(indexes, indexes === 1 ? "index" : "indexes", "pink"),
             ].join(separator)
           : "not configured"
       }`,
       `${style("Migrations  ", "muted")}${style(terminalText(details.connection === "unavailable" ? details.migrations : (details.missing ?? details.migrations)), details.connection === "unavailable" ? "danger" : details.missing || details.pending ? "warning" : details.connection === "connected" ? "success" : "muted")}`,
-      `${style("Changes     ", "muted")}${style(details.changes === undefined ? "schema not configured" : details.changes ? `${details.changes} SQL statements since last snapshot` : "✓ In sync with the latest snapshot", details.changes ? "warning" : details.changes === 0 ? "success" : "muted")}`,
+      `${style("Changes     ", "muted")}${style(details.changes === undefined ? "schema not configured" : details.changes ? `${counted(details.changes, "SQL statement")} since last snapshot` : "✓ In sync with the latest snapshot", details.changes ? "warning" : details.changes === 0 ? "success" : "muted")}`,
       style(terminalText(details.config), "muted"),
     ],
     color,
@@ -615,6 +634,31 @@ export const formatCreated = (
     ...files.map(
       (file, position) =>
         `    ${style(position === files.length - 1 ? "└─" : "├─", "border")} ${style(file, "violet")}`,
+    ),
+    "",
+  ].join("\n");
+};
+
+/**
+ * The agent files `init` and `agents` wrote or checked, one line each with
+ * what happened to it (`created`, `updated`, `unchanged`).
+ */
+export const formatAgentFiles = (
+  files: readonly AgentFile[],
+  color = false,
+): string => {
+  const { style } = theme(color);
+
+  return [
+    `\n  ${
+      agentFilesFailed(files) ? style("!", "warning") : style("✓", "success")
+    } ${style("Agent rules", "strong")}`,
+    "",
+    ...files.map(
+      (entry, position) =>
+        // A reason may name a path of the file system: no escape sequence
+        // in it reaches the terminal.
+        `    ${style(position === files.length - 1 ? "└─" : "├─", "border")} ${style(terminalText(entry.file), "violet")} ${style(terminalText(agentAction(entry)), entry.action === "failed" ? "warning" : "muted")}`,
     ),
     "",
   ].join("\n");
@@ -680,10 +724,14 @@ export const formatExecution = (
         `  ${style("✓", "success")} ${style(terminalText(identifier), "strong")}`,
     ),
     "",
-    `  ${style(`${action} ${migrationIdentifiers.length} migrations`, "success")} ${style(`in ${durationMs} ms`, "muted")}${action === "Applied" ? " · Database is up to date." : ""}\n`,
+    `  ${style(`${action} ${counted(migrationIdentifiers.length, "migration")}`, "success")} ${style(`in ${durationMs} ms`, "muted")}${action === "Applied" ? " · Database is up to date." : ""}\n`,
   ].join("\n");
 };
 
+/**
+ * The list of every command and flag, or one command's own help, for a
+ * terminal: the usage line, names, headings and the example in colour.
+ */
 export const formatHelp = (help: string, color = false): string => {
   const { style, brand } = theme(color);
 
@@ -691,23 +739,29 @@ export const formatHelp = (help: string, color = false): string => {
     `\n  ${brand()} ${style("/ PostgreSQL toolkit", "muted")}\n\n` +
     help
       .replace(
-        /^symmetria <command>/,
-        `  ${style("Usage", "violet")}  symmetria ${style("<command>", "accent")}`,
+        /^symmetria(.*)/,
+        (_match, rest: string) =>
+          `  ${style("Usage", "violet")}  symmetria${style(rest, "accent")}`,
       )
       .split("\n")
-      .map((line) =>
-        line.replace(
-          /^(  )(--[\w-]+|[a-z]+)(.*?)( {2,})(.+)$/,
-          (
-            _match,
-            indent: string,
-            command: string,
-            argument: string,
-            spacing: string,
-            description: string,
-          ) =>
-            `${indent}${style(command, "accent")}${style(argument, "violet")}${spacing}${style(description, "muted")}`,
-        ),
+      .map((line, position, lines) =>
+        // A heading of a command's own help, and the example under it.
+        /^ {2}(?:Options|Common options|Example)$/.test(line)
+          ? style(line, "violet")
+          : lines[position - 1] === "  Example"
+            ? `  ${style(line.trim(), "accent")}`
+            : line.replace(
+                /^( {2})(--[\w-]+|[a-z]+)(.*?)( {2,})(.+)$/,
+                (
+                  _match,
+                  indent: string,
+                  command: string,
+                  argument: string,
+                  spacing: string,
+                  description: string,
+                ) =>
+                  `${indent}${style(command, "accent")}${style(argument, "violet")}${spacing}${style(description, "muted")}`,
+              ),
       )
       .join("\n")
   );

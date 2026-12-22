@@ -106,6 +106,30 @@ enum mappings, aggregate result types and direct-row mutation callbacks.
 Installed-package checks exercise these APIs through the public npm exports as
 well.
 
+`kit/unit/agent-guide.test.ts` treats the cheat sheet for coding agents,
+[`docs/agents.md`](../docs/agents.md), as code. Its TypeScript blocks compile as
+one module, and a second time with only the imports the page itself shows. Every
+`// wrong:` line must be a type error or throw, every `// =>` comment must be
+how the statement's SQL ends, and each name the prose mentions must exist in the
+source. The page may not outgrow 17,000 bytes. `test:examples` also runs the
+page as a program against PostgreSQL.
+
+`kit/unit/jsdoc-examples.test.ts` does the same for the `@example` blocks in the
+JSDoc of both packages, which an editor shows on hover and which ship in the
+`.d.ts` files. It collects every example from `packages/runtime/src` and
+`packages/kit/src` and type-checks them as one module, written against the
+schema of the cheat sheet's first block. Examples that need no rows are then
+built against a stand-in database that answers every statement with no rows, so
+what throws when a query or a schema is built fails the test. Where a statement
+is followed by `// =>`, the SQL it compiles to must end with that text. An
+example with `await` needs rows to mean anything and is type-checked only.
+`support/jsdoc-examples.ts` says how an example is read.
+
+`packages/declarations.ts` is what a project exports from its database modules.
+`test:packages` compiles it with `declaration: true` against the installed
+package, then compiles `packages/declarations-use.ts` against the emitted
+`.d.ts`, so a type that cannot be written into a declaration file fails there.
+
 ## Optional PostgreSQL extensions
 
 The pgvector tests skip with a message if PostgreSQL cannot provide `vector`. CI

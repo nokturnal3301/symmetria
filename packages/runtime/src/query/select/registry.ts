@@ -8,6 +8,7 @@ import {
 import { codecFor, codecMap, type SchemaCodecs } from "../codecs";
 import { collectDataErrors } from "../codecs/deferred";
 import { quoteIdentifier } from "../compile";
+import { registerSchema } from "../compile/aliases";
 import {
   and,
   readPredicate,
@@ -23,6 +24,12 @@ import type {
 import { truth } from "../write/safety/analysis";
 import { EMPTY, createScope, initialPlan } from "./scope";
 import { columnsOnly } from "./suggest";
+import {
+  startCollecting,
+  stopCollecting,
+  unusedConditions,
+  type BuiltConditions,
+} from "../expressions/core";
 import type { RuntimeScope } from "./types";
 
 type TableScope = (columns: RuntimeScope[string]) => Predicate;
@@ -37,6 +44,18 @@ const scopeParts = new WeakMap<TableScope, readonly TableScope[]>();
 
 const partsOf = (scope: TableScope): readonly TableScope[] =>
   scopeParts.get(scope) ?? [scope];
+
+/**
+ * The callback the application gave `$scope()` for each scope the library
+ * calls it through: its text tells a dropped condition from one left out on
+ * purpose (see `unusedConditions`).
+ */
+const writtenScopes = new WeakMap<TableScope, unknown>();
+
+/** Records the callback a scope was written as. */
+export const scopeWrittenAs = (scope: TableScope, callback: unknown): void => {
+  writtenScopes.set(scope, callback);
+};
 
 /** `previous` narrowed by `added`, as `$scope()` on a scoped database does. */
 export const narrowedScope = (
@@ -82,7 +101,12 @@ export type TableRegistry = {
   readonly snapshot: SchemaSnapshot;
   readonly tablesByName: ReadonlyMap<string, TableSnapshot>;
   readonly scopes: TableScopes;
-  readonly bindingFor: (tableName: string, alias: string) => TableBinding;
+  /** `readable`: see `TableBinding.readable`. */
+  readonly bindingFor: (
+    tableName: string,
+    alias: string,
+    readable?: string,
+  ) => TableBinding;
   readonly scopePredicates: (
     binding: TableBinding,
   ) => readonly PredicateDescription[];
@@ -164,6 +188,8 @@ export const createSchemaTables = (
     }),
   );
 
+  registerSchema(snapshot);
+
   return Object.freeze({
     snapshot,
     tablesByName: new Map(snapshot.tables.map((table) => [table.name, table])),
@@ -198,16 +224,50 @@ export const createTableRegistry = (
   const scopeResult = (
     scope: TableScope,
     occurrence: TableBinding,
-  ): PredicateDescription =>
-    readPredicate(
-      scope(
+  ): PredicateDescription => {
+    // A condition the callback lost to `&&`, to `!` or to a missing `return`
+    // would leave the scope wider than it reads (`a && b` is `b` alone); see
+    // `unusedConditions`.
+    const outer = startCollecting();
+    let built: BuiltConditions;
+    let result: ReturnType<TableScope>;
+
+    try {
+      result = scope(
         columnsOnly(
           occurrence.table,
           createScope({ [occurrence.alias]: occurrence })[occurrence.alias]!,
           "$scope() predicates",
         ),
-      ),
+      );
+    } finally {
+      built = stopCollecting(outer);
+    }
+
+    const callback = `$scope() of "${occurrence.table.name}"`;
+
+    // Nothing reads a result that is no condition (`!condition` is false):
+    // what the callback built is reported before the result is.
+    if (!result) {
+      unusedConditions(
+        built,
+        callback,
+        result,
+        partsOf(scope).map((part) => writtenScopes.get(part) ?? part),
+      );
+    }
+
+    const description = readPredicate(result);
+
+    unusedConditions(
+      built,
+      callback,
+      result,
+      partsOf(scope).map((part) => writtenScopes.get(part) ?? part),
     );
+
+    return description;
+  };
 
   /**
    * $scope() predicates apply wherever a scoped table enters a plan. Callbacks
@@ -259,7 +319,11 @@ export const createTableRegistry = (
       : plan;
   };
 
-  const bindingFor = (tableName: string, alias: string): TableBinding => {
+  const bindingFor = (
+    tableName: string,
+    alias: string,
+    readable?: string,
+  ): TableBinding => {
     quoteIdentifier(alias);
     const table = tablesByName.get(tableName);
 
@@ -267,11 +331,11 @@ export const createTableRegistry = (
       throw new Error(`symmetria: unknown table "${tableName}"`);
     }
 
-    return freeze({
-      table,
-      alias,
-      codecs: codecsFor(table),
-    });
+    return freeze(
+      readable === undefined
+        ? { table, alias, codecs: codecsFor(table) }
+        : { table, alias, codecs: codecsFor(table), readable },
+    );
   };
 
   return Object.freeze({

@@ -253,14 +253,17 @@ describe.skipIf(!databaseUrl || transactionPooling)(
           expect(await run("SELECT $1::text AS word", ["a"])).toEqual([
             { word: "a" },
           ]);
-          // No values: the simple protocol, which takes several commands.
+          // No values and several commands: the simple protocol takes them.
           await run("SELECT 1; SELECT 2");
           // Not a read or a write: never prepared.
           await run("SET LOCAL statement_timeout = $1", []).catch(() => {});
 
+          // The `;` keeps this text itself unnamed and out of its own answer;
+          // see "one read or write without values is prepared as well" in
+          // driver-parity.test.ts.
           return (
             await run(
-              "SELECT name, statement FROM pg_prepared_statements ORDER BY name",
+              "SELECT name, statement FROM pg_prepared_statements ORDER BY name;",
             )
           ).map((row) => `${row.name}: ${row.statement}`);
         } finally {

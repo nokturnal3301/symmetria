@@ -10,6 +10,7 @@ import {
   writesAsBuiltIn,
   type RuntimeCodec,
 } from "../codecs";
+import { dataError, valueSubject } from "../codecs/deferred";
 import {
   QUERY_PLAN,
   type OrderingDescription,
@@ -61,26 +62,363 @@ import {
   headlineOptions,
   matchExpression,
 } from "./search";
-import { type OptionalPredicate, presentPredicates } from "./functions";
+import {
+  type Condition,
+  type OptionalPredicate,
+  presentPredicates,
+} from "./functions";
+import {
+  concatText,
+  describedValue,
+  matchText,
+  refuseTextContains,
+  replaceText,
+  textFunction,
+} from "./text";
+import { moved, movedType } from "./time";
+import {
+  FOREIGN_COLUMN_METHODS,
+  foreignMethods,
+  objectForScalar,
+  operatorOnColumn,
+  operatorOnCondition,
+  callbackEvidence,
+  variadicList,
+} from "./idioms";
 
 export class PredicateHandle {
   readonly [PREDICATE_EXPRESSION]: PredicateDescription;
+  /**
+   * Whether anything read the condition: a query option, another condition,
+   * a sql`` template. No property, so a frozen handle still records it.
+   */
+  #read = false;
 
   constructor(description: PredicateDescription) {
     this[PREDICATE_EXPRESSION] = freeze(description);
   }
 
   and(...conditions: OptionalPredicate[]): Predicate {
+    this.#read = true;
+
     return chained(this[PREDICATE_EXPRESSION], "AND", conditions);
   }
 
   or(...conditions: OptionalPredicate[]): Predicate {
+    this.#read = true;
+
     return chained(this[PREDICATE_EXPRESSION], "OR", conditions);
+  }
+
+  /**
+   * `a & b`, `a > b`, `a * 2`: JavaScript operators build no SQL. A
+   * condition read as text is what it says, as an object was before:
+   * `String(condition)`, a template string and `"filter: " + condition` are
+   * log lines, and a condition has no arithmetic to protect.
+   */
+  [Symbol.toPrimitive](hint: string): string {
+    if (hint === "number") {
+      throw operatorOnCondition();
+    }
+
+    return `[condition ${writtenCondition(this[PREDICATE_EXPRESSION])}]`;
+  }
+
+  /** Records that a condition was read; other values (a sql`` template, a boolean column) keep no record. */
+  static read(value: object): void {
+    if (#read in value) {
+      value.#read = true;
+    }
+  }
+
+  /** Whether a condition was built and never read. */
+  static unread(value: PredicateHandle): boolean {
+    return !value.#read;
   }
 }
 
-export const predicate = (description: PredicateDescription): Predicate =>
-  freeze(new PredicateHandle(description)) as unknown as Predicate;
+/**
+ * What a callback that returns conditions built: none, one, or a list. Most
+ * build one, so a list is made for the second.
+ */
+export type BuiltConditions = PredicateHandle | PredicateHandle[] | null;
+
+/**
+ * The conditions built by the callback that runs now, when it is one that
+ * returns conditions (a `where`, an ON, a relation's filter); `undefined`
+ * outside such a callback.
+ */
+let built: BuiltConditions | undefined;
+
+export const predicate = (description: PredicateDescription): Predicate => {
+  const handle = freeze(new PredicateHandle(description));
+
+  if (built !== undefined) {
+    if (built === null) {
+      built = handle;
+    } else if (Array.isArray(built)) {
+      built.push(handle);
+    } else {
+      built = [built, handle];
+    }
+  }
+
+  return handle as unknown as Predicate;
+};
+
+/**
+ * Starts collecting the conditions a callback builds, before a callback that
+ * returns conditions is called. Returns what `stopCollecting()` takes: the
+ * collection of the callback around this one, which goes on afterwards.
+ */
+export const startCollecting = (): unknown => {
+  const outer = built;
+  built = null;
+
+  return outer;
+};
+
+/** Ends the collection `startCollecting()` began and returns what was built. */
+export const stopCollecting = (outer: unknown): BuiltConditions => {
+  const collected = built as BuiltConditions;
+  built = outer as typeof built;
+
+  return collected;
+};
+
+/**
+ * Starts a stretch of code that returns no conditions (a projection, a
+ * computed field): what it builds belongs to no callback around it. Returns
+ * what `resumeCollecting()` takes when the stretch ends.
+ */
+export const pauseCollecting = (): unknown => {
+  const outer = built;
+  built = undefined;
+
+  return outer;
+};
+
+export const resumeCollecting = (outer: unknown): void => {
+  built = outer as typeof built;
+};
+
+const COMPARISON_METHODS: Readonly<Record<string, string>> = Object.freeze({
+  "=": "is",
+  "<>": "isNot",
+  ">": "above",
+  ">=": "atLeast",
+  "<": "below",
+  "<=": "atMost",
+  LIKE: "like",
+  ILIKE: "ilike",
+  "@>": "contains",
+  "&&": "overlaps",
+  "IS DISTINCT FROM": "isDistinctFrom",
+});
+
+/**
+ * The column a value is, or is read from, as the code that wrote a condition
+ * names it: a JSON null guard, a cast and a path are still that column.
+ */
+const conditionSubject = (node: ValueNode): string => {
+  if (node.kind === "column") {
+    return `${node.description.column.name}.`;
+  }
+
+  if (node.kind === "jsonPath") {
+    const column = conditionSubject(node.value);
+
+    return column && `${column}path(…).`;
+  }
+
+  const inner =
+    node.kind === "raw"
+      ? node.parts.find((part) => typeof part !== "string")
+      : undefined;
+
+  return inner && typeof inner !== "string" ? conditionSubject(inner) : "";
+};
+
+/** A condition as the code that built it reads, as far as its plan tells. */
+const writtenCondition = (description: PredicateDescription): string => {
+  const subject = conditionSubject;
+
+  switch (description.kind) {
+    case "comparison":
+      return `${subject(description.left)}${COMPARISON_METHODS[description.operator] ?? "is"}(…)`;
+    case "membership":
+      return `${subject(description.value)}${description.negated ? "notIn" : "in"}(…)`;
+    case "between":
+      return `${subject(description.value)}between(…)`;
+    case "nullCheck":
+      return `${subject(description.value)}${description.negated ? "isNot" : "is"}(null)`;
+    case "group":
+      return description.predicates.length === 2 &&
+        description.predicates[0]!.kind === "nullCheck"
+        ? writtenCondition(description.predicates[0]!)
+        : `${description.operator === "AND" ? "and" : "or"}(…)`;
+    case "not":
+      return "not(…)";
+    case "exists":
+      return "a condition on a relation or a subquery";
+    case "search":
+      return `${subject(description.value)}search(…)`;
+    case "has":
+      return `${subject(description.value)}${description.overlap ? "overlaps" : "has"}(…)`;
+    default:
+      return "a condition";
+  }
+};
+
+/** The comparison that holds where another does not, among those a column has. */
+const OPPOSITE_METHODS: Readonly<Record<string, string>> = Object.freeze({
+  "=": "isNot",
+  "<>": "is",
+  ">": "atMost",
+  ">=": "below",
+  "<": "atLeast",
+  "<=": "above",
+});
+
+/**
+ * The condition that says the opposite of a comparison in one call
+ * (`id.isNot(…)` for `id.is(…)`), or undefined when only `not(…)` does.
+ */
+const oppositeCondition = (
+  description: PredicateDescription,
+): string | undefined => {
+  switch (description.kind) {
+    case "comparison": {
+      const method = OPPOSITE_METHODS[description.operator];
+
+      return method && `${conditionSubject(description.left)}${method}(…)`;
+    }
+    case "membership":
+      return `${conditionSubject(description.value)}${description.negated ? "in" : "notIn"}(…)`;
+    case "nullCheck":
+      return `${conditionSubject(description.value)}${description.negated ? "is" : "isNot"}(null)`;
+    case "group":
+      return description.predicates.length === 2 &&
+        description.predicates[0]!.kind === "nullCheck"
+        ? oppositeCondition(description.predicates[0]!)
+        : undefined;
+    default:
+      return undefined;
+  }
+};
+
+/**
+ * Refuses a callback that built a condition and lost it to a JavaScript
+ * operator. `a && b` between two conditions is `b` alone, so
+ * `where: (p) => p.id.is(1) && p.title.is("x")` filters by the title only;
+ * `!condition` is the boolean `false`; and a callback in braces without
+ * `return` returns nothing.
+ *
+ * Two things must both hold. The first is seen at run time: once the
+ * callback's result has been read, a condition it built is part of neither
+ * that result, another condition, a relation's filter nor a sql`` template.
+ * That alone is no mistake: a callback may build two conditions and return
+ * one (a ternary, an early return, a filter picked from a map). So the
+ * second is read from the callback's own text (`callbackEvidence`), and
+ * only what the text makes certain counts: an `&&` whose left side is,
+ * literally, a call that builds a condition (`p.id.is(1) && …`), a `!`
+ * applied to such a call, or braces with no `return` and no result. A
+ * condition kept in a variable is not followed (`a && b` of two variables
+ * is sent as `b`, as before): a variable is tested for presence like any
+ * value, and names mean nothing in minified text. Without evidence nothing
+ * is refused and the returned condition is sent; a bound or native function
+ * has no text and is never refused. The text is read only when a condition
+ * was dropped.
+ *
+ * `where` names the callback (`where`, `update() where`).
+ */
+export const unusedConditions = (
+  conditions: BuiltConditions,
+  where: string,
+  /** What the callback returned. */
+  returned: unknown,
+  /** The callback, for its text. */
+  callback: unknown,
+): void => {
+  if (conditions === null) {
+    return;
+  }
+
+  let dropped: PredicateHandle[] | undefined;
+
+  if (!Array.isArray(conditions)) {
+    if (PredicateHandle.unread(conditions)) {
+      dropped = [conditions];
+    }
+  } else {
+    for (let index = 0; index < conditions.length; index += 1) {
+      if (PredicateHandle.unread(conditions[index]!)) {
+        (dropped ??= []).push(conditions[index]!);
+      }
+    }
+  }
+
+  if (dropped) {
+    const error = droppedConditions(dropped, where, returned, callback);
+
+    if (error) {
+      throw error;
+    }
+  }
+};
+
+const droppedConditions = (
+  dropped: readonly PredicateHandle[],
+  where: string,
+  returned: unknown,
+  callback: unknown,
+): Error | undefined => {
+  const evidence = callbackEvidence(callback);
+
+  if (!evidence) {
+    return undefined;
+  }
+
+  const names = dropped.map((condition) =>
+    writtenCondition(condition[PREDICATE_EXPRESSION]),
+  );
+  const one = names.length === 1;
+  const built = `symmetria: ${where}: ${one ? `the condition ${names[0]} was` : `the conditions ${names.slice(0, -1).join(", ")} and ${names.at(-1)} were`} built in the callback`;
+  const lost = `${built} and ${one ? "is" : "are"} not part of what it returned`;
+  const nothing = `so ${one ? "it" : "they"} would filter nothing`;
+
+  // `!condition` is the boolean false: the callback returned it, or a list
+  // that holds it, in place of the condition.
+  if (
+    evidence.negation &&
+    (!evidence.conjunction ||
+      returned === false ||
+      (Array.isArray(returned) && returned.includes(false)))
+  ) {
+    const opposite = oppositeCondition(dropped[0]![PREDICATE_EXPRESSION]);
+    // A condition with no short spelling is "condition" in the example.
+    const negated = names[0]!.endsWith(")") ? names[0] : "condition";
+
+    return new Error(
+      `${lost}, ${nothing}. !condition is JavaScript: it is the boolean false, which a filter reads as "no condition here" (what flag && condition gives when the flag is off), never SQL's NOT. Write not(${negated})${opposite ? `, or the opposite comparison, ${opposite}` : ""}; to leave a condition out on purpose write flag && condition or when(value, () => condition)`,
+    );
+  }
+
+  if (evidence.conjunction) {
+    return new Error(
+      `${lost}, ${nothing}. JavaScript's && and || keep one of two conditions and drop the other: combine conditions with and(a, b) and or(a, b), or return a list, which is AND, as in ({ id, title }) => [id.is(1), title.is("x")]`,
+    );
+  }
+
+  // `(p) => { p.id.is(1); }`.
+  if (returned === undefined && evidence.silent) {
+    return new Error(
+      `${built}, and the callback returns nothing, ${nothing}. A callback in braces needs return, ({ id }) => { return id.is(1); }, or no braces: ({ id }) => id.is(1)`,
+    );
+  }
+
+  return undefined;
+};
 
 /**
  * `a.and(b).and(c)` is one flat group, the SQL of `and(a, b, c)`: a group of
@@ -112,14 +450,49 @@ export const isPredicate = (value: unknown): value is Predicate =>
   PREDICATE_EXPRESSION in value &&
   !(COLUMN_EXPRESSION in value);
 
-export const readPredicate = (value: Predicate): PredicateDescription => {
-  if (!value || typeof value !== "object" || !(PREDICATE_EXPRESSION in value)) {
+/**
+ * A boolean column or expression where a condition is expected holds where
+ * it is true: `where: archived` is `archived.is(true)`, which leaves NULL
+ * out as SQL does, and `not(archived)` is `not(archived.is(true))`. A JSON
+ * value compares with JSON `true` the same way, and raw SQL of a type only
+ * its author knows is taken at its word.
+ */
+const booleanCondition = (value: SelectedColumn): PredicateDescription => {
+  const description = value[COLUMN_EXPRESSION];
+  const sqlType = valueSqlType(description);
+
+  if (
+    sqlType !== "boolean" &&
+    sqlType !== "derived" &&
+    !isJsonValue(description)
+  ) {
     throw new Error(
-      "symmetria: expected a SQL predicate, such as column.is(value)",
+      `symmetria: expected a SQL predicate, such as column.is(value): ${describedValue(description)} is ${sqlType === "enum" ? "an enum" : sqlType}, and only a boolean column or expression is a condition by itself`,
     );
   }
 
-  return value[PREDICATE_EXPRESSION];
+  return readPredicate(compare(description, "=", true));
+};
+
+export const readPredicate = (value: Condition): PredicateDescription => {
+  if (value && typeof value === "object") {
+    if (PREDICATE_EXPRESSION in value) {
+      PredicateHandle.read(value);
+
+      return value[PREDICATE_EXPRESSION];
+    }
+
+    if (COLUMN_EXPRESSION in value) {
+      return booleanCondition(value as unknown as SelectedColumn);
+    }
+  }
+
+  throw new Error(
+    typeof value === "boolean"
+      ? // `a === b`, `!!x`, `!condition`: JavaScript's answer, not SQL's.
+        `symmetria: expected a SQL predicate, such as column.is(value): received ${value}. A JavaScript boolean builds no SQL: ===, !== and ! compare and negate in JavaScript, so write column.is(value), column.isNot(value) and not(condition). In a list of conditions false is skipped ("no condition here", which flag && condition gives when the flag is off) and true is refused; to apply a condition only when a value is present write when(value, () => condition) or value && condition`
+      : "symmetria: expected a SQL predicate, such as column.is(value)",
+  );
 };
 
 export const readColumn = (value: SelectedColumn): ExpressionDescription => {
@@ -444,11 +817,28 @@ export const valueNode = (value: unknown, codec?: RuntimeCodec): ValueNode => {
 };
 
 export const readQuery = (query: QueryReference): SelectPlan => {
-  if (!query || !(QUERY_PLAN in query) || !query[QUERY_PLAN].selection.length) {
-    throw new Error("symmetria: a subquery requires selected fields");
+  const plan =
+    query !== null && (typeof query === "object" || typeof query === "function")
+      ? (query as Partial<QueryReference>)[QUERY_PLAN]
+      : undefined;
+
+  if (!plan?.selection.length) {
+    // `exists(db.posts({ where }))`: a query made with options alone, or a
+    // table, selects nothing a subquery could return.
+    const { root } = plan ?? {};
+    const table =
+      root && !root.derived && !root.cte && !root.cteReference
+        ? root.table
+        : undefined;
+    const source = `db.${table?.name ?? "posts"}`;
+    const field = table?.columns.find((column) => !column.hidden)?.name ?? "id";
+
+    throw new Error(
+      `symmetria: a subquery requires selected fields: write ${source}(({ ${field} }) => ({ ${field} }), { where: … }), not ${source}({ where: … }); one field for in() and scalar()`,
+    );
   }
 
-  return query[QUERY_PLAN];
+  return plan;
 };
 
 export class OrderingHandle {
@@ -487,6 +877,63 @@ export type ComparisonOperator = Extract<
   { kind: "comparison" }
 >["operator"];
 
+/**
+ * `valueNode()` of a value a column is compared with: a value the column's
+ * codec rejects names the column. A column of a derived table or CTE is no
+ * column of the schema, and an expression is none at all.
+ */
+const comparedNode = (
+  value: unknown,
+  description: ExpressionDescription,
+): ValueNode => {
+  const { node } = description;
+  const source =
+    node.kind === "column" &&
+    !node.description.binding.derived &&
+    !node.description.binding.cte &&
+    !node.description.binding.cteReference
+      ? node.description
+      : undefined;
+
+  // `{ … }` or `[ … ]` where one value of a scalar type is compared: a
+  // driver would send its JSON text or "[object Object]", which matches no
+  // row. It fails the query when it runs, as a value the codec rejects does.
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    !(COLUMN_EXPRESSION in value)
+  ) {
+    const refused = objectForScalar(
+      value,
+      expressionSqlType(description),
+      description.codec,
+      describedValue(description),
+      source?.binding.table.name,
+      source?.column.name,
+    );
+
+    if (refused) {
+      dataError(refused);
+
+      return freeze({ kind: "parameter", value: null });
+    }
+  }
+
+  if (!source) {
+    return valueNode(value, description.codec);
+  }
+
+  const { binding, column } = source;
+
+  const outer = valueSubject([binding.table.name, column.name]);
+
+  try {
+    return valueNode(value, description.codec);
+  } finally {
+    valueSubject(outer);
+  }
+};
+
 export const compare = (
   description: ExpressionDescription,
   operator: ComparisonOperator,
@@ -501,7 +948,7 @@ export const compare = (
     );
   }
 
-  let right = valueNode(value, description.codec);
+  let right = comparedNode(value, description);
   let left = description;
   // A text column compared with an enum, uuid or date column: PostgreSQL has
   // no operator for the pair, so the other one compares as text.
@@ -630,7 +1077,7 @@ export const membership = (
   const list = {
     kind: "membership" as const,
     value: negated ? jsonNullAsNull(description) : description.node,
-    values: freeze(values.map((value) => valueNode(value, description.codec))),
+    values: freeze(values.map((value) => comparedNode(value, description))),
     negated,
   };
 
@@ -1254,8 +1701,8 @@ export class ColumnHandle {
     // as NULL there and the document comes back as it is. A chain reads the
     // document twice, however long it is. Both wrappers are marked `wraps`,
     // so a page cursor's shape and schema DDL keep the bare jsonb_set() that
-    // earlier versions wrote. The keys are bound like those of path(); only
-    // the template's text is SQL.
+    // earlier versions wrote. The keys are written like those of path(): as
+    // text literals in a statement, bound in a page cursor's shape.
     return createExpression({
       ...description,
       node: freeze({
@@ -1270,7 +1717,11 @@ export class ColumnHandle {
               ", ARRAY[",
               ...keys.flatMap((key, position) => [
                 ...(position ? [", "] : []),
-                freeze({ kind: "parameter" as const, value: String(key) }),
+                freeze({
+                  kind: "parameter" as const,
+                  value: String(key),
+                  pathKey: true as const,
+                }),
                 "::text",
               ]),
               "], ",
@@ -1292,6 +1743,9 @@ export class ColumnHandle {
 
   contains(value: unknown) {
     const description = this[COLUMN_EXPRESSION];
+
+    refuseTextContains(description);
+
     const sqlType = valueSqlType(description);
     const json = sqlType === "json" || sqlType === "jsonb";
 
@@ -1492,16 +1946,44 @@ export class ColumnHandle {
   }
 
   in(values: readonly unknown[] | QueryReference) {
+    // `id.in(1, 2)`: one list is what it takes. The values themselves are
+    // what gives the form away, never a number of arguments: a list passed
+    // through `map()` comes with an index and the array after it.
+    if (
+      typeof values !== "object" &&
+      typeof values !== "function" &&
+      values !== undefined
+    ) {
+      // An error path: a rest parameter would cost every call an array.
+      throw variadicList("in", Array.from(arguments));
+    }
+
     return membership(this[COLUMN_EXPRESSION], values, false);
   }
 
   notIn(values: readonly unknown[] | QueryReference) {
+    if (
+      typeof values !== "object" &&
+      typeof values !== "function" &&
+      values !== undefined
+    ) {
+      // An error path: a rest parameter would cost every call an array.
+      throw variadicList("notIn", Array.from(arguments));
+    }
+
     return membership(this[COLUMN_EXPRESSION], values, true);
   }
 
   between(lower: unknown, upper: unknown) {
     const description = this[COLUMN_EXPRESSION];
-    const bound = valueNode(lower, description.codec);
+
+    // `between([1, 5])` or one bound alone: the other would be undefined.
+    if (arguments.length < 2 || upper === undefined) {
+      throw new Error(
+        `symmetria: between() takes two bounds, between(lower, upper)${Array.isArray(lower) ? ", not a list: write between(1, 5)" : ""}; for one bound use atLeast(value) or atMost(value)`,
+      );
+    }
+    const bound = comparedNode(lower, description);
     // Only from a bound above JSON null does it answer FALSE for JSON null.
     const json = isJsonValue(description) && !sortsAboveJsonNull(bound);
     const value = json ? jsonNullAsNull(description, true) : description.node;
@@ -1514,7 +1996,7 @@ export class ColumnHandle {
       kind: "between",
       value,
       lower: bound,
-      upper: valueNode(upper, description.codec),
+      upper: comparedNode(upper, description),
       ...(bare
         ? { bareJson: json ? ("excluded" as const) : ("compared" as const) }
         : {}),
@@ -1537,12 +2019,66 @@ export class ColumnHandle {
     );
   }
 
+  /** `startsWith(text)`: `column LIKE 'text%'`, the text matched literally. */
+  startsWith(value: unknown, options?: unknown) {
+    return matchText(this[COLUMN_EXPRESSION], "startsWith", value, options);
+  }
+
+  /** `endsWith(text)`: `column LIKE '%text'`, the text matched literally. */
+  endsWith(value: unknown, options?: unknown) {
+    return matchText(this[COLUMN_EXPRESSION], "endsWith", value, options);
+  }
+
+  /** `includes(text)`: `column LIKE '%text%'`, the text matched literally. */
+  includes(value: unknown, options?: unknown) {
+    return matchText(this[COLUMN_EXPRESSION], "includes", value, options);
+  }
+
+  toLowerCase() {
+    return textFunction(this[COLUMN_EXPRESSION], "toLowerCase", "lower");
+  }
+
+  toUpperCase() {
+    return textFunction(this[COLUMN_EXPRESSION], "toUpperCase", "upper");
+  }
+
+  trim() {
+    return textFunction(this[COLUMN_EXPRESSION], "trim", "btrim");
+  }
+
+  trimStart() {
+    return textFunction(this[COLUMN_EXPRESSION], "trimStart", "ltrim");
+  }
+
+  trimEnd() {
+    return textFunction(this[COLUMN_EXPRESSION], "trimEnd", "rtrim");
+  }
+
+  concat(...parts: unknown[]) {
+    return concatText(this[COLUMN_EXPRESSION], parts);
+  }
+
+  replaceAll(from: unknown, to: unknown) {
+    return replaceText(this[COLUMN_EXPRESSION], from, to);
+  }
+
+  /** Numbers add; a date or a timestamp moves by an interval (`"7 days"`). */
   plus(value: unknown) {
-    return arithmetic(this[COLUMN_EXPRESSION], "+", value);
+    const description = this[COLUMN_EXPRESSION];
+    const type = movedType(description);
+
+    return type
+      ? moved(description, type, "+", value)
+      : arithmetic(description, "+", value);
   }
 
   minus(value: unknown) {
-    return arithmetic(this[COLUMN_EXPRESSION], "-", value);
+    const description = this[COLUMN_EXPRESSION];
+    const type = movedType(description);
+
+    return type
+      ? moved(description, type, "-", value)
+      : arithmetic(description, "-", value);
   }
 
   multiply(value: unknown) {
@@ -1556,7 +2092,32 @@ export class ColumnHandle {
   quotient(value: unknown) {
     return arithmetic(this[COLUMN_EXPRESSION], "quotient", value);
   }
+
+  /**
+   * What a JavaScript operator reads the handle through: `views > 10`,
+   * `price + tax`, `` `${first} ${last}` ``. It would compare or join the
+   * text "[object Object]", and a `where` callback that returns the `false`
+   * of such a comparison filters nothing. Nothing in the library reads a
+   * handle this way.
+   */
+  [Symbol.toPrimitive](hint: string): never {
+    throw operatorOnColumn(describedValue(this[COLUMN_EXPRESSION]), hint);
+  }
 }
+
+// `views.gt(10)`, `id.eq(1)`: the methods other query builders give a
+// column, inherited so that calling one says which method it is here.
+Object.setPrototypeOf(
+  ColumnHandle.prototype,
+  foreignMethods(
+    Object.prototype,
+    (self) =>
+      self && typeof self === "object" && COLUMN_EXPRESSION in self
+        ? describedValue((self as SelectedColumn)[COLUMN_EXPRESSION])
+        : "a column",
+    FOREIGN_COLUMN_METHODS,
+  ),
+);
 
 export const createExpression = <
   Value = unknown,

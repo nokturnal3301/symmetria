@@ -8,20 +8,20 @@ Start with [installation](../README.md#get-started) or
 Use the links below to jump within this file, or
 [search the reference by task](https://nokturnal3301.github.io/symmetria/reference.html).
 
-| Task                           | Sections                                                                                                                                                                                             |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connect to PostgreSQL          | [Schema](#schema-and-connection) · [Relations](#relations-one-maybe-many) · [SQL names](#sql-names) · [Scopes](#scoped-databases)                                                                    |
-| Define columns and constraints | [Computed fields](#computed-fields-enums-and-json) · [Enums](#enum-types) · [JSON](#read-and-filter-json) · [Indexes](#indexes) · [Keys and checks](#primary-keys-and-check-constraints)             |
-| Build a query                  | [SELECT](#select) · [Shapes](#shape-first-queries) · [JOINs](#local-joins) · [Reusable projections](#reusable-projections) · [Enum mappings](#enum-mappings) · [Prepared queries](#prepared-queries) |
-| Read related rows and pages    | [Nested results](#nested-relations) · [Lookups](#unique-key-lookups) · [Batches](#several-reads-in-one-statement) · [Cursor pages](#cursor-pages) · [Streaming](#streaming-rows)                     |
-| Change data                    | [Writes](#insert-update-delete) · [Upserts](#upsert-by-a-unique-key) · [Nested inserts](#atomic-nested-inserts) · [Transactions](#transactions)                                                      |
-| Calculate totals and ranks     | [Aggregates](#aggregates-and-subqueries) · [Relation aggregates](#relation-aggregates) · [CTEs and windows](#ctes-and-window-functions)                                                              |
-| Handle values and connections  | [Codecs](#values-and-drivers) · [Arrays](#arrays) · [Errors](#error-classes) · [Drivers](#postgresql-adapters) · [better-auth](#better-auth)                                                         |
-| Search                         | [Full text](#full-text-search) · [pgvector](#vectors-pgvector) · [Words and meaning](#search-by-words-and-meaning)                                                                                   |
-| Inspect a request              | [Inspector](#query-inspector) · [Profiler](#live-request-profiler) · [Index advice](#index-advice) · [OpenTelemetry](#opentelemetry)                                                                 |
-| Generate migrations            | [Setup](#migrations) · [CLI flags](#cli-flags) · [Rename hints](#renames-and-using-conversions) · [Lint](#lint-saved-sql) · [Drift](#detect-schema-drift)                                            |
-| Deploy migrations              | [Adopt](#adopting-an-existing-database) · [Plan](#preview-a-migration-plan) · [Verify](#disposable-database-verification) · [Recover](#online-ddl-and-recovery)                                      |
-| Work on Symmetria              | [Development](#development) · [License](#license)                                                                                                                                                    |
+| Task                           | Sections                                                                                                                                                                                                                                                           |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Connect to PostgreSQL          | [Schema](#schema-and-connection) · [Relations](#relations-one-maybe-many) · [SQL names](#sql-names) · [Types](#types-in-your-own-code) · [Scopes](#scoped-databases)                                                                                               |
+| Define columns and constraints | [Computed fields](#computed-fields-enums-and-json) · [Enums](#enum-types) · [JSON](#read-and-filter-json) · [Indexes](#indexes) · [Keys and checks](#primary-keys-and-check-constraints)                                                                           |
+| Build a query                  | [SELECT](#select) · [Shapes](#shape-first-queries) · [JOINs](#local-joins) · [Reusable projections](#reusable-projections) · [Enum mappings](#enum-mappings) · [Text](#text-methods) · [Time](#current-time-and-intervals) · [Prepared queries](#prepared-queries) |
+| Read related rows and pages    | [Nested results](#nested-relations) · [Lookups](#unique-key-lookups) · [Batches](#several-reads-in-one-statement) · [Cursor pages](#cursor-pages) · [Streaming](#streaming-rows)                                                                                   |
+| Change data                    | [Writes](#insert-update-delete) · [Upserts](#upsert-by-a-unique-key) · [Nested inserts](#atomic-nested-inserts) · [Transactions](#transactions)                                                                                                                    |
+| Calculate totals and ranks     | [Aggregates](#aggregates-and-subqueries) · [Relation aggregates](#relation-aggregates) · [CTEs and windows](#ctes-and-window-functions)                                                                                                                            |
+| Handle values and connections  | [Codecs](#values-and-drivers) · [Arrays](#arrays) · [Errors](#error-classes) · [Drivers](#postgresql-adapters) · [better-auth](#better-auth)                                                                                                                       |
+| Search                         | [Full text](#full-text-search) · [pgvector](#vectors-pgvector) · [Words and meaning](#search-by-words-and-meaning)                                                                                                                                                 |
+| Inspect a request              | [Inspector](#query-inspector) · [Profiler](#live-request-profiler) · [Index advice](#index-advice) · [OpenTelemetry](#opentelemetry)                                                                                                                               |
+| Generate migrations            | [Setup](#migrations) · [Agent rules](#rules-for-coding-agents) · [CLI flags](#cli-flags) · [Rename hints](#renames-and-using-conversions) · [Lint](#lint-saved-sql) · [Drift](#detect-schema-drift)                                                                |
+| Deploy migrations              | [Adopt](#adopting-an-existing-database) · [Plan](#preview-a-migration-plan) · [Verify](#disposable-database-verification) · [Recover](#online-ddl-and-recovery)                                                                                                    |
+| Work on Symmetria              | [Development](#development) · [License](#license)                                                                                                                                                                                                                  |
 
 ## Schema and connection
 
@@ -132,7 +132,8 @@ export const appSchema = schema({ users, tags, posts, profiles, comments });
 ```
 
 `one(users.posts)` is a required foreign key to `users`, `maybe(…)` an optional
-one; both create an index on the key, which `.noIndex` leaves out.
+one; both index the key, unless `.noIndex` says otherwise or
+[another index starts with it](#indexes).
 
 `users.posts` is a property of the table, so the editor completes it, a mistyped
 slot is a type error on that line, and "go to definition" jumps to the other
@@ -162,8 +163,9 @@ side. A slot is a name, not a column: the row of `users` has no `posts` field.
 
 `tags: many(tags.posts)` declares a many-to-many relation and creates its
 junction table: `posts_tags` with `posts_id` and `tags_id` (the two relation
-names), both keys as the primary key, an index on the second, and rows that go
-when either side is deleted. It is a table of the schema, `db.postsTags`.
+names), both keys as the primary key, an index that starts with the second, and
+rows that go when either side is deleted. It is a table of the schema,
+`db.postsTags`.
 
 `.with({ addedAt: timestamptz.now })` adds columns to it, `.named("post_tags")`
 sets its SQL name and `.restrict` makes a linked row undeletable instead. When
@@ -245,8 +247,10 @@ represents a one-to-one relation. The `postTags` junction links posts and tags
 in both directions. Its two foreign keys form the primary key.
 
 The primary key already serves lookups by its first key (`post_id`), so
-`junction()` also creates an index on the second one (`post_tags_tag_id_idx`)
-for the other direction. `.inverse("edited")` resolves ambiguous reverse names.
+`junction()` also creates an index for the other direction:
+`post_tags_tag_id_post_id_idx`, on the second key followed by the first, so the
+index itself holds the post ids of a tag. `.inverse("edited")` resolves
+ambiguous reverse names.
 
 A reference targets the primary key and creates a `<key>_id` column by default.
 Suppose the users table has a unique email address. To store that address
@@ -331,7 +335,7 @@ await db.post((post) => ({
   title: post.title,
   author: post.author.email,
 }));
-// FROM "Post" AS "post" INNER JOIN "User" … ON "post"."authorId" = …
+// FROM "Post" AS "post" INNER JOIN "User" AS "author" ON "post"."authorId" = "author"."id"
 ```
 
 `schema(definitions, { casing: "preserve" })` keeps keys as written: `createdAt`
@@ -426,9 +430,9 @@ primary key, among the rows the target's `$scope()` admits, in every form: paths
 
 A post is never repeated and a nested `post.author(...)` never fails with "more
 than one row". The JOIN compares the key with a subquery
-(`ON "author"."id" = (SELECT … ORDER BY "id" LIMIT 1)`), which PostgreSQL runs
-once per source row; an index on the compared column (`users.name`) keeps it
-fast.
+(`ON "author"."id" = (SELECT "author_2"."id" … ORDER BY "author_2"."id" ASC LIMIT 1)`),
+which PostgreSQL runs once per source row; an index on the compared column
+(`users.name`) keeps it fast.
 
 The inverse agrees with it: `user.reviewed` lists a post only under the user the
 post resolves to, in the same forms and in write filters
@@ -491,15 +495,177 @@ Use `numeric` and `varchar` on their own or specify limits, for example
 call. If you pass the function itself, a function returning a column or another
 invalid value, the error names the table and column and suggests a fix.
 
-**Infer a TypeScript type** from a table or query. All four helpers also accept
-standalone table handles.
+A column and its modifiers are properties, not calls. Four spellings carried
+over from other libraries throw when the schema is declared, each with the form
+to write:
 
-| Type                           | What it describes                                     |
-| ------------------------------ | ----------------------------------------------------- |
-| `Infer<typeof db.users>`       | A row read from the table.                            |
-| `InferInsert<typeof db.users>` | Values you can insert.                                |
-| `InferUpdate<typeof db.users>` | Changes you can pass to an update.                    |
-| `InferShape<typeof card>`      | One result of a reusable projection or a built query. |
+| Written                            | Write                                                     |
+| ---------------------------------- | --------------------------------------------------------- |
+| `int()`, `text().notNull()`        | `int`, `text`: a column is NOT NULL unless `.nullable`    |
+| `oneOf(["draft", "published"])`    | `oneOf("draft", "published")`                             |
+| `timestamptz.default("now()")`     | `timestamptz.now`, or ``.default(sql`now()`)``            |
+| `table("users", { id: int.auto })` | `table({ id: int.auto })`; the key in `schema()` names it |
+
+A string given to `.default()` is a value, not SQL, so `"now()"` is accepted
+only where the column holds text.
+
+### Tables without row-level security
+
+`schema(tables, { rowSecurity: false })` tells Symmetria two things about the
+database: no row-level security policy hides rows from the roles your
+application connects as, and every declared foreign key is enforced. A required
+related row then always exists and is always visible, so a JOIN whose only job
+is to confirm that can be left out or postponed:
+
+```ts
+export const appSchema = schema({ users, posts, tags }, { rowSecurity: false });
+
+const list = db.posts(({ title, author }) => ({ title, author: author.name }));
+
+await list.count(); // counts posts without joining users
+await db.tags(({ label, posts }) => ({ label, posts: posts.count() }));
+// counts the rows of the junction table without joining posts
+```
+
+| Query                                                                  | Without the option                | With `rowSecurity: false`                         |
+| ---------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------- |
+| `count()` or `exists()` of a query that reads fields through relations | Keeps every JOIN.                 | Leaves out the JOINs no filter or ordering reads. |
+| A count or an unfiltered `some()` over a many-to-many relation         | Joins the junction to the target. | Reads the junction table alone.                   |
+| A page with `offset` and a field of a required relation                | Joins first, then skips the rows. | Cuts the page first, then joins its rows.         |
+| An `innerJoin(relation)` nothing else reads                            | Keeps the JOIN.                   | Leaves it out.                                    |
+
+In a test on a table of one million tasks, counting the tasks of 50 labels took
+2.7 ms instead of 124 ms, and counting a list that reads related names took 3.8
+ms instead of 59 ms.
+
+A JOIN stays whenever the statement reads the joined table: in a field it
+returns, a filter, an ordering or an aggregate. A JOIN to a table with a
+[`$scope()`](#scoped-databases) always stays, and so does every JOIN of a query
+with a row lock or of a statement that holds a `` sql`…` `` template, which may
+read a joined table by a bare column name.
+
+Leave the option out when any of these holds:
+
+- A policy hides rows from a role the application connects as. Without the JOIN,
+  a count includes posts whose author that role cannot read.
+- A declared table is really a view, or a foreign key is `NOT VALID` or missing
+  in the database, so a referenced row may not exist.
+
+**`rowSecurity: true` says the opposite**: policies do hide rows of these tables
+from the roles your application connects as. It changes no result, and every
+JOIN in the table above stays as without the option. What it changes is how
+[relation aggregates](#relation-aggregates) are computed by a read that has no
+`where`, `limit` or `offset`. Left out or `false`, such a read is taken to
+return every row of its table, and the related rows of the whole table are
+grouped once. A policy is a filter the query does not show: the grouped form
+then also reads the related rows of every parent the policy hides. With `true`
+the aggregates are computed for each row the read returns, as they are for a
+read with a `where`:
+
+```ts
+export const appSchema = schema({ projects, tasks }, { rowSecurity: true });
+
+await db.projects(({ id, tasks }) => ({ id, tasks: tasks.count() }));
+// counts the tasks of each project the role can read
+```
+
+In a test with 10,000 projects and one million tasks, where a policy showed the
+role 100 of the projects, counting and summing the tasks of each project took 9
+ms computed per project and 44 ms grouped. Without a policy the same read took
+562 ms per project and 98 ms grouped. So leave the option out when no policy
+hides rows of the parent table, and declare `true` when policies hide most of
+them.
+
+The option changes queries only. It is not part of the migration snapshot and
+generates no migration. Kit's `drift` reports a table of a `rowSecurity: false`
+schema that has row-level security switched on; see
+[Detect schema drift](#detect-schema-drift).
+
+### Types in your own code
+
+**Infer a TypeScript type** from a table or query. The first four helpers also
+accept standalone table handles.
+
+| Type                            | What it describes                                           |
+| ------------------------------- | ----------------------------------------------------------- |
+| `Infer<typeof db.users>`        | A row read from the table.                                  |
+| `InferInsert<typeof db.users>`  | Values you can insert.                                      |
+| `InferUpdate<typeof db.users>`  | Changes you can pass to an update.                          |
+| `InferShape<typeof card>`       | One result of a reusable projection or a built query.       |
+| `InferSource<typeof db.posts>`  | The first argument of a query callback: columns, relations. |
+| `InferOptions<typeof db.posts>` | The options a query of the table takes.                     |
+
+A built query has the type
+`Query<Selection, RootTable, Rows, Relations, Scope>`. The selected fields and
+the table come first, so an editor's hover shows what the query reads before it
+shows the schema. Name such a type with `typeof query` rather than by hand.
+
+`InferSource` and `InferOptions` name the parameter of a helper that you share
+between queries:
+
+```ts
+import type { InferOptions, InferSource } from "symmetria";
+
+const isPopular = (post: InferSource<typeof db.posts>) =>
+  post.views.above(1000n);
+const newest: InferOptions<typeof db.posts> = {
+  orderBy: { id: "desc" },
+  limit: 20,
+};
+
+await db.posts(({ title }) => ({ title }), { ...newest, where: isPopular });
+```
+
+**Tables with the same columns.** TypeScript compares types by their structure,
+so two tables that declare the same columns and slots look alike to it. Claim a
+slot of each and the types keep them apart:
+
+```ts
+const billing = table({ id: int.auto, street: text, orders: many });
+const shipping = table({ id: int.auto, street: text, orders: many });
+const orders = table({
+  id: int.auto,
+  billTo: one(billing.orders),
+  shipTo: one(shipping.orders),
+});
+```
+
+A plain reference (`one(billing)`, `one(shipping)`) to such tables is a type
+error that says "Ambiguous table reference"; claim a slot, use a
+[keyed callback](#import-tables-with-pull) or brand the primary keys. A nested
+`create` through `billing.orders` or `shipping.orders` leaves both keys of the
+order out of its input type, so pass them through `insert` on `db.orders`
+instead.
+
+**Declaration files.** A project that emits `.d.ts` files (`"declaration": true`
+or project references) can export its tables, schema, `db`, a table taken off it
+(`export const posts = db.posts`), a scoped database, reusable shapes, prepared
+queries, queries, writes, searches and the functions that return rows. Every
+type name such a file mentions is exported from `symmetria`. Some are new with
+this support, and none of them needs to be written by hand:
+
+- `DatabaseTable` is the type of `db.posts`; in your own code write
+  `typeof db.posts`.
+- `DateColumn` is the type of a `date` column.
+- `RowTraits` appears in the declaration of an exported write for tables with
+  `jsonb`, `real` or `date` columns.
+- `ValueBrand` is the mark of a branded value. A declaration writes a foreign
+  key to a branded key as `string & ValueBrand<"UserId">`, which is the same
+  type as `Branded<string, "UserId">`.
+- `JsonPathColumn` and `SqlTemplate` are the types of a `path()` and of a `sql`
+  fragment among the fields of a query or a shape.
+
+The declaration of `db`, of a table taken off it or of a query spells out the
+schema it belongs to, so its size grows with the number of tables and the
+relations between them. In a test with tables that each reference the previous
+one, 21 tables produced a 1.8 MB file, and 80 tables stopped TypeScript with
+error TS7056, "the inferred type of this node exceeds the maximum length the
+compiler will serialize".
+
+For a large schema, export functions that return rows
+(`export const loadFeed = () => db.posts(card).execute()`) and keep the module
+that exports the schema and `db` out of declaration output. A declaration then
+holds only the row types.
 
 ## SELECT
 
@@ -569,6 +735,28 @@ const rows = await query;
 // { title: string; authorName: string; editorName: string | null }[]
 ```
 
+`toSQL()` returns this statement, with `["10"]` as its parameters:
+
+```sql
+SELECT "posts"."title" AS "title", "author"."name" AS "authorName", "editor"."name" AS "editorName"
+FROM "posts"
+INNER JOIN "users" AS "author" ON "posts"."author_id" = "author"."id"
+LEFT JOIN "users" AS "editor" ON "posts"."editor_id" = "editor"."id"
+WHERE "posts"."views" > $1
+ORDER BY "posts"."created_at" DESC
+LIMIT 20
+```
+
+**Names in the SQL.** A joined table is named after the relation that reaches
+it: `"author"` and `"editor"` here, `"author_country"` for the two steps of
+`author.country.name`. A name that is already taken in the statement gets a
+number, such as `"editor_2"` for a second, filtered JOIN of the editor, and the
+rows of a nested result are called `"row"`, read whole as `json_agg("row".*)`. A
+source that cannot be given such a name safely keeps a reserved one that starts
+with `__symmetria_`. The names make the SQL easier to read; they are not an API
+and can change. In a `sql` template interpolate the column, `${author.name}`,
+and never write an alias by hand.
+
 Here the author is required and the editor is optional. To show the name only
 for active editors, use `editor({ where: { active: true } }).name`. See
 [filtered to-one fields](#filtered-to-one-fields) and the
@@ -612,14 +800,21 @@ Use [local JOINs](#local-joins) to combine sources, including a `crossJoin` for
 every pair of rows. [Query options](#query-options) control grouping,
 duplicates, ordering and pagination.
 
-| To filter by                     | Use                                                                   |
-| -------------------------------- | --------------------------------------------------------------------- |
-| Equality or inequality           | `is` or `isNot`. Passing null generates a NULL check.                 |
-| A difference that includes nulls | `isDistinctFrom`                                                      |
-| A range                          | An ordering comparison or `between` for inclusive bounds              |
-| A list of values                 | `in` or `notIn`                                                       |
-| A text pattern                   | `like` or its case-insensitive counterpart `ilike`                    |
-| Several conditions               | [Combine conditions](#combine-conditions) with `and`, `or` and `not`. |
+| To filter by                     | Use                                                                       |
+| -------------------------------- | ------------------------------------------------------------------------- |
+| Equality or inequality           | `is` or `isNot`. Passing null generates a NULL check.                     |
+| A difference that includes nulls | `isDistinctFrom`                                                          |
+| A range                          | An ordering comparison or `between` for inclusive bounds                  |
+| A list of values                 | `in` or `notIn`                                                           |
+| The start, end or part of a text | `startsWith`, `endsWith` or `includes`; see [text methods](#text-methods) |
+| A text pattern                   | `like` or its case-insensitive counterpart `ilike`                        |
+| A boolean column                 | The column itself, or `not(column)` for false                             |
+| Several conditions               | [Combine conditions](#combine-conditions) with `and`, `or` and `not`.     |
+
+**A boolean column is a condition.** `where: ({ active }) => active` is
+`active.is(true)`, alone or in a list of conditions, and `not(active)` is its
+opposite; a NULL in a nullable column matches neither. The same holds in the
+filter of an `update()` or `delete()` and in a `$scope()`.
 
 **Check null separately.** SQL's `NOT IN (…, NULL)` never matches a row, so
 Symmetria rejects a null list element when you build the query. For example, to
@@ -635,8 +830,9 @@ db.posts({
 <summary>How PostgreSQL receives long lists</summary>
 
 For more than 1,000 literal values, Symmetria binds one array parameter. The
-comparison uses `= ANY($1::type[])`. For types such as enums, PostgreSQL infers
-the array type from the column instead, using `= ANY($1)`.
+comparison uses `= ANY(($1)::integer[])` for an integer column. For types such
+as enums, PostgreSQL infers the array type from the column instead, using
+`= ANY($1)`.
 
 A list of expressions still binds each value separately. If the statement needs
 more than 65,535 parameters, Symmetria raises a `QueryError` before sending it.
@@ -719,6 +915,12 @@ db.users(
 Every key of a `where` object is a column of the source and must equal its
 value; `null` is `IS NULL` and an `undefined` value leaves the key out, so
 optional request fields can be passed through.
+
+The object form compares for equality and nothing else. An operator object from
+another library (`{ title: { contains: "x" } }`, `OR: […]`) is refused with a
+message that shows the callback to write, here
+`where: ({ title }) => title.includes("x")`. A `jsonb` column takes an object as
+the JSON value to compare with.
 
 It is the same SQL as `[state.is("published"), editorId.is(null)]`; lists,
 ranges and relation paths stay in the callback form. An `orderBy` key is a
@@ -1008,7 +1210,7 @@ the same TypeScript types:
 | ----------------------- | ----------------------------------------------------------- |
 | Predicates              | `and`, `or`, `not`, `when`, `exists`, `notExists`           |
 | Aggregates and fallback | `count`, `sum`, `average`, `minimum`, `maximum`, `coalesce` |
-| Dates                   | `dateTrunc`                                                 |
+| Dates                   | `dateTrunc`, `now`, `today`                                 |
 | Windows                 | `rowNumber`, `rank`, `denseRank`, `lag`, `lead`, `over`     |
 | SQL template            | `sql`                                                       |
 
@@ -1193,7 +1395,8 @@ by itself. Reading `author.name` adds a JOIN to `users`.
 For a longer path, declare a `country` relation on `users` and select
 `author.country.name`. Each step adds a JOIN automatically. Required forward FKs
 use INNER; nullable FKs and reverse one-to-one relations use LEFT, including
-optional ancestors.
+optional ancestors. A page with `offset` is cut before the LEFT JOINs of its
+optional paths, so they run for the rows of the page only.
 
 The same path is reused across SELECT, WHERE, ORDER BY, GROUP BY and HAVING, and
 can reuse an existing explicit relation JOIN. Each query branch remains
@@ -1229,9 +1432,32 @@ Empty collections are `[]`; a to-one shape returns an object or `null`. Use
 codecs decode recursively. Parameters in filters and LIMIT/OFFSET work with
 `prepare()`.
 
+**Return a relation by its name** to get every column of the related rows.
+`author` alone is `author((row) => row)`:
+
+```ts
+db.posts(({ title, author, tags }) => ({ title, author, tags }));
+// { title: string;
+//   author: { id: number; name: string; active: boolean } | null;
+//   tags: { id: number; label: string }[] }[]
+```
+
+A to-one relation comes back as an object or `null`, a to-many relation as an
+array, both in the same statement. Computed fields of the related table are
+included; its own relations are not.
+
 Method names (`count`, `exists`, `as`, etc.) belong to the relation API. If a
 related table has a column with such a name, access it inside its shape
 callback, where row fields retain their normal names.
+
+A projection field must be SQL, so these slips are refused when the query is
+built, and the message says what to write instead:
+
+| You wrote                                  | Write                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------- |
+| `written: posts.count`                     | `posts.count()`: the message reads "posts.count is a function"       |
+| `titles: posts.title`                      | `posts(({ title }) => ({ title }))`, or `posts` alone for whole rows |
+| `` greeting: `Hi ${name}` ``, `name + "!"` | `name.concat("!")` for text, `views.plus(1)` for numbers             |
 
 ### Filtered to-one fields
 
@@ -1252,13 +1478,12 @@ const feed = db.posts(
 
 The result has `title: string`, `author: string` and `editor: string | null`.
 The editor is `null` if unassigned, inactive or hidden by a scope. Every
-published post with a visible author still appears. With aliases shortened, the
-relevant SQL is:
+published post with a visible author still appears. The filter is part of the
+JOIN:
 
 ```sql
-LEFT JOIN users AS editor
-  ON posts.editor_id = editor.id AND editor.active = $1
-WHERE posts.state = $2
+LEFT JOIN "users" AS "editor" ON ("posts"."editor_id" = "editor"."id" AND "editor"."active" = $1)
+WHERE "posts"."state" = $2
 ```
 
 `$1` is `true` and `$2` is `"published"`. An outer
@@ -1383,6 +1608,32 @@ same kind form one group. Group helpers, JOIN conditions, `having` and write
 filters skip the same empty entries as a read.
 
 An empty AND group matches every row. An empty OR group matches none.
+
+**JavaScript's `&&`, `||` and `!` do not combine conditions.** A condition is an
+object, so `a && b` is `b`, `a || b` is `a` and `!a` is `false`. Three mistakes
+are errors where the query is built, and each message shows what to write:
+`where: (p) => p.id.is(1) && p.title.is("x")` (return a list or `and(a, b)`),
+`where: (p) => !p.id.is(1)` (write `not(a)` or `p.id.isNot(1)`), and a callback
+in braces that builds a condition and has no `return`. The check covers `where`,
+`having`, `some()`, `none()` and `every()`, JOIN conditions, write filters,
+`$scope()` and condition relations.
+
+What is caught is a condition that the callback built and that is not part of
+what it returned, when its own text makes the mistake certain: an `&&` or a `!`
+written directly on a call that can only be a condition (`is`, `isNot`, `above`,
+`below`, `atLeast`, `atMost`, `between`, `in`, `notIn`, `like`, `ilike`,
+`isDistinctFrom`, `and(…)`, `or(…)`, `exists(…)`, `notExists(…)`), or braces
+without `return`. What is not caught is sent as written: a condition kept in a
+variable (`const a = …; return a && b` sends only `b`), a method that plain
+values have too (`!title.startsWith("a")` filters nothing), and a callback that
+builds two conditions and returns one of them (a ternary, an early return, a
+filter picked from a map). A bound function has no text to read and is never
+refused.
+
+`a || b` cannot be caught: JavaScript never builds `b`, so only `a` is sent,
+without an error. Write `or(a, b)`. A guard such as
+`term && title.includes(term)` stays valid, because an empty `term` builds no
+condition at all.
 
 > **Before updating or deleting:** if every condition drops out, Symmetria
 > refuses the write. Returning `false` directly from a write callback is also an
@@ -1527,6 +1778,64 @@ with the last row of the previous page. Symmetria requests one extra row to tell
 whether another page exists. `page()` and `pages()` capture the size and cursor
 when called. Each iterator starts at that cursor. Overlapping `next()` calls on
 the same iterator run in order, each using the preceding page's cursor.
+
+**Declare an index for the order.** With it a deep page costs the same as the
+first one. The index holds the `orderBy` columns in their order, after any
+columns the filter fixes with `=`. Its directions and NULLS positions are all
+those of the `orderBy`, or all the opposite:
+
+```ts
+const posts = table({
+  id: int.auto,
+  author: one(users.posts),
+  title: text,
+  createdAt: timestamptz.now,
+}).indexes(({ authorId, createdAt, id }) => ({
+  feed: index(authorId, createdAt.descending, id),
+}));
+
+const list = db.posts(({ id, title }) => ({ id, title }), {
+  where: { authorId: 1 },
+  orderBy: ({ createdAt, id }) => [createdAt.descending, id.ascending],
+});
+```
+
+When every key sorts in the same direction and none can be NULL, the rows after
+a cursor are one range, `("posts"."created_at", "posts"."id") < ($2, $3)`, which
+PostgreSQL reads from the index directly. Mixed directions or a nullable key
+split them into several ranges: older posts, and posts of the same moment with a
+higher ID. Symmetria then reads each range as one branch of a `UNION ALL`, with
+the query's filters, order and limit, and sorts the few rows the branches
+return. Each branch is a short index scan.
+
+Pages are read in branches only when the schema declares an index for the order:
+the primary key, a `.unique` column, or a b-tree index over plain columns from
+`.indexes()` or the schema's `indexes` option. A partial index, an expression
+key and a named operator class do not count, and neither does an index that
+exists in the database but not in the schema. The branches return the columns
+the page reads and no others, so a page whose query holds hand-written SQL is
+read with one `SELECT`: a `` sql`…` `` template anywhere in it (a field, a
+filter, a nested list, a `$scope()` filter, a computed field) may read a column
+the branches would not return.
+
+Every other page stays one `SELECT`. Where the first ordering key cannot be
+NULL, its condition also bounds that key, so PostgreSQL can start an index scan
+at the cursor. That includes a page with `forUpdate` or `forShare`, a query with
+hand-written SQL or a window function, an order by vector distance and a filter
+that reads a CTE.
+
+The `orderBy` may name a column that the filter fixes with `=` or `is(null)`: a
+list of the tasks with `where: { status: "done" }` sorted by
+`[status.descending, id.ascending]`. Every row of such a list has the same
+status, so the rows after a cursor are found by the other keys alone, here
+`"tasks"."id" > $2`, which the primary key serves. A filter fixes a column when
+it is one of the conditions that must all hold and compares the column itself
+with one value: not `in([...])`, a range, or a condition inside `or()` or
+`not()`.
+
+A cursor says where a page starts, not how it is read, so cursors issued by
+4.2.2 remain valid. A `$scope()` callback of the table, or of a table in a
+nested list, can run one more time for a page after the first.
 
 ORDER BY must use root columns, computed fields or raw SQL over root columns,
 and include a full PK or a non-null unique column. Both directions and NULLS
@@ -2125,16 +2434,16 @@ return an array of predicates combined with `AND`, like the `where` option.
 #### When a filter matches every row
 
 If the compiler can tell that a filter matches every row, it reports
-`where() leaves no condition`. For example, a search prefix supplied by a form
-can accidentally turn into a wildcard that matches every title.
+`where() leaves no condition`. For example, an empty search prefix from a form
+matches every title.
 
 ```ts
 const prefix = "";
 
-// Refused: every required title matches "%".
+// Refused: every title starts with an empty prefix.
 db.posts
   .delete()
-  .where((post) => post.title.like(prefix + "%"))
+  .where((post) => post.title.startsWith(prefix))
   .toSQL();
 ```
 
@@ -2142,14 +2451,14 @@ Check the input before constructing the write. If you mean to include all
 non-null values, say so with `isNot(null)` on a nullable field. Use `.all()`
 when you mean the whole table.
 
-| What made the filter ineffective?                     | Example                                                                                                                                    |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Every optional condition was skipped                  | A missing user ID empties the list. An empty AND or a negated empty OR has the same effect.                                                |
-| An exclusion list or subquery is empty                | `notIn([])` excludes nothing. A subquery limited to zero rows cannot eliminate a match either.                                             |
-| An empty value matches every stored value of its kind | An array contains the empty array. A JSON object contains the empty object. A pattern made entirely of percent signs matches every string. |
-| A result is guaranteed                                | A count or array length is always at least zero. An aggregate without grouping returns one row even for empty input.                       |
-| A value cannot be null                                | A not-null check on a required column or a `coalesce` with a non-null fallback cannot filter anything.                                     |
-| Alternatives cover every case                         | A post either has an editor or it doesn't. The two conditions together select every post.                                                  |
+| What made the filter ineffective?                     | Example                                                                                                                                                                                                    |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every optional condition was skipped                  | A missing user ID empties the list. An empty AND or a negated empty OR has the same effect.                                                                                                                |
+| An exclusion list or subquery is empty                | `notIn([])` excludes nothing. A subquery limited to zero rows cannot eliminate a match either.                                                                                                             |
+| An empty value matches every stored value of its kind | An array contains the empty array. A JSON object contains the empty object. A pattern made entirely of percent signs matches every string, and so does `startsWith("")`, `endsWith("")` or `includes("")`. |
+| A result is guaranteed                                | A count or array length is always at least zero. An aggregate without grouping returns one row even for empty input.                                                                                       |
+| A value cannot be null                                | A not-null check on a required column or a `coalesce` with a non-null fallback cannot filter anything.                                                                                                     |
+| Alternatives cover every case                         | A post either has an editor or it doesn't. The two conditions together select every post.                                                                                                                  |
 
 <details>
 <summary>How the check handles opposites, nested groups and SQL templates</summary>
@@ -2396,7 +2705,8 @@ interpreted as a key object.
 
 **Choosing the key.** A flat insert skips undefined fields, operations and
 relations, even if the row is new. Supply just the identifying key you intend to
-use when several alternatives exist.
+use when several alternatives exist. A field that is not a column of the target
+is refused as in a plain insert, whether the row exists or has to be created.
 
 Symmetria tries the first complete key in this order: primary key, unique
 columns, then indexes. In a reverse relation, keys containing the new parent's
@@ -2406,12 +2716,27 @@ foreign key come last because no row can have that key yet.
 <summary>What happens if two transactions create the same rows?</summary>
 
 Symmetria looks up each target first. A row found at this point needs no lock or
-rewrite. For a missing row it inserts with ON CONFLICT DO UPDATE in case another
-transaction inserted that key in the meantime.
+rewrite. A missing row is inserted with ON CONFLICT DO NOTHING. If another
+transaction wrote that key in the meantime, the INSERT waits for it to finish,
+leaves its row as it is and reads it like a row that was there all along.
+Neither the lookup nor the INSERT locks a row that was already there.
 
-Within one relation, lookups and inserts run in key order to avoid deadlocks
-when two requests supply the same rows in different orders. The links keep their
-input order.
+Within one relation, lookups and inserts run in key order, so two requests that
+supply the same new rows in different orders wait for each other in one
+direction only and cannot deadlock. The links keep their input order.
+
+That order covers one relation of one row. An insert that creates the same new
+rows through several relations or several root rows (a user as the author of one
+post and the editor of another) can meet an insert that creates them the other
+way round. PostgreSQL then stops one of the two with `DeadlockDetected`. Run
+such an insert in a transaction that tries again:
+
+```ts
+await db.$transaction((tx) => tx.posts.insert(rows), { retries: 3 });
+```
+
+Under `repeatable read` and `serializable`, a key that another transaction wrote
+after yours began fails with `SerializationFailure`, which `retries` covers too.
 
 Numbers, bigints and decimal strings sort by value, dates by time and other text
 by character code rather than locale. Composite keys compare one column at a
@@ -2444,7 +2769,7 @@ its isolation. `returning` projects the inserted root; it does not load the
 newly created graph.
 
 A single input resolves to one row, an array to an array; without `returning`
-the result is `{ affectedRows }` counting root rows.
+the result is `{ affectedRows }` counting the root rows PostgreSQL wrote.
 
 Nested inserts are multi-statement operations with `.returning()`/`.execute()`;
 they do not expose `.toSQL()`, `.prepare()` or root `.onConflict()`. Ordinary
@@ -2452,28 +2777,83 @@ flat inserts keep the full SQL builder.
 
 ### Batching child rows
 
-Children created under a one-to-many relation are written together: an order
-with three `items: { create: [...] }` is two INSERTs, one for the order and one
-multi-row INSERT for its items, split into several only above PostgreSQL's limit
-of 65,535 parameters.
+A nested insert sends one INSERT per table, not one per row. The new rows of a
+table wait for each other and are written together:
 
-Rows are inserted in the order given, so generated identities follow the input.
-A child that has nested relations of its own is written by itself, between the
-groups of plain children before and after it.
+```ts
+await db.orders.insert([
+  {
+    customer: { connect: { name: "Ada" } },
+    items: {
+      create: [
+        {
+          product: { connect: { sku: "pen" } },
+          quantity: 1,
+          notes: { create: [{ body: "gift" }] },
+        },
+        { product: { connect: { sku: "ink" } }, quantity: 1 },
+      ],
+    },
+  },
+  {
+    customer: { connect: { name: "Lin" } },
+    items: {
+      create: [{ product: { connect: { sku: "pad" } }, quantity: 3 }],
+    },
+  },
+]);
+// SELECT … FROM "customers", SELECT … FROM "products",
+// INSERT INTO "orders", INSERT INTO "items", INSERT INTO "item_notes"
+```
+
+Two orders, three items and a note are three INSERTs, and so are two hundred
+orders. A statement is split only above PostgreSQL's limit of 65,535 parameters.
+
+**What order is guaranteed.** Within a table, rows are inserted in the order
+given, so generated identities follow the input: the items above get ids 1, 2
+and 3. A row is always written after the rows whose keys it stores.
+
+**What is not.** Nothing else orders the statements. All orders are written
+before the first item, where earlier releases wrote the first order's items
+before the second order. A trigger or a sequence shared between tables that
+relied on that order sees another one.
 
 Rows connected by the same column are read together, once, before the first
 write: twenty posts that each `connect` an author are one SELECT of the authors
-and one INSERT of the posts. A row or child whose only nested operations connect
-what it references (an order item and its product) therefore joins the multi-row
-INSERT of its neighbours.
+and one INSERT of the posts.
+
+**Rows that a trigger skips.** A row that a trigger or a rule skips is left out,
+as after a plain insert, and is not an error. The insert fails only when it
+cannot go on: something still needs the rows of that INSERT (another row stores
+their key or links to them, or `returning()` asks for them) and fewer came back
+than were sent, so nothing tells which one is missing. The message says so:
+`the INSERT of 2 rows into "posts" returned 1, so the rows that depend on them cannot be matched`.
+
+Without `returning()`, `affectedRows` is the number of root rows PostgreSQL says
+it wrote, which is less than the rows you gave when a trigger skipped one. If
+other rows of the root table share that INSERT, a missing row is counted as a
+root, so the number is never more than the root rows stored.
+
+A failure reaches you as it is, whether it is a column the table does not have,
+a `returning()` that cannot be read or an error from PostgreSQL, and nothing is
+stored. Once a statement has failed, no other is sent.
 
 Rows read together are matched to the values as PostgreSQL compares them: a
 `Date` of `12:00:00.123` connects the row whose `timestamptz` key is stored as
 `.123`, never one stored as `.123456`, which reads as the same `Date`.
 
-A row this insert creates itself is still found by a later `connect`, with a
-statement of its own; when it waits in the multi-row INSERT the connecting row
-would join (a reply to the comment before it), that INSERT is written first.
+A row this insert creates itself is still found by a later `connect`: when the
+lookup finds nothing, the rows that wait are written and it looks again.
+
+A row this insert has moved to a new parent is not found by the key the move
+changed. If two new users both write `profile: { connect: { userId: 1 } }`, the
+first takes the profile and the second fails with `SYMMETRIA_RECORD_NOT_FOUND`:
+no profile belongs to user 1 any more. By a key the move left alone, such as its
+primary key, a later operation still finds it.
+
+A row that is gone by the time the insert moves it, because another transaction
+deleted it after the lookup, fails the insert with `SYMMETRIA_RECORD_NOT_FOUND`
+as well: no relation is reported connected that was not.
 
 Foreign keys take the key as PostgreSQL stores it: a `timestamptz` key keeps its
 microseconds, a `customType()` key is not decoded and encoded again.
@@ -2482,9 +2862,10 @@ Dates and timestamps are copied in ISO form and doubles with all their digits,
 whatever the session's `DateStyle`, time zone and `extra_float_digits`; a
 `customType()` over one of them does so when it declares its `base`.
 
-`connectOrCreate` and targets created through a junction resolve one by one (a
-row a `connect` of the same insert has read already is not read again); the
-junction rows of one operation are then one multi-row INSERT.
+`connectOrCreate` targets resolve one by one (a row a `connect` of the same
+insert has read already is not read again). Targets created through a
+many-to-many relation are one INSERT, and the junction rows of one operation
+another.
 
 ## CTEs and window functions
 
@@ -2607,6 +2988,9 @@ const activeAuthors = db.users((user) => ({ name: user.name }), {
 });
 ```
 
+A plain column selected beside an aggregate needs a `groupBy` that names it.
+Without one the query is refused before it is sent, with the `groupBy` to add.
+
 ### Return a single aggregate
 
 `aggregate()` returns one object instead of an array of one row. For example,
@@ -2708,9 +3092,13 @@ Aggregates over the same relation with the same filter share one subquery:
 `posts.count()`, `posts.sum.views` and `posts.maximum.createdAt` in one shape
 read a user's posts once.
 
-The shared subquery is a `LEFT JOIN LATERAL`, joined where it cannot cost more
-than separate subqueries: when every row is returned, or after the page of a
-limited query has been cut.
+In a filtered or limited query the shared subquery is a `LEFT JOIN LATERAL`,
+read once per returned row after the page is cut. A top-level query that returns
+every row of its table (no `where`, scope, `limit` or `offset`) and counts, sums
+or averages all the related rows groups them by their foreign key once and joins
+the totals to the parents. The results are the same. A schema declared with
+[`rowSecurity: true`](#tables-without-row-level-security) keeps the subquery per
+returned row here too, because a policy may leave few of the parents.
 
 A plain column aggregates through a property (`posts.sum.views`); expressions
 use the callback form.
@@ -2809,6 +3197,77 @@ where the query is built.
 A `sql<Value>` template has no SQL type Symmetria knows, so arithmetic on it, or
 with it as the operand, is a type error and throws where the query is built;
 type the template with `sql.of(int)` (or another column) instead.
+
+### Text methods
+
+Text columns carry the JavaScript `String` methods that PostgreSQL can run. The
+examples use a `users` table with a `name`, a unique `email` and a nullable
+`bio`:
+
+```ts
+const input = "Ada@Example.com";
+
+db.users({ where: ({ name }) => name.startsWith("Ad") });
+// WHERE "users"."name" LIKE $1                    ["Ad%"]
+
+db.users({
+  where: ({ bio }) => bio.includes("50%", { ignoreCase: true }),
+});
+// WHERE "users"."bio" ILIKE $1                    ["%50\\%%"]
+
+db.users({
+  where: ({ email }) => email.toLowerCase().is(input.toLowerCase()),
+});
+// WHERE lower("users"."email") = $1               ["ada@example.com"]
+
+db.users(({ name, email }) => ({ label: name.concat(" <", email, ">") }));
+// ("users"."name" || $1 || "users"."email" || $2) AS "label"
+```
+
+| Method                                                 | PostgreSQL                                     |
+| ------------------------------------------------------ | ---------------------------------------------- |
+| `startsWith(text)`, `endsWith(text)`, `includes(text)` | `LIKE`, or `ILIKE` with `{ ignoreCase: true }` |
+| `toLowerCase()`, `toUpperCase()`                       | `lower()`, `upper()`                           |
+| `trim()`, `trimStart()`, `trimEnd()`                   | `btrim()`, `ltrim()`, `rtrim()`                |
+| `concat(...parts)`                                     | `a \|\| b \|\| c`                              |
+| `replaceAll(search, replacement)`                      | `replace()`                                    |
+
+The three search methods return a condition; the others return text, so they
+chain and work wherever a text column does: projections, filters, orderings,
+`update()` values, computed fields, checks and index keys.
+
+The searched text is matched as written. `%`, `_` and `\` in it are escaped, so
+`includes("50%")` finds the three characters `50%` and nothing else. The
+argument can be a string, a prepared parameter or another column
+(`title.includes(author.name)`).
+
+**PostgreSQL is not JavaScript.** Where the two disagree, the database decides:
+
+| Call                          | JavaScript                        | PostgreSQL                                                                        |
+| ----------------------------- | --------------------------------- | --------------------------------------------------------------------------------- |
+| `toUpperCase()` of `"Straße"` | `"STRASSE"`                       | `"STRAßE"`: case follows the database's collation.                                |
+| `trim()`                      | Removes tabs and line breaks too. | Removes spaces only.                                                              |
+| `replaceAll("", "-")`         | Puts `-` around every character.  | Changes nothing.                                                                  |
+| `replaceAll("@", "$&")`       | `$&` stands for the match.        | `$&` is two ordinary characters.                                                  |
+| `concat()` with a NULL part   | Writes `"null"`.                  | The whole result is NULL; use `coalesce(bio, "")` for a part that may be missing. |
+
+An empty search text matches every row that holds a text. A read accepts it; an
+`update()` or `delete()` filtered by it alone is
+[refused](#when-a-filter-matches-every-row).
+
+**Indexes.** An index key takes the same methods, so a case-insensitive unique
+email is `index(email.toLowerCase()).unique`, and a query that filters by
+`email.toLowerCase()` uses that index. A prefix search uses a plain index only
+when the column has the `C` collation; otherwise declare the key with
+`operatorClass(name, "text_pattern_ops")`. `includes()` and `endsWith()` need a
+trigram index (`gin_trgm_ops`) to avoid reading every row.
+
+The methods exist on `text` and `varchar` columns, on `customType()` columns
+over a text type such as `char` or `citext`, on JSON strings reached with
+`path()` and on `sql<string>` fragments. On an enum, uuid, date or number they
+are a type error and throw where the query is built. `contains()` belongs to
+arrays and JSON: on a text column it is refused with a message that points to
+`includes()`.
 
 ### Raw SQL expressions
 
@@ -2928,6 +3387,42 @@ a bound parameter (a string or a prepared parameter).
 is rejected when the query is built. Text and other types are rejected there as
 well; the types cannot tell a `date` from `text`, both being strings.
 
+### Current time and intervals
+
+```ts
+import { now, today } from "symmetria";
+
+db.tasks({
+  where: ({ createdAt }) => createdAt.above(now().minus("7 days")),
+});
+// WHERE "tasks"."created_at" > (now() - $1::text::interval)     ["7 days"]
+
+db.tasks({ where: ({ dueOn }) => dueOn.below(today()) });
+// WHERE "tasks"."due_on" < CURRENT_DATE
+
+await db.users.byId(1).update({ seenAt: now() });
+// SET "seen_at" = now()
+```
+
+Here `tasks` has a `dueOn` date and a `createdAt` timestamp, and `users` a
+nullable `seenAt` timestamp.
+
+`now()` is PostgreSQL's `now()`, a `timestamptz` read as a `Date`. It is the
+moment the transaction started, so every statement of a `$transaction` sees the
+same value, and it comes from the database's clock rather than from each
+application server's. `today()` is `CURRENT_DATE`, a `date` in the session's
+time zone, read as text such as `"2026-03-15"`.
+
+`plus(interval)` and `minus(interval)` move `now()`, `today()` or a
+`timestamptz`, `timestamp` or `date` column by an interval: PostgreSQL interval
+text (`"7 days"`, `"1 month"`, `"90 minutes"`), an `interval` column or a
+prepared parameter declared as `interval`. A timestamp stays a timestamp and a
+date stays a date (`dueOn.plus("1 month")` is text such as `"2026-04-15"`).
+PostgreSQL reads the text, so a spelling it does not know fails the query when
+it runs; an empty text is refused where the query is built.
+
+Both functions are also in the tools of a query callback.
+
 ## Nested relations
 
 ```ts
@@ -2961,6 +3456,13 @@ When a paginated query projects nested collections, relation aggregates or
 keeps the root alias, and evaluates the subqueries only for the resulting page;
 the outer `ORDER BY` is repeated.
 
+The derived table selects only the columns the rest of the statement reads, so a
+role that holds `SELECT` on some columns of a table can run the query. A
+`` sql`…` `` template in the rest of the statement may read a column by its name
+alone, in any letter case, and that column is selected as well. When a template
+names the table itself (`"posts".*`, `to_jsonb(posts)`) or spells a name in
+Unicode escapes (`U&"…"`), the derived table selects every column.
+
 The rewrite applies at every nesting level and is skipped for `distinct`,
 `groupBy`, `having`, row locks, local JOINs, window functions, bare aggregates,
 raw SQL in projections or orderings, orderings by a correlated subquery and
@@ -2969,6 +3471,18 @@ shared aggregates.
 Raw SQL is opaque: it may hide a window, aggregate or volatile expression, so it
 keeps its original evaluation scope. Raw expressions inside a nested query block
 only that query's rewrite.
+
+**Hand-written SQL keeps every table where you wrote it.** A `` sql`…` ``
+template may name any column in its scope by a bare name (`rank > 1`), and
+Symmetria does not read its text to find out which table that is. So a statement
+that holds a template anywhere (a field, a filter, an ordering, a JOIN
+condition, a `$scope()` filter, a computed field, a nested query) is written as
+4.2.2 wrote it in four places: a page with JOINs is not cut before them, no JOIN
+is left out under [`rowSecurity: false`](#tables-without-row-level-security),
+[relation aggregates](#relation-aggregates) of a whole table stay one subquery
+per row, and a [cursor page](#cursor-pages) is read with one `SELECT`. The rows
+are the same as without the template; only these faster forms are skipped. A
+page without JOINs is still cut first, as 4.2.2 cut it.
 
 ## Values and drivers
 
@@ -3187,6 +3701,17 @@ relations, conflicting CTE names, invalid options and invalid conflict columns
 throw here. So do arithmetic on an untyped SQL template and enum mappings that
 mix incompatible literal types.
 
+Code written in another library's form throws here too, with a message that
+shows what to write: a JavaScript operator on a column (`views > 10`,
+`name + "!"`), `String(column)` or a column in a template string, a condition
+that a filter callback loses to `&&`, to `!` or to a missing `return`, an
+operator object in a `where` object, and methods such as `findMany()` or
+`db.select()`.
+
+An aggregate beside a plain column without a `groupBy` is reported one step
+later, when the query is run, compiled with `toSQL()` or `prepare()`, or
+embedded in another query, because a later call may still add the `groupBy`.
+
 **At compilation**, an update or deletion needs a filter or an explicit
 `.all()`. A filter that disappears when optional values are missing can
 otherwise write the entire table. Prepared writes repeat this check on each
@@ -3204,6 +3729,11 @@ sends a statement. This applies to both reads and writes.
 | Keys          | A null lookup key or duplicate conflict keys in an upsert                                                               |
 
 PostgreSQL itself checks unknown enum labels when the statement runs.
+
+A value its column cannot take is a [`ValueError`](#error-classes) that names
+the table and the column, in a write, a filter or a lookup key alike. That
+includes an object or an array given for a column that holds one value, and for
+a prepared parameter.
 
 So `insert(body).catch(handle)` and `try { await … } catch` see every value
 error the same way, and building a query never throws because of its values.
@@ -3259,21 +3789,24 @@ the callback wraps it (`Promise.all`, an async helper).
 ### Error classes
 
 ```ts
-import { UniqueViolation } from "symmetria";
+import { UniqueViolation, ValueError } from "symmetria";
 
 try {
   await db.users.insert({ name: "Ada" });
 } catch (error) {
   if (error instanceof UniqueViolation) {
-    console.log("Name already taken:", error.constraint); // "users_name_key"
+    console.log("Already taken:", error.columns); // ["name"]
+    console.log(error.constraint); // "users_name_key"
+  } else if (error instanceof ValueError) {
+    console.log(error.table, error.column, error.problem);
   } else {
     throw error;
   }
 }
 ```
 
-**Application errors** extend `SymmetriaError`. Each error identifies the table
-and has a stable code.
+**Application errors** extend `SymmetriaError`. Each has a stable code, and each
+of the classes below identifies the table.
 
 | Error                       | What happened                                                                                            |
 | --------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -3281,6 +3814,26 @@ and has a stable code.
 | `TooManyRowsError`          | A read that expected at most one row found more.                                                         |
 | `OutOfScopeError`           | A write would violate the active scope.                                                                  |
 | `DuplicateConflictKeyError` | An upsert supplied the same conflict key more than once.                                                 |
+| `ValueError`                | A value cannot be stored or compared in its column. Its code is `SYMMETRIA_INVALID_VALUE`.               |
+
+A plain `SymmetriaError` with the code `SYMMETRIA_EXECUTOR_RESULT` means a
+custom executor did not return a statement's result: `count()` received no row,
+or a write's result does not say how many rows it changed.
+
+A `ValueError` is raised before any SQL is sent. `table` and `column` are the
+schema's keys, and the message ends with them:
+`integer values are integers from -2147483648 to 2147483647, received 1.5 (column "posts.stock")`.
+A value that belongs to no column, such as one compared with an expression, has
+neither. `problem` says what is wrong:
+
+| `problem`   | The value                                                                                                               |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `null`      | `null` for a column that takes none                                                                                     |
+| `missing`   | A required column that the insert leaves out                                                                            |
+| `invalid`   | A value the column's type cannot hold: `1.5` for an integer, an object for a number, a document its JSON schema rejects |
+| `generated` | A value for a column PostgreSQL generates                                                                               |
+| `default`   | `defaultValue` for a column that has no default                                                                         |
+| `empty`     | An update that sets nothing                                                                                             |
 
 **Database errors** from the built-in adapters extend `QueryError`. PostgreSQL's
 SQLSTATE code determines the subclass. Unmapped codes give you a plain
@@ -3314,10 +3867,51 @@ these cases:
 Both drivers expose `kind` and `sqlState`. If PostgreSQL supplies them, the
 error also includes the table, column, constraint and detail.
 
+**The statement.** `sql` is the text of the statement that failed, with `$1`
+placeholders, and `parameters` the values it was sent with. `parameters` is not
+enumerable: `JSON.stringify(error)` and a logger that copies an error's own
+properties print the SQL and leave the values out. Read `error.parameters` when
+you want them.
+
+**The columns of a violated constraint.** `UniqueViolation`,
+`ForeignKeyViolation`, `NotNullViolation` and `CheckViolation` carry `columns`:
+the schema's keys of the columns the constraint is declared on, `["email"]` or
+`["tenantId", "slug"]`, so a form can mark the field without parsing a
+constraint name. It is `undefined` for a constraint the schema does not declare,
+for an index on an expression and for a constraint of another table than the one
+the statement wrote.
+
 The driver's own error is its `cause`, and that error's fields (`code`, `errno`,
 `hint`, …) are copied onto it, so `sqlState(error)` and `databaseError(error)`
 read it as before. A custom driver or executor throws whatever it throws;
 `databaseError()` describes those too.
+
+**Stacks lead to your code.** PostgreSQL's answer arrives in a callback of the
+event loop, so a database error is created where no application function is
+running. Symmetria puts the frames of the code that ran the query back into
+`error.stack`, for reads and writes:
+
+```text
+UniqueViolation: duplicate key value violates unique constraint "users_email_key"
+    …
+    at async createUser (src/users.ts:11:38)
+    at async handler (src/routes.ts:12:35)
+```
+
+| Runtime | How the frames are found                                                                    | Cost                                   |
+| ------- | ------------------------------------------------------------------------------------------- | -------------------------------------- |
+| Node.js | From the functions that `await` the query, read only when an error occurs.                  | Nothing until a query fails.           |
+| Bun     | The place each query is made is recorded, because Bun cannot follow the `await` of a query. | A fraction of a microsecond per query. |
+
+Recording is on under Bun and off under Node.js. `callSites(true)`,
+`callSites(false)` and `callSites("auto")` from `symmetria` set it, and so does
+`SYMMETRIA_CALL_SITES=1` or `0` in the environment; `callSites()` returns the
+setting in effect.
+
+Under Bun, a query that is built in one function and awaited in another leads to
+where it was built, and inside `$transaction()` the frames start at the
+transaction callback. Errors of `search.reindex()`, `search.missing()` and
+`inspect()` keep the driver's stack.
 
 ### PostgreSQL adapters
 
@@ -3353,6 +3947,11 @@ write that has values as a named prepared statement, which PostgreSQL parses
 once per connection instead of on every call: on a local database a point read
 took 15% less time and a list with a JOIN 27% less, a nested read 6%.
 
+A statement without values is named as well when its text is one command: it
+holds no `;` and no `$1`-style placeholder. That covers a list without filters
+and an unfiltered `count()`. Other texts without values, such as several
+commands sent through `driver.execute()`, go unnamed as before.
+
 It is off unless set, for three reasons that are PostgreSQL's own. A connection
 pooler in transaction mode must support prepared statements (PgBouncer 1.21+
 with `max_prepared_statements`).
@@ -3376,8 +3975,16 @@ parameter's old type, so a value only the new type holds is refused there
 connection is replaced.
 
 Restart the application, or close its pool, after a migration that changes a
-column's type. At most 500 statement texts get a name; texts beyond that (IN
-lists and literal limits of every length) are sent unnamed.
+column's type.
+
+A connection holds at most 500 prepared statements, with or without values. Once
+500 texts have a name, a text the pool has not seen (an IN list or a literal
+limit of another length, the next OFFSET page) is sent unnamed, so a one-off
+statement costs what it costs without `prepare`. When the same text comes a
+second time it takes the name of one of the statements that have gone unused the
+longest, and each connection closes that one. A statement that keeps running is
+therefore prepared from its second run, however many one-off texts came before
+it.
 
 #### Prepared statements on Bun
 
@@ -3539,9 +4146,9 @@ const db = createDatabase({
 db.posts(
   (post) => ({
     id: post.id,
-    tagCount: post.tags.length(), // cardinality("tags")
+    tagCount: post.tags.length(), // cardinality("posts"."tags")
   }),
-  { where: (post) => post.tags.has("sql") }, // $1 = ANY("tags")
+  { where: (post) => post.tags.has("sql") }, // $1 = ANY("posts"."tags")
 );
 db.posts(
   (post) => ({
@@ -4714,10 +5321,19 @@ missing key, an explicit JSON null and two named themes.
 
 <!-- explore:json -->
 
-JSON paths check keys and numeric array positions, compile to `#>` with bound
-path components, and retain JSON value types. On a `jsonb(schema)` column, and
-inside such a field of a nested result, they follow the stored (input) shape,
-since that is what the database holds.
+JSON paths check keys and numeric array positions, compile to `#>` with the keys
+and positions written into the SQL, and retain JSON value types. On a
+`jsonb(schema)` column, and inside such a field of a nested result, they follow
+the stored (input) shape, since that is what the database holds.
+
+**A key is part of the statement, not a value.** `metadata.path("theme")`
+compiles to `("posts"."metadata" #> ARRAY[E'theme'::text])`, with the key as an
+escaped literal. PostgreSQL can then match the path with an
+[index on it](#index-a-json-key) in every plan, also in a reused prepared
+statement, and logged SQL shows which key a query read. Every different key is a
+different statement text, so check a key that comes from a request against the
+keys you expect before passing it to `path()`. A key longer than 255 characters
+is still sent as a value.
 
 **A missing key and JSON null both read as `null`.** Testing for null matches
 both. Testing for a different value is not the same as testing whether a key is
@@ -4765,13 +5381,18 @@ example, these comparisons keep that behavior even in a selected boolean
 expression or under NOT inside a SQL template:
 
 ```sql
-("meta" > $1 OR ("meta" = 'null'::jsonb AND NULL))
-("meta" < $1 AND ("meta" <> 'null'::jsonb OR NULL))
-("meta" = $1 OR ("meta" = 'null'::jsonb AND NULL))
+("posts"."meta" > $1::text::jsonb OR ("posts"."meta" = 'null'::jsonb AND NULL))
+("posts"."meta" < $1::text::jsonb AND ("posts"."meta" <> 'null'::jsonb OR NULL))
+("posts"."meta" = $1::text::jsonb OR ("posts"."meta" = 'null'::jsonb AND NULL))
 ```
 
 PostgreSQL can drop the constant NULL in a filter. A B-tree or GIN index on the
 column, or a partial index with the same condition, can still serve the query.
+
+Equality, lists and the ordering comparisons (`above`, `atLeast`, `below`,
+`atMost`, `between`) compare a path the same way, bare, so an index on the path
+serves them. `isNot`, `notIn` and `is(null)` on a path wrap it in
+`NULLIF(…, 'null'::jsonb)` and do not use that index.
 
 </details>
 
@@ -4780,6 +5401,43 @@ subquery compares values as written. When comparing two JSON values,
 `isDistinctFrom` treats JSON null as null on both sides, so two JSON nulls are
 not distinct. Binding JSON null to a prepared parameter gives the same result as
 calling `isDistinctFrom(null)` directly.
+
+#### Index a JSON key
+
+```ts
+const tasks = table({
+  id: int.auto,
+  meta: jsonb<{ source?: string; points?: number }>().default({}),
+}).indexes(({ meta }) => ({
+  points: index(meta.path("points")),
+  meta: index(meta).using("gin"),
+}));
+// CREATE INDEX "tasks_points_idx" ON "tasks" USING btree ((("meta" #> ARRAY[E'points'::text])))
+// CREATE INDEX "tasks_meta_idx" ON "tasks" USING gin ("meta")
+```
+
+`index(meta.path("points"))` serves equality, ranges and `orderBy` on that key:
+`meta.path("points").is(8)`, `.between(6, 7)` and
+`orderBy: ({ meta }) => meta.path("points").descending`. For filters on several
+keys at once, declare one GIN index on the column and filter with
+`meta.contains({ source: "api", points: 3 })`.
+
+A partial index can name a key in its condition. An equality is matched as
+written, `index(id).where(meta.path("source").is("api"))`. A condition that is
+an ordering comparison on a path (`meta.path("points").above(5)`) is stored with
+a guard for JSON null that the query's own condition does not have, so
+PostgreSQL does not use the index for it. Write that condition with `sql`, in
+the form the query sends, and it does:
+
+```ts
+const indexed = tasks.indexes(({ id, meta }) => ({
+  big: index(id).where(
+    sql<boolean>`(${meta} #> ARRAY['points'::text]) > '5'::jsonb`,
+  ),
+}));
+```
+
+`drift` reports no difference for an index declared this way.
 
 ### Update a JSON key
 
@@ -4796,9 +5454,9 @@ await db.users
   }))
   .where((user) => user.id.is(1));
 // SET "settings" = COALESCE(jsonb_set((jsonb_set(
-//   NULLIF("users"."settings", 'null'::jsonb), ARRAY[$1::text],
-//   $2::text::jsonb, true)), ARRAY[$3::text, $4::text], $5::text::jsonb, true),
-//   "users"."settings")
+//   NULLIF("users"."settings", 'null'::jsonb), ARRAY[E'theme'::text],
+//   $1::text::jsonb, true)), ARRAY[E'notifications'::text, E'email'::text],
+//   $2::text::jsonb, true), "users"."settings")
 ```
 
 The first argument is a key or, as an array, a path of keys and array positions;
@@ -4806,11 +5464,11 @@ both are checked against the column's JSON type, as for `path()`, and the value
 must be what that type holds there (`null` only where the type allows it, stored
 as JSON `null`).
 
-The path is read once and cannot contain gaps. The value is bound as JSON text,
-the keys as text parameters. A column or expression is accepted as the value too
-and stored in its JSON form (`to_jsonb`), SQL NULL as JSON `null`. Calls chain,
-and the result is a jsonb expression like the column: it can be assigned in
-`update()` or selected.
+The path is read once and cannot contain gaps. The value is bound as JSON text;
+the keys are written into the SQL, as for `path()`. A column or expression is
+accepted as the value too and stored in its JSON form (`to_jsonb`), SQL NULL as
+JSON `null`. Calls chain, and the result is a jsonb expression like the column:
+it can be assigned in `update()` or selected.
 
 `set()` compiles to `jsonb_set(…, true)` and behaves like it, except for a
 document that is JSON `null`:
@@ -4874,6 +5532,32 @@ reference actions. A single-column PK or `.unique` already has an index, so
 The index is named after the SQL column, like the foreign key:
 `name: text.named("Name").index` creates `users_Name_idx`.
 
+**References.** `one()` and `maybe()` index their key by default
+(`posts_author_id_idx`). The index is left out when another one already serves
+lookups by the key: the primary key starts with the column, the column is
+`.unique`, or a declared b-tree index starts with it, as
+`index(authorId, createdAt.descending)` does. A partial index, an expression
+key, a named operator class and another access method do not replace it. To keep
+the one-column index as well, declare it; `authorId: index(authorId)` in
+`.indexes()` gives it the same name.
+
+A many-to-many junction is indexed in both directions. Its primary key starts
+with the first key, and a second index holds the second key followed by the
+first: `posts_tags_tags_id_posts_id_idx` on `(tags_id, posts_id)`, named
+`<table>_<second>_<first>_idx`. A junction whose second key is unique, or that
+declares an index starting with it, gets none.
+
+A project created with 4.2.2 or earlier has `posts_author_id_idx` beside the
+longer index and a junction index on the second key alone
+(`posts_tags_tags_id_idx`). The next `generate` writes a migration that drops
+the first and replaces the second, creating the new index before it drops the
+old one. Both drops are cautions, so `--allow-destructive` is not needed, and
+`--online` builds and drops them `CONCURRENTLY`. To keep an old index, declare
+it: in `.indexes()`, or for a junction in the schema's `indexes` option
+(`posts_tags_tags_id_idx: index(postsTags.tagsId)`). `$createIndexes()` never
+drops an index, so a database managed with it keeps the old ones until you drop
+them.
+
 A unique rule over several columns is declared as a unique index,
 `index(posts.tenant, posts.slug).unique` in `.indexes()`, and is created with
 `CREATE UNIQUE INDEX`, not as a table `UNIQUE` constraint.
@@ -4905,7 +5589,7 @@ const db = createDatabase({
       id: int.auto,
       name: text,
     }).indexes((user) => ({
-      lowerName: index(sql<string>`lower(${user.name})`).unique,
+      lowerName: index(user.name.toLowerCase()).unique,
     })),
     posts: ({ users }) =>
       table({
@@ -5238,7 +5922,9 @@ Start a project with `npx --package symmetria-kit symmetria init` or
 `bunx --bun --package symmetria-kit symmetria init`. It creates modular tables,
 an offline schema,
 `createDatabase({ schema: appSchema, driver: postgres({ url }) })`, migration
-config and `.env.example`. Existing files are preserved.
+config and `.env.example`. Existing files are preserved. It also writes
+[rules for coding agents](#rules-for-coding-agents) to `AGENTS.md`, unless
+`--no-ai` is passed.
 
 When `src/database/schema.ts` already exists, the connection module and config
 import from it: its `appSchema` export, else the one `schema(…)` value the
@@ -5251,10 +5937,11 @@ certainty (`export *`, a re-export, a schema inside an object or a wrapper call,
 several declarators in one statement), `init` creates nothing, says what to add
 and exits with 1.
 
-Repeating `init` on a project with a migration config or migration history is a
-no-op, so it cannot add a second template schema. Set `DATABASE_URL` before
-connecting. The generated connection uses `pg` on either runtime. To use Bun's
-native SQL pool, import `postgres` from `symmetria/bun` instead.
+Repeating `init` on a project with a migration config or migration history
+creates no project file, so it cannot add a second template schema. Set
+`DATABASE_URL` before connecting. The generated connection uses `pg` on either
+runtime. To use Bun's native SQL pool, import `postgres` from `symmetria/bun`
+instead.
 
 If you configure the project by hand, use an offline schema declaration in
 `symmetria.config.ts`:
@@ -5269,6 +5956,66 @@ export default defineMigrationConfig({
   databaseUrl: process.env.DATABASE_URL,
 });
 ```
+
+### Rules for coding agents
+
+A coding agent that has learned Prisma or Drizzle writes their API into a
+Symmetria project. `init` tells it otherwise: it adds a block of twelve rules to
+`AGENTS.md`, which most agents read, and to the agent files the project already
+has.
+
+| File                                          | Written when                                      | `--ai` name |
+| --------------------------------------------- | ------------------------------------------------- | ----------- |
+| `AGENTS.md`                                   | Always; created when the project has none         | `agents`    |
+| `CLAUDE.md`, or `.claude/CLAUDE.md`           | It exists and has no `@AGENTS.md` line of its own | `claude`    |
+| `.cursor/rules/symmetria.mdc`, `.cursorrules` | `.cursor/rules/` exists; the file exists          | `cursor`    |
+| `.github/copilot-instructions.md`             | The file exists                                   | `copilot`   |
+| `.windsurfrules`                              | The file exists                                   | `windsurf`  |
+| `GEMINI.md`                                   | The file exists                                   | `gemini`    |
+| `.rules` (Zed)                                | The file exists                                   | `zed`       |
+
+Claude Code reads `AGENTS.md` by itself only in a project without a `CLAUDE.md`,
+which is why an existing `CLAUDE.md` gets the block too, unless it already
+imports `AGENTS.md`.
+
+The block stands between `<!-- symmetria:start -->` and
+`<!-- symmetria:end -->`. Everything outside the two lines stays as you wrote
+it, character for character: trailing spaces, empty lines and Windows line
+endings included. Each mark counts only as a whole line of its own, outside a
+fenced code block, so a sentence or an example that names the marks is your
+text. The rules start with the mistakes no error message can report (`||`
+between two conditions, `db` inside a transaction, `limit` without `orderBy`)
+and point to the cheat sheet of the installed version,
+`node_modules/symmetria/AGENTS.md`.
+
+```sh
+symmetria agents                      # write or refresh the block
+symmetria agents --ai agents,claude   # choose the files
+symmetria init --no-ai                # a project without the rules
+```
+
+`symmetria agents [directory]` replaces the text between the marks in place and
+reports each file as `created`, `updated` or `unchanged`; run it after an
+upgrade. Repeating `init` on an existing project refreshes the block the same
+way. `--ai <list>` names the tools instead of the default, by the names in the
+table or `all`, separated by commas. A file it names is created when it is
+missing; `--ai claude` creates `CLAUDE.md`. A file that already carries the
+block is refreshed whatever `--ai` names, so no file keeps the rules of an
+earlier release. `init --no-ai` touches none.
+
+Every file is read before any is written, and a file that cannot take the block
+does not stop the others or the rest of `init`. It is reported in one of two
+ways, with the reason and what to do:
+
+| Reported as   | When                                                                                                                                                                                                                                         | Exit code |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `skipped`     | A directory that only has a rules file's name (`.rules/`), a link that leads out of the project, or a second name of a file that already has the block (`CLAUDE.md` linked to `AGENTS.md`)                                                   | 0         |
+| `not written` | The file is not UTF-8 text (UTF-16 from Windows PowerShell 5, Windows-1252), its block is damaged (a start without an end), it cannot be read or written, or `AGENTS.md` or a file you named with `--ai` is a directory. It is left as it is | 1         |
+
+A link that stays inside the project is followed. A UTF-8 byte order mark is
+kept. With `--json`, `init` lists the files under `agents` and
+`symmetria agents` under `files`, each with its `action` (`created`, `updated`,
+`unchanged`, `skipped` or `failed`) and, for the last two, the `reason`.
 
 ### Run the CLI
 
@@ -5307,50 +6054,60 @@ gives a migration that sets the same value.
 
 ### CLI flags
 
-`symmetria --help` prints the same list. A flag of particular commands, such as
-`--sql`, `--plan`, `--to` or `--ignore-table`, is refused by the others; the
-connection, directory, verification-server, timeout and display flags are
-accepted everywhere and used where they apply.
+`symmetria --help` prints the same list. `symmetria <command> --help`, or
+`symmetria help <command>`, prints one command's usage, its own flags and an
+example. A mistyped command exits with code 1 and a suggestion
+(`unknown command "genrate"; did you mean "generate"?`), also when `--help`
+follows it.
+
+A flag of particular commands, such as `--sql`, `--plan`, `--to` or
+`--ignore-table`, is refused by the others; the connection, directory,
+verification-server, timeout and display flags are accepted everywhere and used
+where they apply.
 
 A flag that takes a value refuses an empty one (`--to ""` is not "no `--to`").
 The names in parentheses are the matching config and API options.
 
-| Flag                           | Commands                                     | Purpose                                                                                                                                          |
-| ------------------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--config <file>`              | all                                          | Config module (default `symmetria.config.ts`)                                                                                                    |
-| `--dir <directory>`            | all with a project                           | Migrations directory, relative to the working directory                                                                                          |
-| `--database-url <url>`         | database commands, `pull`, `lint`            | Connection; overrides `databaseUrl` and `DATABASE_URL`                                                                                           |
-| `--connect-timeout <ms>`       | database commands, `pull`, `lint`            | How long the database may take to accept a connection (default 30000; 0 disables)                                                                |
-| `--json`                       | all                                          | One JSON object on stdout, `{"error": …}` on failure                                                                                             |
-| `--sql`                        | `diff`                                       | Print executable SQL                                                                                                                             |
-| `--diff <file.json>`           | `generate`, `diff`, `lint`                   | Rename hints and `USING` conversions                                                                                                             |
-| `--empty`                      | `generate`                                   | An empty, editable SQL migration                                                                                                                 |
-| `--allow-destructive`          | `generate`                                   | Permit drops and narrowing type changes (`allowDestructive`)                                                                                     |
-| `--transaction <mode>`         | `generate`                                   | `batch` (default), `each` or `none` (`transaction`)                                                                                              |
-| `--online`                     | `generate`, `diff`, `lint`                   | Concurrent indexes and phased validation (`online`)                                                                                              |
-| `--allow-custom-sql`           | `squash`                                     | Drop SQL that generate did not write (`allowCustomSQL`)                                                                                          |
-| `--pending`                    | `lint`                                       | Only migrations pending in the database                                                                                                          |
-| `--strict`                     | `lint`, `drift`                              | Exit with code 1 for any finding                                                                                                                 |
-| `--to <id>`                    | `migrate`, `adopt`                           | Apply up to, or adopt through, a migration (`to`)                                                                                                |
-| `--steps <n>`                  | `rollback`                                   | Number of migrations to revert (`steps`)                                                                                                         |
-| `--yes`                        | `rollback`                                   | Run `down.sql` without asking; required without a terminal                                                                                       |
-| `--plan`                       | `migrate`, `rollback`                        | Show SQL and transaction groups without running them                                                                                             |
-| `--action <action>`            | `repair`                                     | `retry` or `complete` (`action`)                                                                                                                 |
-| `--verify-url <url>`           | `verify`, `adopt`, `repair`, `drift`         | Server for disposable databases (`verificationDatabaseUrl`)                                                                                      |
-| `--snapshot <file>`            | `repair`                                     | Snapshot file of the boundary to verify, instead of `--verify-url`                                                                               |
-| `--ignore-table <name>`        | `pull`, `drift`, `adopt`, `repair`, `verify` | Leave an undeclared table out, repeatable (`ignoreTables`)                                                                                       |
-| `--advisory-lock-timeout <ms>` | commands that run migrations                 | Migration lock wait (`advisoryLockTimeoutMs`, default 10000)                                                                                     |
-| `--lock-timeout <ms>`          | commands that run migrations                 | DDL lock wait (`lockTimeoutMs`, default 5000; 0 disables; in `none`, no default for concurrent index builds, drops and reindexes and `VALIDATE`) |
-| `--statement-timeout <ms>`     | commands that run migrations                 | Statement duration (`statementTimeoutMs`, default 600000; no default limit in `transaction: "none"` migrations)                                  |
-| `--force`                      | `pull`, `graph`, `discard`                   | Overwrite the written file; `discard`: no database to ask, or an `up.sql` edited after generation                                                |
-| `--compact`                    | `graph`                                      | Entities and relations without column lists                                                                                                      |
-| `--relations`                  | `inspect`                                    | Start on, or list, the relations                                                                                                                 |
-| `--profile-url <url>`          | `profile`, `advise`                          | Profiler endpoint (default `http://127.0.0.1:7331`)                                                                                              |
-| `--profile-token <token>`      | `profile`, `advise`                          | Profiler token (default `SYMMETRIA_PROFILE_TOKEN`)                                                                                               |
-| `--no-interactive`             | all                                          | No dashboard, schema browser or rename questions                                                                                                 |
-| `--no-color`, `--no-animation` | all                                          | Plain output; no logo or spinner animation                                                                                                       |
-| `--help`, `-h`                 | all                                          | Show the commands and flags                                                                                                                      |
-| `--version`, `-v`              | all                                          | Print the version of symmetria-kit                                                                                                               |
+| Flag                           | Commands                                     | Purpose                                                                                                                                            |
+| ------------------------------ | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--config <file>`              | all                                          | Config module (default `symmetria.config.ts`)                                                                                                      |
+| `--dir <directory>`            | all with a project                           | Migrations directory, relative to the working directory                                                                                            |
+| `--database-url <url>`         | database commands, `pull`, `lint`            | Connection; overrides `databaseUrl` and `DATABASE_URL`                                                                                             |
+| `--connect-timeout <ms>`       | database commands, `pull`, `lint`            | How long the database may take to accept a connection (default 30000; 0 disables)                                                                  |
+| `--json`                       | all                                          | One JSON object on stdout, `{"error": …}` on failure                                                                                               |
+| `--sql`                        | `diff`                                       | Print executable SQL                                                                                                                               |
+| `--diff <file.json>`           | `generate`, `diff`, `lint`                   | Rename hints and `USING` conversions                                                                                                               |
+| `--rename <hint>`              | `generate`, `diff`, `lint`                   | A rename hint: `table.old=new` for a column, `old=new` for a table; repeatable                                                                     |
+| `--check`                      | `diff`                                       | Exit with code 1 when the schema has changes that no migration covers                                                                              |
+| `--empty`                      | `generate`                                   | An empty, editable SQL migration                                                                                                                   |
+| `--allow-destructive`          | `generate`                                   | Permit drops and narrowing type changes (`allowDestructive`)                                                                                       |
+| `--transaction <mode>`         | `generate`                                   | `batch` (default), `each` or `none` (`transaction`)                                                                                                |
+| `--online`                     | `generate`, `diff`, `lint`                   | Concurrent indexes and phased validation (`online`)                                                                                                |
+| `--allow-custom-sql`           | `squash`                                     | Drop SQL that generate did not write (`allowCustomSQL`)                                                                                            |
+| `--pending`                    | `lint`                                       | Only migrations pending in the database                                                                                                            |
+| `--strict`                     | `lint`, `drift`                              | Exit with code 1 for any finding (`lint`: except those a `reviewed` note marks)                                                                    |
+| `--to <id>`                    | `migrate`, `adopt`                           | Apply up to, or adopt through, a migration (`to`)                                                                                                  |
+| `--steps <n>`                  | `rollback`                                   | Number of migrations to revert (`steps`)                                                                                                           |
+| `--yes`                        | `rollback`                                   | Run `down.sql` without asking; required without a terminal                                                                                         |
+| `--plan`                       | `migrate`, `rollback`                        | Show SQL and transaction groups without running them                                                                                               |
+| `--action <action>`            | `repair`                                     | `retry` or `complete` (`action`)                                                                                                                   |
+| `--verify-url <url>`           | `verify`, `adopt`, `repair`, `drift`         | Server for disposable databases (`verificationDatabaseUrl`)                                                                                        |
+| `--snapshot <file>`            | `repair`                                     | Snapshot file of the boundary to verify, instead of `--verify-url`                                                                                 |
+| `--ignore-table <name>`        | `pull`, `drift`, `adopt`, `repair`, `verify` | Leave an undeclared table out, repeatable (`ignoreTables`)                                                                                         |
+| `--advisory-lock-timeout <ms>` | commands that run migrations                 | Migration lock wait (`advisoryLockTimeoutMs`, default 10000)                                                                                       |
+| `--lock-timeout <ms>`          | commands that run migrations                 | DDL lock wait (`lockTimeoutMs`, default 5000; 0 disables; in `none`, no default for concurrent index builds, drops and reindexes and `VALIDATE`)   |
+| `--statement-timeout <ms>`     | commands that run migrations                 | Statement duration (`statementTimeoutMs`, default 600000; no default limit in `transaction: "none"` migrations)                                    |
+| `--force`                      | `pull`, `graph`, `discard`                   | Overwrite the file you name (`pull` without a file name never replaces one); `discard`: no database to ask, or an `up.sql` edited after generation |
+| `--compact`                    | `graph`                                      | Entities and relations without column lists                                                                                                        |
+| `--relations`                  | `inspect`                                    | Start on, or list, the relations                                                                                                                   |
+| `--profile-url <url>`          | `profile`, `advise`                          | Profiler endpoint (default `http://127.0.0.1:7331`)                                                                                                |
+| `--profile-token <token>`      | `profile`, `advise`                          | Profiler token (default `SYMMETRIA_PROFILE_TOKEN`)                                                                                                 |
+| `--ai <list>`                  | `init`, `agents`                             | Agent files to write: `agents`, `claude`, `cursor`, `copilot`, `windsurf`, `gemini`, `zed` or `all`                                                |
+| `--no-ai`                      | `init`                                       | Write no rules for coding agents                                                                                                                   |
+| `--no-interactive`             | all                                          | No dashboard, schema browser or rename questions                                                                                                   |
+| `--no-color`, `--no-animation` | all                                          | Plain output; no logo or spinner animation                                                                                                         |
+| `--help`, `-h`                 | all                                          | Show the commands and flags, or one command's                                                                                                      |
+| `--version`, `-v`              | all                                          | Print the version of symmetria-kit                                                                                                                 |
 
 ### Interactive dashboard
 
@@ -5396,7 +6153,10 @@ these cases with `-- symmetria: caution: …`:
 - Changing only the actions on a foreign key.
 
 Without that context, lint treats the same hand-written SQL as destructive or
-blocking.
+blocking. A `caution` comment counts where the generator writes it, directly
+above its statement, or at the end of the statement's own line. Above an empty
+line, above another comment (a statement you commented out) or inside the
+statement it lowers nothing.
 
 </details>
 
@@ -5414,6 +6174,27 @@ example, reducing a price from two decimal places to one can round it.
 | Timestamp to date or time                                      | Only the date or the time survives.                                                                  |
 | Interval to time                                               | Months, days and complete 24-hour periods disappear. `26:00:00` becomes `02:00:00`.                  |
 | Fewer interval fields                                          | An hour-to-minute interval drops seconds. A year-only interval drops everything below a year.        |
+
+**Widening keeps the column in place.** A change to a type that holds every
+existing value is one `ALTER TABLE` per table, with the column's default,
+indexes and keys left as they are:
+
+```sql
+ALTER TABLE "posts" ALTER COLUMN "title" TYPE varchar(200), ALTER COLUMN "price" TYPE numeric(12,2), ALTER COLUMN "views" TYPE bigint;
+```
+
+| Widening                                           | What PostgreSQL does                                        |
+| -------------------------------------------------- | ----------------------------------------------------------- |
+| `smallint` to `int` or `bigint`, `int` to `bigint` | Rewrites the table and its indexes under a lock; a caution. |
+| `varchar(n)` to a longer `varchar` or to `text`    | Changes the declaration without touching the rows.          |
+| `numeric` with more digits at the same scale       | Changes the declaration without touching the rows.          |
+
+A widened key and the foreign keys that reference it change together, one
+statement per table, and the constraints stay. Three things are still dropped
+and created again around the change: a CHECK, an index expression and a
+partial-index condition that name a widened integer column. `real` to
+`doublePrecision`, array types and every change with a `using` conversion are
+not widenings and keep the longer form.
 
 A change to a length-limited string type is generated without a `USING` cast: an
 explicit `::varchar(5)` would silently cut `Alexandria` to `Alexa`, while
@@ -5466,6 +6247,10 @@ level the statement has.
 `diff` compares the current declaration to the latest local snapshot, not to the
 live database.
 
+`diff --check` lists the same changes and exits with code 1 when there are any.
+Run it in CI to stop a schema edit that was committed without its migration; it
+needs no database.
+
 CHECK expressions, partial-index predicates and index key expressions are
 compared in a normalized form, so writing the same condition another way is no
 change: `users.small.above(-100)` and
@@ -5508,13 +6293,14 @@ Inspection reads the schema declaration and works without a connection.
 With `--json`, every command prints a single object to stdout. On success, read
 the list from the key for that command:
 
-| Command or option | Result key   |
-| ----------------- | ------------ |
-| `drift`, `lint`   | `findings`   |
-| `status`          | `migrations` |
-| `--plan`          | `steps`      |
-| `inspect`         | `tables`     |
-| `profile`         | `requests`   |
+| Command or option | Result key                                            |
+| ----------------- | ----------------------------------------------------- |
+| `drift`           | `findings`, and `unmanaged` for what it left alone    |
+| `lint`            | `findings`, and `reviewed` for statements with a note |
+| `status`          | `migrations`                                          |
+| `--plan`          | `steps`                                               |
+| `inspect`         | `tables`                                              |
+| `profile`         | `requests`                                            |
 
 On failure, read `error.message`. A migration failure also identifies the
 migration, direction and statement, with the SQL, SQLSTATE and PostgreSQL detail
@@ -5593,10 +6379,16 @@ appends a journal entry without changing the snapshot.
   PK/FK, CHECK, unique constraints and indexes (operator classes, storage
   parameters and access methods included), with dependency-aware creation and
   removal.
-- Explicit rename hints and directional `USING` conversions come from
+- A rename is one flag: `generate rename_title --rename posts.title=headline`
+  for a column, `--rename people=users` for a table. Repeat the flag for several
+  renames. Names are SQL names, and a column of a renamed table is written under
+  the table's new name. When `generate` refuses a change as a drop, its message
+  holds the `--rename` flag to paste.
+- The same hints, and directional `USING` conversions, come from
   `generate <name> --diff changes.json` (also read by `diff` and `lint`). Names
   in that file are SQL names; columns and conversions are keyed by the new table
-  name:
+  name. A key the file does not know, such as `rename` for `renames`, is refused
+  with the two keys it takes:
 
   ```json
   {
@@ -5640,7 +6432,9 @@ selection. Press Enter to run the action.
 
 `lint` inspects saved `up.sql` files and any ungenerated schema diff. It exits
 with code 1 for destructive or blocking findings by default; `--strict` also
-fails on cautionary findings.
+fails on cautionary findings. A finding of a statement that carries a
+`-- symmetria: reviewed: <reason>` note (see below) is listed apart and never
+counts, with or without `--strict`.
 
 `--pending` uses database history to select only pending SQL files; while
 another process still runs a migration, it stops and says to lint when that
@@ -5659,15 +6453,103 @@ a `NOT NULL` column without a default is generated as `ADD COLUMN` plus a
 `-- Backfill …` marker and `SET NOT NULL`, so the backfill can be written into
 the SQL before it is applied.
 
+As generated, that `SET NOT NULL` is a blocking finding: it fails when the table
+has rows. Replace the marker with an `UPDATE` that fills the column and the
+finding becomes a caution:
+
+```sql
+ALTER TABLE "users" ADD COLUMN "locale" text;
+
+UPDATE "users" SET "locale" = 'en' WHERE "locale" IS NULL;
+ALTER TABLE "users" ALTER COLUMN "locale" SET NOT NULL;
+```
+
+Lint lowers the rating only when the script cannot have left a NULL in the
+column. Anything it cannot be sure of keeps the finding blocking:
+
+- The `UPDATE` writes every row: no `WHERE`, or `WHERE` the column `IS NULL`, no
+  `FROM` and no `ONLY` (which skips the rows of partitions and child tables).
+- The value cannot be NULL: a constant, `now()`, `gen_random_uuid()`,
+  `nextval(…)`, or `COALESCE(…, constant)`. A constant may carry one cast
+  (`'{}'::jsonb`, `0::bigint`); a cast of anything else may give NULL and does
+  not count. Lint does not know which other columns hold NULL, so
+  `lower("name")` or a subquery does not count.
+- The table is written the same way in both statements: with the same schema, or
+  without one and with no change of `search_path` in between.
+- Every name means in PostgreSQL what it says. A column called `"user"`,
+  `"current_date"` or `"true"` has to be quoted in the `WHERE` as well:
+  unquoted, `WHERE user IS NULL` asks about the session's role, and the `UPDATE`
+  writes no row. `WHERE accounts.user IS NULL` names the column too.
+- Nothing between the two statements writes rows or renames a table or a column.
+  An index, a constraint, a default, a comment, a `SET` or a `LOCK` may stand
+  there; an `INSERT`, another `UPDATE`, a `DELETE`, `COPY`, `MERGE`, a `DO`
+  block, a function call, `ATTACH PARTITION` or any statement lint does not know
+  ends the proof. Fill two columns in one `UPDATE`, or each one right before its
+  own `SET NOT NULL`.
+
+The caution stays because PostgreSQL still scans the table under a lock, and a
+trigger or another session can still leave a NULL.
+
+**Reviewed statements.** A line `-- symmetria: reviewed: <reason>` says that a
+person has checked a statement. The findings of that statement leave the count,
+`lint --strict` passes, and the output lists them apart with the reason:
+
+```sql
+ALTER TABLE "users" ADD COLUMN "locale" text;
+
+-- symmetria: reviewed: 40 rows in production, the update takes milliseconds
+UPDATE "users" SET "locale" = 'en' WHERE "locale" IS NULL;
+-- symmetria: reviewed: 40 rows, the scan under the lock is instant
+ALTER TABLE "users" ALTER COLUMN "locale" SET NOT NULL;
+```
+
+```text
+No risky operations found.
+
+Reviewed in the SQL (2), not counted:
+REVIEWED    000005_add_locale: Statement 2: Contains a schema change, data operation or executable SQL requiring review.
+            caution; reviewed: 40 rows in production, the update takes milliseconds
+REVIEWED    000005_add_locale: Statement 3: Sets NOT NULL on a column that statement 2 of this migration fills in every row; PostgreSQL scans the table under a lock that blocks reads and writes, and the statement fails if a row holds NULL after all (one that another session wrote after the backfill, or that a trigger changed).
+            caution; reviewed: 40 rows, the scan under the lock is instant
+```
+
+A note marks one statement, and its place decides which:
+
+- On a line of its own, it marks the statement that starts directly below it.
+  Other `-- symmetria:` notes and the `-- Backfill …` marker may stand between
+  the two. An empty line or any other comment may not, so a note left above a
+  statement you commented out does not move to the next one.
+- At the end of a line, it marks the statement that ends on that line:
+  `DROP TABLE "old"; -- symmetria: reviewed: empty since March`.
+
+A note marks every finding of its statement and never a second statement. A note
+anywhere else marks nothing: inside a statement, above an empty line, at the end
+of the file, or without a reason. Lint reports such a note as a caution with its
+line number, and the statement it was meant for stays counted:
+
+```text
+CAUTION     000005_add_locale: Line 3: the note "-- symmetria: reviewed: the table is empty until the launch" belongs to no statement, so it marks nothing.
+            Write it on a line of its own directly above the statement it is for, with no empty line and no other comment between them, or at the end of the line that statement ends on. A note marks one whole statement.
+```
+
+Write the note before the migration is applied. The file's checksum covers it,
+so adding it afterwards makes `migrate` stop with a checksum mismatch. Before
+that, a note is not an edit of the SQL: `squash` and `discard` treat a generated
+migration whose only change is such a note as untouched. With `--json` the
+reviewed findings come under `reviewed`, each with its `level` and the
+`reviewed` reason. Every finding of a saved file names its `migration` and its
+`statement`; a finding about a note that marks nothing has `statement: 0` and
+the `line` of the note.
+
 **Checks that can block writes.** PostgreSQL may scan existing rows while it
 adds a constraint. A constraint written inside ADD COLUMN receives the same
 review as one added separately.
 
-| Change                                               | What to check                                                                                                                      |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Set a column to NOT NULL                             | A validated `CHECK (column IS NOT NULL)` from earlier in the migration can prove the condition. The online mode uses this pattern. |
-| Add a primary key, unique constraint or unique index | PostgreSQL may need to check every key. A new primary key without values fails on NULL.                                            |
-| Add a check or foreign key                           | Add it with `NOT VALID`, then run `VALIDATE CONSTRAINT` separately.                                                                |
+| Change                                               | What to check                                                                                                                                                                                            |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Set a column to NOT NULL                             | A validated `CHECK (column IS NOT NULL)` from earlier in the migration can prove the condition. The online mode uses this pattern. An `UPDATE` right before it that fills the column makes it a caution. |
+| Add a primary key, unique constraint or unique index | PostgreSQL may need to check every key. A new primary key without values fails on NULL.                                                                                                                  |
+| Add a check or foreign key                           | Add it with `NOT VALID`, then run `VALIDATE CONSTRAINT` separately.                                                                                                                                      |
 
 **New columns.** A column added without a default holds only NULLs, which a
 foreign key or ordinary unique key accepts. An identity, sequence or UUID
@@ -5700,6 +6582,72 @@ Run `drift` to compare the live database with the latest snapshot. Use
 | Constraints          | Primary, unique and foreign keys, referential actions, checks and validation status               |
 | Indexes              | Missing, extra or invalid indexes, operator classes, key collations and storage parameters        |
 | Enums and extensions | Enum labels and their order, and declared extensions that are not installed                       |
+| Row-level security   | A table with security switched on or a policy, when the schema says `rowSecurity: false`          |
+
+Each difference is a finding with a `kind` (`missing-index`, `type-mismatch`,
+…), the table and what was expected and found. Where the kind alone does not say
+what to do, the finding carries a `note`, printed under it and present in
+`--json`. For example, a database created with 4.2.2 or earlier keeps an index
+the schema [no longer declares](#indexes):
+
+```text
+extra-index           "posts" (expected nothing, found posts_author_id_idx)
+  the schema declares no index on "author_id" alone: lookups by it use index "posts_latest_idx", which starts with the same column; earlier releases of symmetria created this index as well. Drop it (DROP INDEX "posts_author_id_idx"), or keep it by declaring it: .indexes() on the table, or the indexes option of schema().
+```
+
+Without `--strict` the command exits with code 0, and its last line says so.
+
+**Objects the schema cannot declare.** A generated column, an exclusion
+constraint, a foreign key over several columns or an index the schema cannot
+name would be reported on every run. List them under `unmanaged` in the config,
+and `drift`, `adopt`, `repair` and `verify` leave exactly those objects as the
+database has them:
+
+```ts
+export default defineMigrationConfig({
+  schema: appSchema,
+  directory: "./migrations",
+  databaseUrl: process.env.DATABASE_URL,
+  unmanaged: [
+    { table: "users", column: "initial", generated: '"left"(full_name, 1)' },
+    {
+      table: "posts",
+      constraint: "posts_views_no_overlap",
+      definition: "EXCLUDE USING btree (title WITH =) WHERE ((views > 1000))",
+    },
+    {
+      table: "posts",
+      rowSecurity: true,
+      reason: "the app connects as the owner",
+    },
+  ],
+});
+```
+
+| Entry                                   | What it leaves alone                                                        |
+| --------------------------------------- | --------------------------------------------------------------------------- |
+| `{ table, column, generated? }`         | The generation expression of a column the schema declares as a plain column |
+| `{ table, constraint, definition? }`    | A constraint the schema does not declare                                    |
+| `{ table, index, definition? }`         | An index the schema does not declare                                        |
+| `{ table, rowSecurity: true, reason? }` | Row-level security on a table of a `rowSecurity: false` schema              |
+
+[`pull`](#objects-outside-the-generated-schema) writes the first three for you.
+`drift` lists what it left alone after the findings, and an entry that no longer
+matches anything in the database is listed as `stale-unmanaged`, to be removed.
+The price is that `generate` never sees these objects: a new database built from
+the migrations lacks them unless a migration with custom SQL
+(`generate <name> --empty`) creates them.
+
+**Row-level security.** With
+[`rowSecurity: false`](#tables-without-row-level-security) the schema promises
+that no policy hides rows from the application. `drift` reports each table that
+has row-level security switched on, or a policy, as `row-security`, also when
+the role it connects as bypasses the policies. If the application only connects
+as roles the policies do not apply to, add the `rowSecurity: true` entry above
+with your reason; if it also connects as a role they hide rows from, remove
+`rowSecurity: false` from `schema()`. The entry vouches for one table to
+`drift`; it is not the `rowSecurity: true` of `schema()`, which says that
+policies do hide rows from the application.
 
 When the database is some migrations behind the local chain (after a `rollback`,
 or before a deploy), the pending changes are not drift and are not listed:
@@ -5933,7 +6881,11 @@ history. Run `adopt` only after the baseline matches the existing database.
 #### Import tables with pull
 
 `symmetria pull [file]` introspects the connection's `current_schema()` and
-writes a schema module (default `schema.ts`; `--force` overwrites).
+writes a schema module (default `src/database/schema.ts`, where `init` looks for
+it). `pull` does not replace a file unless you name it and pass `--force`:
+`symmetria pull src/database/schema.ts --force`. Without a file name it stops
+when `src/database/schema.ts` exists, with `--force` too, because that file may
+be the schema your application is written against.
 
 The connection comes from `--database-url`, the config when it loads, or
 `DATABASE_URL`, so the command also works before any config exists. Tables are
@@ -5942,28 +6894,33 @@ matter:
 
 ```ts
 export const appSchema = schema({
-  users: table({
-    id: int.auto,
-    email: text.unique,
-  }),
+  postTags: ({ posts, tags }) =>
+    link({
+      post: posts,
+      tag: tags,
+    }),
   posts: ({ users }) =>
     table({
       id: int.auto,
-      author: users.index.onDelete.cascade,
-      editor: users.nullable.onDelete.setNull.inverse("postsByEditor"),
+      author: one(users).cascade,
+      editor: maybe(users.inverse("postsByEditor")).noIndex.setNull,
       title: text,
     }),
   tags: table({
     id: int.auto,
     name: text.unique,
   }),
-  postTags: ({ posts, tags }) =>
-    junction({
-      post: posts.onDelete.cascade,
-      tag: tags.onDelete.cascade,
-    }),
+  users: table({
+    id: int.auto,
+    email: text.unique,
+    posts: many,
+    postsByEditor: many,
+  }),
 });
 ```
+
+Here `posts.editor_id` has no index in the database, so the key says `.noIndex`;
+`author_id` has one, which is the default and needs no word.
 
 #### What pull maps directly
 
@@ -6147,7 +7104,9 @@ language. A domain over a non-text type without a matching builder, such as
     does not show the child's rows in the parent.
   - `row-security`: a table with row-level security switched on, or with
     policies. The schema declares neither, so a database built from it leaves
-    every row visible and writable.
+    every row visible and writable. Do not pass `rowSecurity: false` to
+    `schema()` for such a database unless the application always connects as a
+    role the policies do not apply to.
   - `function`: functions and procedures of the schema that no extension owns,
     in one entry that names them (the first ten when there are more).
   - `sequence`: sequences no column owns, in one entry, each column whose
@@ -6167,6 +7126,22 @@ language. A domain over a non-text type without a matching builder, such as
     reads one schema (the connection's current one), so those tables are not in
     the generated module. System schemas and tables owned by extensions are not
     counted.
+- A generated column is declared as a plain column, and an exclusion constraint
+  is left out. `pull` lists both in an `unmanaged` export of the module, and
+  `init` passes that export to the migration config, so `drift` and `adopt`
+  accept them ([what the list does](#detect-schema-drift)).
+- An index that an earlier release created by default and the current one does
+  not (the one-column index beside a longer one, the one-column junction index)
+  is declared with a `// pull:` comment that says what removing the line would
+  do. The schema then matches the database: no drift, and no migration until you
+  delete the line.
+- `junction-index`: a many-to-many junction whose second key has no b-tree index
+  over every row. It has none, or only a partial, hash or expression index,
+  which does not serve the same lookups. The schema gives every junction that
+  index and has no way to leave it out, so `drift` reports it as missing and
+  `adopt` refuses until it exists. The entry carries the `CREATE INDEX`
+  statement to run (add `CONCURRENTLY` on a large table); the index you have
+  stays declared as it is.
 - Prisma's `_prisma_migrations` history table is skipped and listed.
 - Tables named in `ignoreTables` (config) or `--ignore-table <name>` are left
   out with their indexes, triggers and the enum types only they use, without a

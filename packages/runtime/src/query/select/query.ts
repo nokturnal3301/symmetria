@@ -2,14 +2,22 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { whenCursorEnds } from "../../driver/transactions";
 import { freeze } from "../plan/freeze";
+import { primaryKeyColumns } from "../../schema/assembly";
 import { collectDataErrors } from "../codecs/deferred";
 import { createExpression } from "../expressions";
 import {
   compilePlan,
   executePlan,
+  executeRows,
   quoteIdentifier,
   rowDecoder,
 } from "../compile";
+import {
+  callSite,
+  located,
+  withoutCallSite,
+  type CallSite,
+} from "../../call-site";
 import { batchCollectors } from "../plan/batching";
 import { derivedBinding } from "../plan/derived";
 import { queryOccurrence } from "../plan/occurrence";
@@ -33,16 +41,16 @@ import {
 import type { InspectQueryOptions } from "../../observability/inspection";
 import type { executorProfiling } from "../../observability/profiling";
 import { boundMethodDescriptors } from "../expressions/callable";
+import { FOREIGN_QUERY_METHODS, foreignMethods } from "../expressions/idioms";
 import { createContext } from "./context";
 import type { ShapeCallback } from "./joins";
 import type { ScopedSource, TableRegistry } from "./registry";
-import { applyShape } from "./shape";
+import { applyShape, refuseUngrouped } from "./shape";
 import {
   EMPTY,
   QUERY_STATE,
   limitedPlan,
   initialPlan,
-  resultRows,
   shapeFrame,
   type QueryHandle,
   createScope,
@@ -182,6 +190,7 @@ async function* streamRows(
   idleTimeoutMs: number,
   claim: StreamClaim | undefined,
   link: StreamLink,
+  site: CallSite | undefined,
 ): AsyncGenerator<Record<string, unknown>> {
   const compiled = compilePlan(plan);
   const decode = rowDecoder(plan);
@@ -400,9 +409,12 @@ async function* streamRows(
       }
     }
   } catch (error) {
-    failure = error;
+    // The statements of a stream run from its reader's loop: a failure's
+    // stack leads to where stream() was called, or (V8) through the loop
+    // that reads it.
+    failure = located(error, site, streamRows);
     failed = true;
-    throw error;
+    throw failure;
   } finally {
     stopIdleCheck();
     claim?.release();
@@ -459,627 +471,912 @@ async function* streamRows(
   }
 }
 
-export const createQueryFactory = (
+/**
+ * What the queries of one bound database share: its tables with their
+ * `$scope()` filters, and where its statements run. A database is bound for
+ * every transaction attempt, `$scope()` and `$batch()`, so nothing is built
+ * for one: the methods of every query live on one prototype, and each query
+ * carries the binding of the database it was made from.
+ */
+export type QueryBinding = {
+  readonly registry: TableRegistry;
+  readonly executor: QueryExecutor | undefined;
+  readonly profile: ReturnType<typeof executorProfiling>;
+  readonly hold: ConnectionHold | undefined;
+};
+
+/** What a query handle keeps beside its plan. */
+type QueryState = QueryHandle[typeof QUERY_STATE] & {
+  readonly bound: QueryBinding;
+  /**
+   * Where the application made the query, for the stack of a failure when
+   * the query itself is awaited (see call-site.ts).
+   */
+  readonly site: CallSite | undefined;
+  /** What the table that made the handle keeps on it for its own methods. */
+  readonly owner: unknown;
+};
+
+/** The state of a query handle, with the database it belongs to. */
+export const queryState = (handle: QueryHandle): QueryState =>
+  handle[QUERY_STATE] as QueryState;
+
+/**
+ * A failure of a read with a stack that leads to `site`, where the read was
+ * asked for. Without a recorded site it stays as it is: V8 follows the
+ * functions that await the read by itself.
+ */
+export const readFailure = (
+  error: unknown,
+  site: CallSite | undefined,
+): unknown => (site ? located(error, site) : error);
+
+const startPlan = (
   registry: TableRegistry,
+  state: SelectPlan,
+  allowScopedAlias: boolean,
+  freshSource: boolean,
+): SelectPlan => {
+  if (!freshSource) {
+    return state;
+  }
+
+  // Inside a shape callback the same table needs its own occurrence; at the top
+  // level the table's root binding (and its cached column handles) is reused.
+  if (shapeFrame.bindings) {
+    const root = freeze({ ...state.root });
+
+    return allowScopedAlias ? registry.scopedPlan(root) : initialPlan(root);
+  }
+
+  return allowScopedAlias
+    ? registry.scopedPlan(state.root)
+    : initialPlan(state.root);
+};
+
+/** The row of one() and maybeOne(): two are asked for, and a second one is refused. */
+const single = async (
   executor: QueryExecutor | undefined,
-  profile: ReturnType<typeof executorProfiling>,
-  hold?: ConnectionHold,
-) => {
-  const startPlan = (
-    state: SelectPlan,
-    allowScopedAlias: boolean,
-    freshSource: boolean,
-  ): SelectPlan => {
-    if (!freshSource) {
-      return state;
-    }
-
-    // Inside a shape callback the same table needs its own occurrence; at the top
-    // level the table's root binding (and its cached column handles) is reused.
-    if (shapeFrame.bindings) {
-      const root = freeze({ ...state.root });
-
-      return allowScopedAlias ? registry.scopedPlan(root) : initialPlan(root);
-    }
-
-    return allowScopedAlias
-      ? registry.scopedPlan(state.root)
-      : initialPlan(state.root);
-  };
-
-  const single = async (
-    state: SelectPlan,
-    required: boolean,
-  ): Promise<Record<string, unknown> | null> => {
+  state: SelectPlan,
+  required: boolean,
+  site: CallSite | undefined,
+): Promise<Record<string, unknown> | null> => {
+  try {
     if (typeof state.limit === "object") {
       throw new Error("symmetria: bind a parameterized LIMIT with prepare()");
     }
 
-    const rows = (await executePlan(limitedPlan(state, 2), executor)).rows;
+    const rows = (await executePlan(limitedPlan(state, 2), executor, site))
+      .rows;
 
     if (rows.length > 1 || (required && !rows.length)) {
       throw rowCountError(state, rows.length, required);
     }
 
     return rows[0] ?? null;
-  };
+  } catch (error) {
+    throw readFailure(error, site);
+  }
+};
 
-  /**
-   * A CTE named like a table would hide that table everywhere in the
-   * statement, so `FROM "products"` would silently read the CTE instead.
-   */
-  const commonTableName = (name: string): string => {
-    quoteIdentifier(name);
-    const hidden = registry.snapshot.tables.find(
-      (table) => table.sqlName === name,
-    );
+/** The row of first(): the query with LIMIT 1. */
+const firstRow = async (
+  executor: QueryExecutor | undefined,
+  state: QueryState,
+  site: CallSite | undefined,
+): Promise<Record<string, unknown> | null> => {
+  try {
+    const plan = runnable(state);
 
-    if (hidden) {
-      throw new Error(
-        `symmetria: CTE "${name}" has the SQL name of table "${hidden.name}" and would hide it; choose another CTE name`,
-      );
-    }
-
-    return name;
-  };
-
-  /**
-   * The plan a terminal runs. A query that was given options but no fields
-   * (`users({ where })`) reads the root's own columns, computed fields
-   * included. A bare table or alias is not such a query: awaiting `db.users`
-   * by accident must not read a whole table.
-   */
-  const runnable = (state: QueryHandle[typeof QUERY_STATE]): SelectPlan => {
-    const { plan } = state;
-
-    if (plan.selection.length || state.freshSource || plan.grouping.length) {
-      return plan;
-    }
-
-    return (state.whole ??= freeze({
-      ...plan,
-      selection: readSelection(
-        createScope({ [plan.root.alias]: plan.root })[plan.root.alias]!,
-        plan.bindings,
-      ),
-    }));
-  };
-
-  // Top-level queries share their table's root binding, so a query placed inside
-  // another one gets its own occurrence; one per query object keeps repeated
-  // embeds of the same query consistent.
-  const embedded = (state: QueryHandle[typeof QUERY_STATE]): SelectPlan =>
-    state.sharedRoot
-      ? (state.embedded ??= queryOccurrence(state.plan))
-      : state.plan;
-
-  /**
-   * The plan of `aggregate()`: its shape over the rows the source selects.
-   * A grouped source keeps its groups (and its LIMIT, OFFSET and ordering of
-   * them), so a shape over several groups yields several rows. Otherwise
-   * LIMIT, OFFSET, DISTINCT and row locks pick the rows, which therefore stay
-   * in a derived table with the source's columns under their own names and
-   * the table's relations, so relation paths and relation aggregates still
-   * work; an ordering only matters there with a LIMIT or OFFSET, and with
-   * a row lock, whose rows it locks in its order (as the query does).
-   */
-  const aggregatePlan = (
-    handle: QueryHandle,
-    shape: ShapeCallback,
-  ): SelectPlan => {
-    type Shaped = (shape: ShapeCallback) => QueryHandle;
-    const { plan } = handle[QUERY_STATE];
-
-    if (plan.grouping.length || plan.having.length) {
-      return (handle as unknown as Shaped)(shape)[QUERY_STATE].plan;
-    }
-
-    if (typeof plan.limit === "object" || typeof plan.offset === "object") {
+    if (typeof plan.limit === "object") {
       throw new Error("symmetria: bind a parameterized LIMIT with prepare()");
     }
 
-    if (plan.distinct && plan.selection.length) {
-      throw new Error(
-        `symmetria: aggregate() reads rows of "${plan.root.table.name}", and a DISTINCT query returns distinct values of its fields instead; count them with count(), or aggregate the fields through a derived table: query.as("name").aggregate(…)`,
-      );
-    }
+    return (
+      (await executePlan(limitedPlan(plan, 1), executor, site)).rows[0] ?? null
+    );
+  } catch (error) {
+    throw readFailure(error, site);
+  }
+};
 
-    const limited = plan.limit !== undefined || plan.offset !== undefined;
+/**
+ * The row of `one()`, `maybeOne()` or `first()` of a handle, read now: what
+ * a table's key lookups run when their own statement cannot serve.
+ */
+export const readRow = (
+  handle: QueryHandle,
+  read: "one" | "maybeOne" | "first",
+  site: CallSite | undefined,
+): Promise<Record<string, unknown> | null> => {
+  const state = queryState(handle);
+  const { executor } = state.bound;
 
-    if (!limited && !plan.distinct && !plan.locking) {
-      const shaped = (handle as unknown as Shaped)(shape)[QUERY_STATE].plan;
+  return read === "first"
+    ? firstRow(executor, state, site)
+    : single(executor, runnable(state), read === "one", site);
+};
 
-      return shaped.ordering.length
-        ? freeze({ ...shaped, ordering: EMPTY })
-        : shaped;
-    }
-
-    const { root } = plan;
-    const { cte: _cte, cteReference: _reference, ...binding } = root;
-    const rows = freeze({
-      ...plan,
-      selection: freeze(
-        root.table.columns.map((column) =>
-          freeze({
-            outputName: column.sqlName,
-            node: freeze({
-              kind: "column" as const,
-              description: freeze({ binding: root, column }),
-            }),
-          }),
-        ),
-      ),
-      ordering: limited || plan.locking ? plan.ordering : EMPTY,
-    });
-    const source = createQuery(
-      initialPlan(freeze({ ...binding, derived: rows })),
-      false,
-      true,
-    ) as unknown as Shaped;
-
-    return source(shape)[QUERY_STATE].plan;
-  };
-
-  /** Every query is a callable whose methods live on one shared prototype. */
-  const queryPrototype: object = Object.freeze(
-    Object.create(
-      Function.prototype,
-      boundMethodDescriptors({
-        get [QUERY_PLAN](): SelectPlan {
-          return embedded((this as unknown as QueryHandle)[QUERY_STATE]);
-        },
-        get [TABLE_SOURCE](): SourceDescription {
-          const state = (this as unknown as QueryHandle)[QUERY_STATE];
-
-          // A JOIN reads the table itself: the fields, filters and limits of
-          // a built query would be dropped without a word.
-          if (!state.freshSource) {
-            throw new Error(
-              'symmetria: a join source is a table (db.users), a table alias (db.users.as("author")) or a derived table (a query with selected fields named with .as("name")); this query\'s own fields and options (where, orderBy, limit, …) would be lost in a JOIN of its table',
-            );
-          }
-
-          // Its database's $scope() filters follow the table into the JOIN.
-          return (state.source ??= freeze({
-            binding: state.plan.root,
-            schema: registry.snapshot,
-            registry,
-          } satisfies ScopedSource));
-        },
-        cte(
-          this: QueryHandle,
-          name: string,
-          options: { materialized?: boolean } = {},
-        ) {
-          const state = this[QUERY_STATE].plan;
-
-          if (!state.selection.length) {
-            throw new Error("symmetria: a CTE requires selected fields");
-          }
-
-          if (
-            options.materialized !== undefined &&
-            typeof options.materialized !== "boolean"
-          ) {
-            throw new Error("symmetria: materialized must be a boolean");
-          }
-
-          const derived = derivedBinding(
-            embedded(this[QUERY_STATE]),
-            commonTableName(name),
-          );
-          const { derived: _query, ...binding } = derived;
-          const identity = freeze({});
-          const definition: CommonTableExpression = freeze({
-            name,
-            identity,
-            query: embedded(this[QUERY_STATE]),
-            ...(options.materialized === undefined
-              ? {}
-              : { materialized: options.materialized }),
-          });
-
-          return createQuery(
-            initialPlan(
-              freeze({
-                ...binding,
-                cte: definition,
-                cteReference: { name, identity },
-              }),
-            ),
-            false,
-            true,
-          );
-        },
-        recursive(
-          this: QueryHandle,
-          name: string,
-          step: (self: object) => QueryReference,
-          options: { unionAll?: boolean } = {},
-        ) {
-          const state = this[QUERY_STATE].plan;
-
-          if (!state.selection.length) {
-            throw new Error(
-              "symmetria: a recursive CTE requires a selected anchor",
-            );
-          }
-
-          if (
-            options.unionAll !== undefined &&
-            typeof options.unionAll !== "boolean"
-          ) {
-            throw new Error("symmetria: unionAll must be a boolean");
-          }
-
-          const derived = derivedBinding(
-            embedded(this[QUERY_STATE]),
-            commonTableName(name),
-          );
-          const { derived: _query, ...binding } = derived;
-          const identity = freeze({});
-          const reference = freeze({
-            ...binding,
-            cteReference: { name, identity },
-          });
-          const selected = step(
-            createQuery(initialPlan(reference), false, true),
-          );
-          const recursive = selected?.[QUERY_PLAN];
-
-          if (
-            !recursive ||
-            recursive.selection.length !== state.selection.length ||
-            recursive.selection.some(
-              (expression, position) =>
-                expression.outputName !== state.selection[position]!.outputName,
-            )
-          ) {
-            throw new Error(
-              "symmetria: recursive term must select the same fields in the same order as its anchor",
-            );
-          }
-
-          const definition: CommonTableExpression = freeze({
-            name,
-            identity,
-            query: embedded(this[QUERY_STATE]),
-            recursive,
-            unionAll: options.unionAll ?? true,
-          });
-
-          return createQuery(
-            initialPlan(freeze({ ...reference, cte: definition })),
-            false,
-            true,
-          );
-        },
-        as(this: QueryHandle, name: string) {
-          const { plan: state, allowScopedAlias } = this[QUERY_STATE];
-          quoteIdentifier(name);
-
-          if (state.selection.length) {
-            return createQuery(
-              initialPlan(derivedBinding(embedded(this[QUERY_STATE]), name)),
-              false,
-              true,
-            );
-          }
-
-          if (
-            state.joins.length ||
-            (state.predicates.length && !allowScopedAlias) ||
-            state.grouping.length ||
-            state.ordering.length ||
-            state.having.length ||
-            state.limit !== undefined ||
-            state.offset !== undefined ||
-            state.distinct ||
-            state.locking
-          ) {
-            throw new Error(
-              "symmetria: alias the table before building the query, or select fields before creating a derived table",
-            );
-          }
-
-          const binding = freeze({
-            ...state.root,
-            alias: name,
-            explicitAlias: true,
-          });
-
-          // Bare table aliases re-evaluate implicit scopes against the new binding.
-          return createQuery(
-            allowScopedAlias
-              ? registry.scopedPlan(binding)
-              : initialPlan(binding),
-            allowScopedAlias,
-            true,
-          );
-        },
-        scalar(this: QueryHandle) {
-          const state = this[QUERY_STATE].plan;
-
-          if (state.selection.length !== 1) {
-            throw new Error("symmetria: scalar() requires one selected column");
-          }
-
-          const query = embedded(this[QUERY_STATE]);
-
-          return createExpression({
-            ...query.selection[0]!,
-            node: freeze({ kind: "subquery", query }),
-            outputName: "scalar",
-          });
-        },
-        toSQL(this: QueryHandle) {
-          return compilePlan(runnable(this[QUERY_STATE]));
-        },
-        prepare(this: QueryHandle) {
-          return preparePlan(runnable(this[QUERY_STATE]), executor);
-        },
-        [PREPARE_QUERY](
-          this: QueryHandle,
-          scope: object,
-          names: readonly string[],
-        ) {
-          return preparePlan(
-            runnable(this[QUERY_STATE]),
-            executor,
-            scope,
-            names,
-          );
-        },
-        execute(this: QueryHandle) {
-          const state = this[QUERY_STATE];
-          const rows = async () =>
-            (await executePlan(runnable(state), executor)).rows;
-
-          // Inside a $batch() it is one of the batch's reads; see deferredRead.
-          return executor && batchCollectors.has(executor)
-            ? deferredRead(rows, executor)
-            : rows();
-        },
-        [Symbol.toStringTag]: QUERY_TAG,
-        then(
-          this: QueryHandle,
-          onFulfilled?: ((rows: Record<string, unknown>[]) => unknown) | null,
-          onRejected?: ((reason: unknown) => unknown) | null,
-        ) {
-          return executePlan(runnable(this[QUERY_STATE]), executor).then(
-            onFulfilled ? (result) => onFulfilled(result.rows) : resultRows,
-            onRejected,
-          );
-        },
-        catch(
-          this: QueryHandle,
-          onRejected?: ((reason: unknown) => unknown) | null,
-        ) {
-          return executePlan(runnable(this[QUERY_STATE]), executor).then(
-            resultRows,
-            onRejected,
-          );
-        },
-        finally(this: QueryHandle, onFinally?: (() => void) | null) {
-          return executePlan(runnable(this[QUERY_STATE]), executor)
-            .then(resultRows)
-            .finally(onFinally);
-        },
-        async inspect(this: QueryHandle, options?: InspectQueryOptions) {
-          return (await import("../../observability/inspection")).inspectQuery(
-            runnable(this[QUERY_STATE]),
-            executor,
-            options,
-          );
-        },
-        // Reads start when they are awaited, as the query itself does; see
-        // deferredRead. execute() and inspect() start when called.
-        one(this: QueryHandle) {
-          const plan = runnable(this[QUERY_STATE]);
-
-          return deferredRead(() => single(plan, true), executor);
-        },
-        maybeOne(this: QueryHandle) {
-          const plan = runnable(this[QUERY_STATE]);
-
-          return deferredRead(() => single(plan, false), executor);
-        },
-        page(
-          this: QueryHandle,
-          options: {
-            size: number;
-            after?: string | null | undefined;
-            before?: string | null | undefined;
-          },
-        ) {
-          const plan = runnable(this[QUERY_STATE]);
-          const { size, after, before } = options;
-
-          return deferredRead(
-            () => executePage(plan, { size, after, before }, executor),
-            executor,
-          );
-        },
-        pages(
-          this: QueryHandle,
-          options: { size: number; after?: string | null | undefined },
-        ) {
-          const plan = runnable(this[QUERY_STATE]);
-          const { size, after: start } = options;
-
-          return {
-            // A generator queues overlapping next() calls: the following
-            // page needs the cursor returned by the preceding one.
-            async *[Symbol.asyncIterator]() {
-              let after = start;
-              do {
-                const page = await executePage(plan, { size, after }, executor);
-                after = page.nextCursor;
-                yield page;
-              } while (after !== null);
-            },
-          };
-        },
-        stream(
-          this: QueryHandle,
-          options: { size?: number; idleTimeoutMs?: number } = {},
-        ) {
-          const plan = runnable(this[QUERY_STATE]);
-          const size = options.size ?? 1000;
-          const idleTimeoutMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
-
-          if (!Number.isSafeInteger(size) || size < 1) {
-            throw new Error(
-              "symmetria: stream size must be a positive integer",
-            );
-          }
-
-          if (typeof idleTimeoutMs !== "number" || !(idleTimeoutMs > 0)) {
-            throw new Error(
-              "symmetria: stream idleTimeoutMs must be a positive number of milliseconds (Infinity: never end the stream for its reader)",
-            );
-          }
-
-          if (!hold) {
-            throw new Error(
-              "symmetria: stream() requires a driver with transaction support",
-            );
-          }
-
-          return {
-            [Symbol.asyncIterator]: () => {
-              // A stream of the pool counts its connection as held by the
-              // code that reads its rows; see claimedIterator.
-              const claim = (hold as { owner?: Driver }).owner?.[
-                CONNECTION_CLAIM
-              ]?.();
-              const link: StreamLink = {};
-              const rows = streamRows(
-                hold,
-                plan,
-                size,
-                idleTimeoutMs,
-                claim,
-                link,
-              );
-              const iterator = claim ? claimedIterator(rows, claim) : rows;
-
-              dropped.register(iterator, link, link);
-
-              return iterator;
-            },
-          };
-        },
-        /** The shape's single row: aggregates over the source, as one object. */
-        aggregate(this: QueryHandle, shape: ShapeCallback) {
-          let plan: SelectPlan;
-
-          // Built now, as a query is; a callback that throws rejects.
-          try {
-            plan = aggregatePlan(this, shape);
-          } catch (error) {
-            return deferredRead(() => Promise.reject(error), executor);
-          }
-
-          return deferredRead(() => single(plan, true), executor);
-        },
-        first(this: QueryHandle) {
-          const state = this[QUERY_STATE];
-
-          return deferredRead(async () => {
-            const plan = runnable(state);
-
-            if (typeof plan.limit === "object") {
-              throw new Error(
-                "symmetria: bind a parameterized LIMIT with prepare()",
-              );
-            }
-
-            return (
-              (await executePlan(limitedPlan(plan, 1), executor)).rows[0] ??
-              null
-            );
-          }, executor);
-        },
-        count(this: QueryHandle) {
-          const { plan } = this[QUERY_STATE];
-
-          return deferredRead(
-            async () =>
-              readCount((await executePlan(countPlan(plan), executor)).rows),
-            executor,
-          );
-        },
-        exists(this: QueryHandle) {
-          const { plan } = this[QUERY_STATE];
-
-          return deferredRead(
-            async () =>
-              readExists(
-                (await executePlan(existsPlan(plan, false), executor)).rows,
-              ),
-            executor,
-          );
-        },
-      }),
-    ),
+/**
+ * A CTE named like a table would hide that table everywhere in the
+ * statement, so `FROM "products"` would silently read the CTE instead.
+ */
+const commonTableName = (registry: TableRegistry, name: string): string => {
+  quoteIdentifier(name);
+  const hidden = registry.snapshot.tables.find(
+    (table) => table.sqlName === name,
   );
 
-  const createQuery = (
-    state: SelectPlan,
-    allowScopedAlias = false,
-    freshSource = false,
-    prototype = queryPrototype,
-    sharedRoot = false,
-  ): object => {
-    const query = ((
-      ...shape: [
-        callback?: ShapeCallback | Record<string, unknown>,
-        options?: Record<string, unknown>,
-      ]
-    ) => {
-      // node:assert's rejects() and doesNotReject() call a function with no
-      // arguments and await what it returns: called so, the query runs.
-      if (shape.length === 0) {
-        return Promise.resolve(query);
-      }
+  if (hidden) {
+    throw new Error(
+      `symmetria: CTE "${name}" has the SQL name of table "${hidden.name}" and would hide it; choose another CTE name`,
+    );
+  }
 
-      // Any other call is a shape; applyShape() refuses what is not one.
-      const [callback, options] = shape as [
-        ShapeCallback | Record<string, unknown>,
-        Record<string, unknown>?,
-      ];
-      const shared = freshSource && !shapeFrame.bindings;
-      // Data errors in the callbacks fail the query when it runs.
-      const [plan, failure] = collectDataErrors(() => {
-        const current = freshSource
-          ? startPlan(state, allowScopedAlias, freshSource)
-          : queryOccurrence(state);
+  return name;
+};
 
-        return applyShape(
-          createContext(registry, current),
-          current.root,
-          callback,
+/**
+ * A plan on its way to being compiled or run, where no later call can give
+ * it a `groupBy` any more: one that selects a plain column beside an
+ * aggregate without grouping fails as a query's data errors do. `toSQL()` and
+ * `prepare()` throw what the check found, and a read rejects with it.
+ */
+const groupingChecked = (plan: SelectPlan): SelectPlan => {
+  if (plan.failure || !plan.selection.length) {
+    return plan;
+  }
+
+  try {
+    refuseUngrouped(plan);
+  } catch (error) {
+    return freeze({ ...plan, failure: freeze({ error }) });
+  }
+
+  return plan;
+};
+
+/**
+ * The plan of a table, an alias or a CTE that was awaited or compiled as it
+ * is (`await db.posts`, `db.posts.toSQL()`, `db.posts()` without arguments):
+ * it fails, as a query's data errors do, with the reads to write instead. A
+ * whole table is never read by accident.
+ */
+const bareSource = (plan: SelectPlan): SelectPlan => {
+  if (plan.failure) {
+    return plan;
+  }
+
+  const { root } = plan;
+  const columns = root.table.columns
+    .filter((column) => !column.hidden)
+    .map((column) => column.name);
+  const key = primaryKeyColumns(root.table)[0]?.name ?? columns[0] ?? "id";
+  const fields = columns.slice(0, 2).join(", ") || key;
+  const table = !root.derived && !root.cte && !root.cteReference;
+  const source = table
+    ? `db.${root.table.name}${root.explicitAlias ? `.as(${JSON.stringify(root.alias)})` : ""}`
+    : "source";
+
+  return freeze({
+    ...plan,
+    failure: freeze({
+      error: new Error(
+        `symmetria: ${table ? `${source} is a table` : `"${root.alias}" is a source to read from`}, not a query: awaiting it, compiling it or calling it without arguments reads no rows. Write await ${source}({ orderBy: { ${key}: "asc" }, limit: 50 }) or await ${source}({ where: { ${key}: value } }) for whole rows, or await ${source}(({ ${fields} }) => ({ ${fields} })) for chosen fields${table ? `; ${source}.count() counts them` : ""}`,
+      ),
+    }),
+  });
+};
+
+/**
+ * The plan a terminal runs. A query that was given options but no fields
+ * (`users({ where })`) reads the root's own columns, computed fields
+ * included. A bare table or alias is not such a query: awaiting `db.users`
+ * by accident must not read a whole table.
+ */
+const runnable = (state: QueryHandle[typeof QUERY_STATE]): SelectPlan => {
+  const { plan } = state;
+
+  if (plan.selection.length || state.freshSource || plan.grouping.length) {
+    return (state.checked ??=
+      state.freshSource && !plan.selection.length
+        ? bareSource(plan)
+        : groupingChecked(plan));
+  }
+
+  return (state.whole ??= freeze({
+    ...plan,
+    selection: readSelection(
+      createScope({ [plan.root.alias]: plan.root })[plan.root.alias]!,
+      plan.bindings,
+    ),
+  }));
+};
+
+// Top-level queries share their table's root binding, so a query placed inside
+// another one gets its own occurrence; one per query object keeps repeated
+// embeds of the same query consistent.
+const embedded = (state: QueryHandle[typeof QUERY_STATE]): SelectPlan => {
+  // Inside another query it is read as it stands: its grouping is checked
+  // here, where the query around it is built.
+  if (!state.grouped) {
+    refuseUngrouped(state.plan);
+    state.grouped = true;
+  }
+
+  return state.sharedRoot
+    ? (state.embedded ??= queryOccurrence(state.plan))
+    : state.plan;
+};
+
+type Shaped = (shape: ShapeCallback) => QueryHandle;
+
+/** A handle's own shape call, as a step of the read that asked for it. */
+const shapedPlan = (handle: QueryHandle, shape: ShapeCallback): SelectPlan =>
+  // Read as built: the shape of aggregate() is all the grouping there will
+  // be, so a plain column beside an aggregate is PostgreSQL's to refuse
+  // there (see `refuseUngrouped`).
+  withoutCallSite(() => (handle as unknown as Shaped)(shape))[QUERY_STATE].plan;
+
+/**
+ * The plan of `aggregate()`: its shape over the rows the source selects.
+ * A grouped source keeps its groups (and its LIMIT, OFFSET and ordering of
+ * them), so a shape over several groups yields several rows. Otherwise
+ * LIMIT, OFFSET, DISTINCT and row locks pick the rows, which therefore stay
+ * in a derived table with the source's columns under their own names and
+ * the table's relations, so relation paths and relation aggregates still
+ * work; an ordering only matters there with a LIMIT or OFFSET, and with
+ * a row lock, whose rows it locks in its order (as the query does).
+ */
+const aggregatePlan = (
+  handle: QueryHandle,
+  shape: ShapeCallback,
+): SelectPlan => {
+  const { plan, bound } = queryState(handle);
+
+  if (plan.grouping.length || plan.having.length) {
+    return shapedPlan(handle, shape);
+  }
+
+  if (typeof plan.limit === "object" || typeof plan.offset === "object") {
+    throw new Error("symmetria: bind a parameterized LIMIT with prepare()");
+  }
+
+  if (plan.distinct && plan.selection.length) {
+    throw new Error(
+      `symmetria: aggregate() reads rows of "${plan.root.table.name}", and a DISTINCT query returns distinct values of its fields instead; count them with count(), or aggregate the fields through a derived table: query.as("name").aggregate(…)`,
+    );
+  }
+
+  const limited = plan.limit !== undefined || plan.offset !== undefined;
+
+  if (!limited && !plan.distinct && !plan.locking) {
+    const shaped = shapedPlan(handle, shape);
+
+    return shaped.ordering.length
+      ? freeze({ ...shaped, ordering: EMPTY })
+      : shaped;
+  }
+
+  const { root } = plan;
+  const { cte: _cte, cteReference: _reference, ...binding } = root;
+  const rows = freeze({
+    ...plan,
+    selection: freeze(
+      root.table.columns.map((column) =>
+        freeze({
+          outputName: column.sqlName,
+          node: freeze({
+            kind: "column" as const,
+            description: freeze({ binding: root, column }),
+          }),
+        }),
+      ),
+    ),
+    ordering: limited || plan.locking ? plan.ordering : EMPTY,
+  });
+  const source = createQuery(
+    bound,
+    initialPlan(freeze({ ...binding, derived: rows })),
+    false,
+    true,
+  ) as unknown as QueryHandle;
+
+  return shapedPlan(source, shape);
+};
+
+/**
+ * Every query is a callable whose methods live on this one prototype. A
+ * method reads the database it runs on from the query (`queryState`), so
+ * binding a database for a transaction builds no methods.
+ */
+/**
+ * What a table or a query is called in an error: `db.posts` for the table,
+ * `db.posts(…)` for a query made from it.
+ */
+const writtenAs = (handle: unknown): string => {
+  const state =
+    typeof handle === "function" && QUERY_STATE in handle
+      ? (handle as QueryHandle)[QUERY_STATE]
+      : undefined;
+
+  return state
+    ? `db.${state.plan.root.table.name}${state.freshSource && !state.plan.root.explicitAlias ? "" : "(…)"}`
+    : "db.<table>";
+};
+
+/**
+ * `findMany()`, `create()`, `.where()` and the other methods Prisma, Drizzle
+ * and Kysely taught: every query inherits them through its prototype, and
+ * each throws what to write instead (see `foreignMethods`).
+ */
+const foreignQueryMethods = foreignMethods(
+  Function.prototype,
+  writtenAs,
+  FOREIGN_QUERY_METHODS,
+);
+
+export const queryPrototype: object = Object.freeze(
+  Object.create(
+    foreignQueryMethods,
+    boundMethodDescriptors({
+      get [QUERY_PLAN](): SelectPlan {
+        return embedded((this as unknown as QueryHandle)[QUERY_STATE]);
+      },
+      get [TABLE_SOURCE](): SourceDescription {
+        const state = queryState(this as unknown as QueryHandle);
+
+        // A JOIN reads the table itself: the fields, filters and limits of
+        // a built query would be dropped without a word.
+        if (!state.freshSource) {
+          throw new Error(
+            'symmetria: a join source is a table (db.users), a table alias (db.users.as("author")) or a derived table (a query with selected fields named with .as("name")); this query\'s own fields and options (where, orderBy, limit, …) would be lost in a JOIN of its table',
+          );
+        }
+
+        const { registry } = state.bound;
+
+        // Its database's $scope() filters follow the table into the JOIN.
+        return (state.source ??= freeze({
+          binding: state.plan.root,
+          schema: registry.snapshot,
+          registry,
+        } satisfies ScopedSource));
+      },
+      cte(
+        this: QueryHandle,
+        name: string,
+        options: { materialized?: boolean } = {},
+      ) {
+        const { plan: state, bound } = queryState(this);
+
+        if (!state.selection.length) {
+          throw new Error("symmetria: a CTE requires selected fields");
+        }
+
+        if (
+          options.materialized !== undefined &&
+          typeof options.materialized !== "boolean"
+        ) {
+          throw new Error("symmetria: materialized must be a boolean");
+        }
+
+        const derived = derivedBinding(
+          embedded(this[QUERY_STATE]),
+          commonTableName(bound.registry, name),
+        );
+        const { derived: _query, ...binding } = derived;
+        const identity = freeze({});
+        const definition: CommonTableExpression = freeze({
+          name,
+          identity,
+          query: embedded(this[QUERY_STATE]),
+          ...(options.materialized === undefined
+            ? {}
+            : { materialized: options.materialized }),
+        });
+
+        return createQuery(
+          bound,
+          initialPlan(
+            freeze({
+              ...binding,
+              cte: definition,
+              cteReference: { name, identity },
+            }),
+          ),
+          false,
+          true,
+        );
+      },
+      recursive(
+        this: QueryHandle,
+        name: string,
+        step: (self: object) => QueryReference,
+        options: { unionAll?: boolean } = {},
+      ) {
+        const { plan: state, bound } = queryState(this);
+
+        if (!state.selection.length) {
+          throw new Error(
+            "symmetria: a recursive CTE requires a selected anchor",
+          );
+        }
+
+        if (
+          options.unionAll !== undefined &&
+          typeof options.unionAll !== "boolean"
+        ) {
+          throw new Error("symmetria: unionAll must be a boolean");
+        }
+
+        const derived = derivedBinding(
+          embedded(this[QUERY_STATE]),
+          commonTableName(bound.registry, name),
+        );
+        const { derived: _query, ...binding } = derived;
+        const identity = freeze({});
+        const reference = freeze({
+          ...binding,
+          cteReference: { name, identity },
+        });
+        const selected = step(
+          createQuery(bound, initialPlan(reference), false, true),
+        );
+        const recursive = selected?.[QUERY_PLAN];
+
+        if (
+          !recursive ||
+          recursive.selection.length !== state.selection.length ||
+          recursive.selection.some(
+            (expression, position) =>
+              expression.outputName !== state.selection[position]!.outputName,
+          )
+        ) {
+          throw new Error(
+            "symmetria: recursive term must select the same fields in the same order as its anchor",
+          );
+        }
+
+        const definition: CommonTableExpression = freeze({
+          name,
+          identity,
+          query: embedded(this[QUERY_STATE]),
+          recursive,
+          unionAll: options.unionAll ?? true,
+        });
+
+        return createQuery(
+          bound,
+          initialPlan(freeze({ ...reference, cte: definition })),
+          false,
+          true,
+        );
+      },
+      as(this: QueryHandle, name: string) {
+        const { plan: state, allowScopedAlias, bound } = queryState(this);
+        quoteIdentifier(name);
+
+        if (state.selection.length) {
+          return createQuery(
+            bound,
+            initialPlan(derivedBinding(embedded(this[QUERY_STATE]), name)),
+            false,
+            true,
+          );
+        }
+
+        if (
+          state.joins.length ||
+          (state.predicates.length && !allowScopedAlias) ||
+          state.grouping.length ||
+          state.ordering.length ||
+          state.having.length ||
+          state.limit !== undefined ||
+          state.offset !== undefined ||
+          state.distinct ||
+          state.locking
+        ) {
+          throw new Error(
+            "symmetria: alias the table before building the query, or select fields before creating a derived table",
+          );
+        }
+
+        const binding = freeze({
+          ...state.root,
+          alias: name,
+          explicitAlias: true,
+        });
+
+        // Bare table aliases re-evaluate implicit scopes against the new binding.
+        return createQuery(
+          bound,
+          allowScopedAlias
+            ? bound.registry.scopedPlan(binding)
+            : initialPlan(binding),
+          allowScopedAlias,
+          true,
+        );
+      },
+      scalar(this: QueryHandle) {
+        const state = this[QUERY_STATE].plan;
+
+        if (state.selection.length !== 1) {
+          throw new Error("symmetria: scalar() requires one selected column");
+        }
+
+        const query = embedded(this[QUERY_STATE]);
+
+        return createExpression({
+          ...query.selection[0]!,
+          node: freeze({ kind: "subquery", query }),
+          outputName: "scalar",
+        });
+      },
+      toSQL(this: QueryHandle) {
+        return compilePlan(runnable(this[QUERY_STATE]));
+      },
+      prepare(this: QueryHandle) {
+        const state = queryState(this);
+
+        return preparePlan(runnable(state), state.bound.executor);
+      },
+      [PREPARE_QUERY](
+        this: QueryHandle,
+        scope: object,
+        names: readonly string[],
+      ) {
+        const state = queryState(this);
+
+        return preparePlan(runnable(state), state.bound.executor, scope, names);
+      },
+      execute(this: QueryHandle) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const rows = async () =>
+          (await executePlan(runnable(state), executor)).rows;
+
+        // Inside a $batch() it is one of the batch's reads; see deferredRead.
+        return executor && batchCollectors.has(executor)
+          ? deferredRead(rows, executor)
+          : rows();
+      },
+      [Symbol.toStringTag]: QUERY_TAG,
+      // The promise of the rows takes the callbacks as they are: an `await`
+      // passes the engine's own, and V8 then follows the query back to the
+      // code that awaits it (see executeRows). JavaScriptCore cannot, so a
+      // failure there leads to where the query was made.
+      then(
+        this: QueryHandle,
+        onFulfilled?: ((rows: Record<string, unknown>[]) => unknown) | null,
+        onRejected?: ((reason: unknown) => unknown) | null,
+      ) {
+        const state = queryState(this);
+
+        return executeRows(
+          runnable(state),
+          state.bound.executor,
+          state.site,
+        ).then(onFulfilled, onRejected);
+      },
+      catch(
+        this: QueryHandle,
+        onRejected?: ((reason: unknown) => unknown) | null,
+      ) {
+        const state = queryState(this);
+
+        return executeRows(
+          runnable(state),
+          state.bound.executor,
+          state.site,
+        ).then(undefined, onRejected);
+      },
+      finally(this: QueryHandle, onFinally?: (() => void) | null) {
+        const state = queryState(this);
+
+        return executeRows(
+          runnable(state),
+          state.bound.executor,
+          state.site,
+        ).finally(onFinally);
+      },
+      async inspect(this: QueryHandle, options?: InspectQueryOptions) {
+        const state = queryState(this);
+
+        return (await import("../../observability/inspection")).inspectQuery(
+          runnable(state),
+          state.bound.executor,
           options,
         );
-      });
+      },
+      // Reads start when they are awaited, as the query itself does; see
+      // deferredRead. execute() and inspect() start when called. Each
+      // records where it was called, for the stack of a failure.
+      one(this: QueryHandle) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const plan = runnable(state);
+        const site = callSite();
 
-      return createQuery(
-        failure && !plan.failure ? freeze({ ...plan, failure }) : plan,
-        false,
-        false,
-        queryPrototype,
-        shared,
+        return deferredRead(() => single(executor, plan, true, site), executor);
+      },
+      maybeOne(this: QueryHandle) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const plan = runnable(state);
+        const site = callSite();
+
+        return deferredRead(
+          () => single(executor, plan, false, site),
+          executor,
+        );
+      },
+      page(
+        this: QueryHandle,
+        options: {
+          size: number;
+          after?: string | null | undefined;
+          before?: string | null | undefined;
+        },
+      ) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const plan = runnable(state);
+        const { size, after, before } = options;
+        const site = callSite();
+
+        return deferredRead(
+          site
+            ? async () => {
+                try {
+                  return await executePage(
+                    plan,
+                    { size, after, before },
+                    executor,
+                  );
+                } catch (error) {
+                  throw located(error, site);
+                }
+              }
+            : () => executePage(plan, { size, after, before }, executor),
+          executor,
+        );
+      },
+      pages(
+        this: QueryHandle,
+        options: { size: number; after?: string | null | undefined },
+      ) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const plan = runnable(state);
+        const { size, after: start } = options;
+        const site = callSite();
+
+        return {
+          // A generator queues overlapping next() calls: the following
+          // page needs the cursor returned by the preceding one.
+          async *[Symbol.asyncIterator]() {
+            let after = start;
+            do {
+              let page: Awaited<ReturnType<typeof executePage>>;
+
+              try {
+                page = await executePage(plan, { size, after }, executor);
+              } catch (error) {
+                throw readFailure(error, site);
+              }
+
+              after = page.nextCursor;
+              yield page;
+            } while (after !== null);
+          },
+        };
+      },
+      stream(
+        this: QueryHandle,
+        options: { size?: number; idleTimeoutMs?: number } = {},
+      ) {
+        const state = queryState(this);
+        const { hold } = state.bound;
+        const plan = runnable(state);
+        const size = options.size ?? 1000;
+        const idleTimeoutMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+
+        if (!Number.isSafeInteger(size) || size < 1) {
+          throw new Error("symmetria: stream size must be a positive integer");
+        }
+
+        if (typeof idleTimeoutMs !== "number" || !(idleTimeoutMs > 0)) {
+          throw new Error(
+            "symmetria: stream idleTimeoutMs must be a positive number of milliseconds (Infinity: never end the stream for its reader)",
+          );
+        }
+
+        if (!hold) {
+          throw new Error(
+            "symmetria: stream() requires a driver with transaction support",
+          );
+        }
+
+        const site = callSite();
+
+        return {
+          [Symbol.asyncIterator]: () => {
+            // A stream of the pool counts its connection as held by the
+            // code that reads its rows; see claimedIterator.
+            const claim = (hold as { owner?: Driver }).owner?.[
+              CONNECTION_CLAIM
+            ]?.();
+            const link: StreamLink = {};
+            const rows = streamRows(
+              hold,
+              plan,
+              size,
+              idleTimeoutMs,
+              claim,
+              link,
+              site,
+            );
+            const iterator = claim ? claimedIterator(rows, claim) : rows;
+
+            dropped.register(iterator, link, link);
+
+            return iterator;
+          },
+        };
+      },
+      /** The shape's single row: aggregates over the source, as one object. */
+      aggregate(this: QueryHandle, shape: ShapeCallback) {
+        const { executor } = queryState(this).bound;
+        const site = callSite();
+        let plan: SelectPlan;
+
+        // Built now, as a query is; a callback that throws rejects.
+        try {
+          plan = aggregatePlan(this, shape);
+        } catch (error) {
+          return deferredRead(() => Promise.reject(error), executor);
+        }
+
+        return deferredRead(() => single(executor, plan, true, site), executor);
+      },
+      first(this: QueryHandle) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const site = callSite();
+
+        return deferredRead(() => firstRow(executor, state, site), executor);
+      },
+      count(this: QueryHandle) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const { plan } = state;
+        const site = callSite();
+
+        return deferredRead(async () => {
+          try {
+            return readCount(
+              (await executePlan(countPlan(plan), executor, site)).rows,
+            );
+          } catch (error) {
+            throw readFailure(error, site);
+          }
+        }, executor);
+      },
+      exists(this: QueryHandle) {
+        const state = queryState(this);
+        const { executor } = state.bound;
+        const { plan } = state;
+        const site = callSite();
+
+        return deferredRead(async () => {
+          try {
+            return readExists(
+              (await executePlan(existsPlan(plan, false), executor, site)).rows,
+            );
+          } catch (error) {
+            throw readFailure(error, site);
+          }
+        }, executor);
+      },
+    }),
+  ),
+);
+
+/**
+ * A query handle of the database `bound` belongs to. `site` is where the
+ * application made it; `owner` is kept on it for the table that made it;
+ * `members` become its own enumerable members (a table's `get`, `insert`, …).
+ */
+export const createQuery = (
+  bound: QueryBinding,
+  state: SelectPlan,
+  allowScopedAlias = false,
+  freshSource = false,
+  prototype: object = queryPrototype,
+  sharedRoot = false,
+  site?: CallSite,
+  owner?: unknown,
+  members?: Readonly<Record<string, unknown>>,
+): object => {
+  const query = ((
+    ...shape: [
+      callback?: ShapeCallback | Record<string, unknown>,
+      options?: Record<string, unknown>,
+    ]
+  ) => {
+    // node:assert's rejects() and doesNotReject() call a function with no
+    // arguments and await what it returns: called so, the query runs.
+    if (shape.length === 0) {
+      return Promise.resolve(query);
+    }
+
+    // Any other call is a shape; applyShape() refuses what is not one.
+    const [callback, options] = shape as [
+      ShapeCallback | Record<string, unknown>,
+      Record<string, unknown>?,
+    ];
+    const nested = shapeFrame.bindings !== undefined;
+    const shared = freshSource && !nested;
+    const { registry } = bound;
+    // Data errors in the callbacks fail the query when it runs.
+    const [plan, failure] = collectDataErrors(() => {
+      const current = freshSource
+        ? startPlan(registry, state, allowScopedAlias, freshSource)
+        : queryOccurrence(state);
+
+      return applyShape(
+        createContext(registry, current),
+        current.root,
+        callback,
+        options,
       );
-    }) as unknown as QueryHandle;
-    Object.setPrototypeOf(query, prototype);
-    Object.defineProperty(query, QUERY_STATE, {
-      value: { plan: state, allowScopedAlias, freshSource, sharedRoot },
     });
-    Object.freeze(query);
 
-    return profile ? profile.trackBuilder(query) : query;
-  };
+    return createQuery(
+      bound,
+      failure && !plan.failure ? freeze({ ...plan, failure }) : plan,
+      false,
+      false,
+      queryPrototype,
+      shared,
+      // A query made inside a shape callback is part of the query around it.
+      nested ? undefined : callSite(),
+    );
+  }) as unknown as QueryHandle;
+  Object.setPrototypeOf(query, prototype);
+  Object.defineProperty(query, QUERY_STATE, {
+    value: {
+      plan: state,
+      allowScopedAlias,
+      freshSource,
+      sharedRoot,
+      bound,
+      site,
+      owner,
+    } satisfies QueryState,
+  });
 
-  return { createQuery, queryPrototype };
+  if (members) {
+    const target = query as unknown as Record<string, unknown>;
+
+    for (const key of Object.keys(members)) {
+      // Assigned, which is the cheap way; a name the prototype already has
+      // could not be assigned over its getter.
+      if (key in query) {
+        Object.defineProperty(query, key, {
+          value: members[key],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        target[key] = members[key];
+      }
+    }
+  }
+
+  Object.freeze(query);
+
+  return bound.profile ? bound.profile.trackBuilder(query) : query;
 };

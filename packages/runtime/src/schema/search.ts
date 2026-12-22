@@ -82,6 +82,10 @@ export interface MeaningSearch {
    * The embedding in half precision (`halfvec`, pgvector 0.7+): the column and
    * its index take about half the space, models of up to 4,000 dimensions can
    * be indexed, and the ranking hardly changes.
+   *
+   * @example
+   * import { voyage4 } from "symmetria/voyage";
+   * table({ id: int.auto, body: text }).search(({ body }) => ({ about: { meaning: voyage4(body).half } }));
    */
   readonly half: MeaningSearch;
 }
@@ -336,6 +340,12 @@ const weighted = (
  * text, varchar, citext and JSON columns, arrays of text or varchar, and a
  * `customType()` of an extension's type or a domain declared without `base`;
  * other types are refused, since pg_search cannot match words in them.
+ *
+ * @example
+ * import { bm25 } from "symmetria/search";
+ * table({ id: int.auto, title: text, body: text }).search(({ title, body }) => ({
+ *   about: { words: bm25({ A: title, B: body }) },
+ * }));
  */
 export const bm25 = (parts: SearchParts): WordsSearch =>
   Object.freeze({
@@ -354,6 +364,12 @@ export const bm25 = (parts: SearchParts): WordsSearch =>
  * date, an interval, money, a timestamp, a range or an array is refused:
  * its text can change, or PostgreSQL does not count it as fixed, so the
  * generated column that stores the document cannot keep it.
+ *
+ * @example
+ * import { fullText } from "symmetria/search";
+ * table({ id: int.auto, body: text }).search(({ body }) => ({
+ *   about: { words: fullText(body, { language: "english" }) },
+ * }));
  */
 export const fullText = (
   parts: SearchParts,
@@ -375,6 +391,11 @@ const MAX_INDEXED_HALF_SIZE = 4000;
  * A model for searching by meaning: `embedder(1024, (texts, kind) => …)`.
  * The result is called with the columns whose text describes a row,
  * `meaning: model(chunk.title, chunk.content)`.
+ *
+ * @example
+ * import { embedder } from "symmetria/search";
+ * const model = embedder(3, async (texts) => texts.map(() => [0, 0, 1]));
+ * table({ id: int.auto, body: text }).search(({ body }) => ({ about: { meaning: model(body) } }));
  */
 export const embedder = (
   size: number,

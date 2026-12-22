@@ -8,11 +8,14 @@ import {
 import { quoteIdentifier, type Compilation } from "./state";
 import { selectSql } from "./select";
 import { childNodes } from "../plan/traverse";
+import { ReadableNames, templateText } from "./aliases";
 
 /**
  * Collects common table expressions before rendering, visiting the plan in the
  * order the renderer emits text, so `commonTables` keeps the dependency
  * post-order that WITH requires and every CTE body is rendered exactly once.
+ * The same walk gathers what readable source names are checked against: the
+ * aliases and sql`` templates of the plan (see `aliases.ts`).
  */
 export const collectCommonTables = (compilation: Compilation): void => {
   const { plan, commonTables, visiting, references } = compilation;
@@ -22,10 +25,28 @@ export const collectCommonTables = (compilation: Compilation): void => {
   // $scope() predicates. Remember which plans must not be run a second time
   // by the nearest-neighbour fallback, including their nested expressions.
   let effects = 0;
+  // A statement in reserved names (a page cursor's shape) gathers nothing.
+  const naming = !compilation.reservedAliases;
+  const aliases: string[] = [];
+  let templates: string[] | undefined;
+  // A source has a readable name to take.
+  let named = false;
 
   const walkValue = (node: ValueNode): void => {
-    if (node.kind === "raw" && !node.composed) {
-      effects++;
+    if (node.kind === "raw") {
+      if (!node.composed) {
+        effects++;
+      }
+
+      if (node.template) {
+        // Hand-written SQL may name any source in its scope: the statement
+        // keeps the forms that leave every source where it was written.
+        compilation.handwritten = true;
+
+        if (naming) {
+          (templates ??= []).push(templateText(node));
+        }
+      }
     }
     if (
       node.kind === "subquery" ||
@@ -121,6 +142,11 @@ export const collectCommonTables = (compilation: Compilation): void => {
   };
 
   const walkBinding = (binding: TableBinding): void => {
+    if (naming) {
+      aliases.push(binding.alias);
+      named ||= binding.readable !== undefined;
+    }
+
     if (binding.cteReference) {
       references.set(binding.cteReference.identity, binding.cteReference.name);
     } else if (!binding.derived) {
@@ -170,12 +196,18 @@ export const collectCommonTables = (compilation: Compilation): void => {
       effects++;
     }
     if (!query.selection.length) {
+      // A table awaited as it is says so itself (see `bareSource`).
+      if (query.failure) {
+        throw query.failure.error;
+      }
+
       throw new Error(
         "symmetria: select fields in a shape before compiling or executing a query",
       );
     }
 
     query.selection.forEach((expression) => walkValue(expression.node));
+
     walkBinding(query.root);
 
     for (const join of query.joins) {
@@ -263,6 +295,10 @@ export const collectCommonTables = (compilation: Compilation): void => {
         `symmetria: CTE "${name}" has the SQL name of a table in this statement and would hide it; choose another CTE name`,
       );
     }
+  }
+
+  if (naming && named) {
+    compilation.readable = ReadableNames.of(aliases, commonTables, templates);
   }
 };
 

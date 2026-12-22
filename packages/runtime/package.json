@@ -1,8 +1,8 @@
 {
   "name": "symmetria",
-  "version": "4.2.2",
-  "description": "Type-safe, SQL-first PostgreSQL query builder for Node.js and Bun.",
-  "homepage": "https://github.com/nokturnal3301/symmetria#readme",
+  "version": "4.3.0",
+  "description": "Type-safe, SQL-first PostgreSQL query builder and ORM alternative for TypeScript: schema, relations, nested reads, migrations. Node.js and Bun.",
+  "homepage": "https://nokturnal3301.github.io/symmetria/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nokturnal3301/symmetria.git",
@@ -84,6 +84,7 @@
   "files": [
     "dist",
     "README.md",
+    "AGENTS.md",
     "LICENSE"
   ],
   "scripts": {
@@ -115,12 +116,24 @@
   "keywords": [
     "postgres",
     "postgresql",
-    "sql",
+    "typescript",
     "query-builder",
     "orm",
+    "sql",
+    "type-safe",
     "typesafe",
-    "typescript",
-    "bun"
+    "database",
+    "schema",
+    "relations",
+    "nested",
+    "json",
+    "migrations",
+    "pgvector",
+    "vector-search",
+    "full-text-search",
+    "bun",
+    "node",
+    "nodejs"
   ],
   "author": "Mikhail Demidoff <demidoff.mikhail@gmail.com>",
   "license": "MIT"

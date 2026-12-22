@@ -24,6 +24,7 @@ import {
   type Compilation,
 } from "./state";
 import { jsonPrecisionSql, operandSql, searchVector, valueSql } from "./values";
+import { ReadableNames } from "./aliases";
 
 const sqlTypeOf = (node: ValueNode): string =>
   expressionSqlType({ node, outputName: "value" });
@@ -190,6 +191,8 @@ const scopeSql = (
     compilation.scopeValues?.get(description) ?? description.predicate;
   const caches = compilation.expressionCaches;
   const aliases = new Map(compilation.aliasNames);
+  const names = compilation.readable;
+  const from = names?.asked ?? 0;
   const start = compilation.parameters.length;
   compilation.expressionCaches = undefined;
 
@@ -199,6 +202,11 @@ const scopeSql = (
       description,
       bindings,
       aliases,
+      // Only a compilation of the statement gives names; a filter rendered
+      // again takes them.
+      names: names instanceof ReadableNames ? names : undefined,
+      from,
+      to: names?.asked ?? 0,
       start,
       end: compilation.parameters.length,
       sql,
@@ -235,6 +243,52 @@ const bareJsonSql = (
       ? `(${comparison} OR ${nulled})`
       : `((${comparison} OR ${nulled}) AND ${present})`;
 };
+
+/** The comparisons a btree index on the compared expression serves by order. */
+const ORDERS = new Set([">", ">=", "<", "<="]);
+
+/**
+ * The jsonb path inside the `NULLIF(path, 'null'::jsonb)` that `above()`,
+ * `atLeast()`, `below()` and `atMost()` compare (as `compare` builds it: not
+ * a sql`` template, and no wrapper of a NOT NULL column), or undefined. An
+ * index declared on the path (`index(meta.path("points"))`) holds the path
+ * itself, so no index serves a comparison of the NULLIF(): the statement
+ * compares the path bare, with JSON null left out beside it (`bareJsonSql`),
+ * and answers what the NULLIF() form answers for every row. A page cursor's
+ * shape and schema DDL keep the NULLIF(), the form earlier versions wrote.
+ */
+const guardedJsonPath = (node: ValueNode): ValueNode | undefined => {
+  if (
+    node.kind !== "raw" ||
+    node.template ||
+    node.wraps ||
+    node.enclosed ||
+    node.parts.length !== 3 ||
+    node.parts[0] !== "NULLIF(" ||
+    node.parts[2] !== ", 'null'::jsonb)"
+  ) {
+    return undefined;
+  }
+
+  const path = node.parts[1] as ValueNode;
+
+  return path.kind === "jsonPath" && sqlTypeOf(path) === "jsonb"
+    ? path
+    : undefined;
+};
+
+/**
+ * What the bare comparison of such a path answers for JSON null, when the
+ * other side is a JSON literal; a value the codec refused stands in as NULL
+ * and has no answer, like a value known only when the query runs.
+ */
+const pathNullAnswer = (
+  operator: string,
+  right: ValueNode,
+): boolean | undefined =>
+  right.kind === "parameter" && right.cast === "jsonb"
+    ? jsonNullAnswer(operator, right)
+    : undefined;
 
 export const predicateSql = (
   compilation: Compilation,
@@ -287,14 +341,21 @@ export const predicateSql = (
       const nullable =
         description.nullableParameter &&
         description.right.kind === "placeholder";
+      // A jsonb path ordered against a value is read bare in a statement,
+      // which the index declared on the path serves.
+      const path =
+        !description.bareJson && !compilation.shapeOnly && ORDERS.has(operator)
+          ? guardedJsonPath(description.left)
+          : undefined;
       // A jsonb column or path compared bare, which its indexes serve,
       // reads JSON null as NULL as its NULLIF() would; a cursor's shape
       // keeps the comparison alone, the form earlier versions sent.
       const left = operandSql(
         compilation,
-        description.bareJson
-          ? bareJsonOperand(description.left)
-          : description.left,
+        path ??
+          (description.bareJson
+            ? bareJsonOperand(description.left)
+            : description.left),
         bindings,
       );
       const right = operandSql(compilation, description.right, bindings);
@@ -305,8 +366,13 @@ export const predicateSql = (
           ])
         : undefined;
       // `=` and `@>` are TRUE for JSON null only against JSON null, and stay so.
-      const comparison =
-        description.bareJson && !compilation.shapeOnly
+      const comparison = path
+        ? bareJsonSql(
+            `${left} ${operator} ${right}`,
+            left,
+            pathNullAnswer(operator, description.right),
+          )
+        : description.bareJson && !compilation.shapeOnly
           ? bareJsonSql(
               `${left} ${operator} ${right}`,
               left,

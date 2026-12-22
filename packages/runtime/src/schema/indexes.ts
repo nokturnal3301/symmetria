@@ -27,7 +27,13 @@ import type {
   QueryExecutor,
   TableBinding,
 } from "../query/plan/types";
-import { sqlKey, type SchemaSnapshot } from "./assembly";
+import {
+  primaryKeyColumns,
+  sqlKey,
+  type ColumnSnapshot,
+  type SchemaSnapshot,
+  type TableSnapshot,
+} from "./assembly";
 
 const INDEX_DEFINITION = Symbol("symmetria.index");
 const OPERATOR_CLASS = Symbol("symmetria.index.opclass");
@@ -187,15 +193,34 @@ export interface IndexDefinition<
     table: Table;
   };
   readonly [INDEX_DEFINITION]: IndexDescription;
+  /**
+   * A unique index. Over a table's columns it is also a key of the table,
+   * for `find()`, `by.<name>()`, `upsert` and `onConflict`.
+   */
   readonly unique: IndexDefinition<ColumnNames, true, Complete, Table>;
+  /**
+   * The index method when it is not a B-tree: `"gin"`, `"gist"`, `"hash"`,
+   * `"brin"`, `"hnsw"`, … .
+   */
   readonly using: (
     method: IndexMethod,
   ) => IndexDefinition<ColumnNames, Unique, Complete, Table>;
+  /**
+   * Columns stored in the index beside its keys (`INCLUDE`), so that a query
+   * reading only them does not visit the table.
+   */
   readonly include: (
     first: SelectedColumn,
     ...columns: SelectedColumn[]
   ) => IndexDefinition<ColumnNames, Unique, Complete, Table>;
-  /** A partial index: a predicate, or a boolean expression such as ``sql<boolean>`${posts.deletedAt} IS NULL` ``. */
+  /**
+   * A partial index: a predicate, or a boolean expression such as ``sql<boolean>`${posts.deletedAt} IS NULL` ``.
+   *
+   * @example
+   * table({ id: int.auto, views: bigint }).indexes(({ views }) => ({
+   *   viewed: index(views).where(views.above(0)),
+   * }));
+   */
   readonly where: (
     condition: SchemaCondition,
   ) => IndexDefinition<ColumnNames, Unique, false, Table>;
@@ -218,7 +243,12 @@ export type IndexSnapshot = {
   readonly with?: IndexStorageOptions;
 };
 export type CreateIndexesOptions = {
+  /**
+   * `CREATE INDEX CONCURRENTLY`: no lock that blocks writes; not inside a
+   * transaction.
+   */
   readonly concurrently?: boolean;
+  /** `IF NOT EXISTS`: an index that is already there is left alone. */
   readonly ifNotExists?: boolean;
 };
 export type IndexQuery = {
@@ -273,6 +303,18 @@ type ColumnKeys<Keys> = Keys extends readonly [infer First, ...infer Rest]
     : ColumnKeys<Rest>
   : true;
 
+/**
+ * An index over the given keys, declared in a table's `.indexes()`: columns,
+ * `column.descending`, or expressions. `.unique`, `.where()`, `.using()`
+ * and `.include()` follow it. It is named by its key in the callback's
+ * result.
+ *
+ * @example
+ * table({ id: int.auto, title: text, createdAt: timestamptz.now }).indexes(({ title, createdAt }) => ({
+ *   feed: index(createdAt.descending, title),
+ *   slug: index(title.toLowerCase()).unique,
+ * }));
+ */
 export const index = <const Keys extends readonly [IndexKey, ...IndexKey[]]>(
   ...[first, ...keys]: Keys
 ): IndexDefinition<
@@ -298,11 +340,108 @@ export const index = <const Keys extends readonly [IndexKey, ...IndexKey[]]>(
   >;
 };
 
+/** An index key that is a column by itself, in either direction. */
+const COLUMN_KEY =
+  /^("(?:[^"]|"")+")(?:\s+(?:ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?$/;
+
+/**
+ * The column whose lookups an index serves, quoted as its key is: the first
+ * key of a btree index over every row, when that key is the column itself
+ * under its default operator class, ascending or descending. Any lookup by
+ * that column alone can use such an index, whatever keys follow. A partial
+ * index holds only some rows, an expression or a named operator class
+ * compares something else, and no other method serves all a btree does (a
+ * hash index answers equality, but neither ranges nor an order).
+ */
+export const leadingColumn = (
+  definition: Pick<IndexSnapshot, "method" | "keys" | "where" | "opclasses">,
+): string | undefined =>
+  definition.method === "btree" &&
+  definition.where === undefined &&
+  !definition.opclasses?.[0]
+    ? COLUMN_KEY.exec(definition.keys[0] ?? "")?.[1]
+    : undefined;
+
+/**
+ * Whether lookups by a column already have an index: the table's primary key
+ * starts with it, it is unique, or a declared index leads with it (see
+ * leadingColumn). The one rule behind every index a reference would get by
+ * itself: a junction's first key (its primary key starts there), a reference
+ * that is the key or unique, and a reference a declared index starts with.
+ */
+export const lookupIndexed = (
+  table: TableSnapshot,
+  column: ColumnSnapshot,
+): boolean =>
+  column.unique ||
+  primaryKeyColumns(table)[0] === column ||
+  (table.indexes ?? []).some(
+    (definition) =>
+      leadingColumn(definition) === quoteIdentifier(column.sqlName),
+  );
+
+/**
+ * What the applyIndexes() calls of one schema share: built once, where every
+ * call used to walk all tables again (quadratic in their number).
+ */
+type IndexRegistry = {
+  /** SQL names of every table and index: relations of a schema share names. */
+  readonly names: Set<string>;
+  readonly tables: Map<string, TableSnapshot>;
+  /** Names of the indexes references got by themselves (see referenceIndexes). */
+  readonly replaceable: Set<string>;
+};
+
+const registries = new WeakMap<SchemaSnapshot, IndexRegistry>();
+
+/**
+ * The indexes references got by themselves. A declared index that serves the
+ * same lookups takes the place of one: a schema declares its indexes after
+ * its tables are assembled, so the automatic index is there first.
+ */
+const referenceIndexes = new WeakSet<IndexSnapshot>();
+
+const registryOf = (snapshot: SchemaSnapshot): IndexRegistry => {
+  const known = registries.get(snapshot);
+
+  if (known && known.tables.size === snapshot.tables.length) {
+    return known;
+  }
+
+  const registry: IndexRegistry = {
+    names: new Set(
+      snapshot.tables.flatMap((table) => [
+        table.sqlName,
+        ...(table.indexes ?? []).map((definition) => definition.sqlName),
+      ]),
+    ),
+    tables: new Map(snapshot.tables.map((table) => [table.name, table])),
+    replaceable: new Set(
+      snapshot.tables.flatMap((table) =>
+        (table.indexes ?? [])
+          .filter((definition) => referenceIndexes.has(definition))
+          .map((definition) => definition.sqlName),
+      ),
+    ),
+  };
+  registries.set(snapshot, registry);
+
+  return registry;
+};
+
 /**
  * Adds the indexes a callback returns to the snapshot. Schema-level keys are exact
  * SQL names; a table's keys derive `<table>_<key>_idx`, and automatic indexes
  * (`columnIndexes`) are keyed by column and named after its SQL name. Derived
  * names over 63 bytes are shortened with a hash, as constraint names are.
+ *
+ * The automatic index of a junction's second key holds both keys, second
+ * first, and is named after both (`<table>_<second>_<first>_idx`): the primary
+ * key serves reads from the first side, this one the same reads from the
+ * other (the links of one row in key order, their count from the index alone).
+ *
+ * A declared index that leads with a reference's column (see leadingColumn)
+ * removes the index that reference got by itself, also under its name.
  */
 export const applyIndexes = (
   snapshot: SchemaSnapshot,
@@ -311,37 +450,37 @@ export const applyIndexes = (
   tableName?: string,
   columnIndexes = false,
 ): void => {
+  const registry = registryOf(snapshot);
+  const { names } = registry;
+  const bound =
+    tableName === undefined
+      ? snapshot.tables
+      : registry.tables.has(tableName)
+        ? [registry.tables.get(tableName)!]
+        : [];
   const bindings: Record<string, TableBinding> = Object.fromEntries(
-    snapshot.tables
-      .filter((table) => tableName === undefined || table.name === tableName)
-      .map((table) => [
-        table.name,
-        Object.freeze({
-          table,
-          alias: table.name,
-          codecs: Object.freeze(
-            codecMap(
-              Object.fromEntries(
-                table.columns.flatMap((column) => {
-                  const codec =
-                    codecs[table.name]?.[column.name] ??
-                    codecFor(column.sqlType);
+    bound.map((table) => [
+      table.name,
+      Object.freeze({
+        table,
+        alias: table.name,
+        codecs: Object.freeze(
+          codecMap(
+            Object.fromEntries(
+              table.columns.flatMap((column) => {
+                const codec =
+                  codecs[table.name]?.[column.name] ?? codecFor(column.sqlType);
 
-                  return codec ? [[column.name, codec]] : [];
-                }),
-              ),
+                return codec ? [[column.name, codec]] : [];
+              }),
             ),
           ),
-        }),
-      ]),
-  );
-  const definitions = callback(createScope(bindings));
-  const names = new Set(
-    snapshot.tables.flatMap((table) => [
-      table.sqlName,
-      ...(table.indexes ?? []).map((definition) => definition.sqlName),
+        ),
+      }),
     ]),
   );
+  const scope = createScope(bindings);
+  const definitions = callback(scope);
 
   for (const [name, definition] of Object.entries(definitions)) {
     if (!definition || !(INDEX_DEFINITION in definition)) {
@@ -351,23 +490,42 @@ export const applyIndexes = (
     quoteIdentifier(name);
     const table =
       tableName === undefined ? undefined : bindings[tableName]!.table;
+    // The column an automatic index is for.
+    const indexed =
+      table && columnIndexes
+        ? table.columns.find((candidate) => candidate.name === name)!
+        : undefined;
+    const [firstKey, secondKey] =
+      table?.junction && indexed?.references ? primaryKeyColumns(table) : [];
+    // A junction's second key: its index holds the first key as well.
+    const reverse = indexed && indexed === secondKey ? firstKey : undefined;
     const sqlName = !table
       ? sqlKey(name, snapshot.casing)
-      : objectName(
-          table.sqlName,
-          columnIndexes
-            ? table.columns.find((column) => column.name === name)!.sqlName
-            : sqlKey(name, snapshot.casing),
-          "idx",
-        );
+      : indexed
+        ? objectName(
+            table.sqlName,
+            indexed.sqlName,
+            ...(reverse ? [reverse.sqlName] : []),
+            "idx",
+          )
+        : objectName(table.sqlName, sqlKey(name, snapshot.casing), "idx");
     quoteIdentifier(sqlName);
 
-    if (names.has(sqlName)) {
+    // The name of an index a reference got by itself is free again when this
+    // index takes its place, which is known once its keys are.
+    if (names.has(sqlName) && !registry.replaceable.has(sqlName)) {
       throw new Error(`symmetria: duplicate SQL index name "${sqlName}"`);
     }
 
-    names.add(sqlName);
-    const description = definition[INDEX_DEFINITION];
+    const description: IndexDescription = reverse
+      ? {
+          ...definition[INDEX_DEFINITION],
+          keys: Object.freeze([
+            ...definition[INDEX_DEFINITION].keys,
+            scope[table!.name]![reverse.name]!,
+          ]),
+        }
+      : definition[INDEX_DEFINITION];
     let owner: TableBinding | undefined;
 
     const columnSql = (node: ValueNode): string => {
@@ -494,10 +652,36 @@ export const applyIndexes = (
         : {}),
       ...(description.with ? { with: description.with } : {}),
     });
-    owner.table.indexes = Object.freeze([
-      ...(owner.table.indexes ?? []),
-      indexSnapshot,
-    ]);
+    const leading = columnIndexes ? undefined : leadingColumn(indexSnapshot);
+    // What the table keeps: not the index a reference got by itself, when
+    // this declared one serves the same lookups.
+    const kept = (owner.table.indexes ?? []).filter((existing) => {
+      if (
+        leading === undefined ||
+        existing.keys[0] !== leading ||
+        !referenceIndexes.has(existing)
+      ) {
+        return true;
+      }
+
+      names.delete(existing.sqlName);
+      registry.replaceable.delete(existing.sqlName);
+
+      return false;
+    });
+
+    if (names.has(sqlName)) {
+      throw new Error(`symmetria: duplicate SQL index name "${sqlName}"`);
+    }
+
+    names.add(sqlName);
+
+    if (indexed?.references) {
+      referenceIndexes.add(indexSnapshot);
+      registry.replaceable.add(sqlName);
+    }
+
+    owner.table.indexes = Object.freeze([...kept, indexSnapshot]);
   }
 };
 
@@ -529,6 +713,13 @@ export const indexClausesSQL = (definition: IndexSnapshot): string =>
       : ""
   }${definition.where === undefined ? "" : ` WHERE ${definition.where}`}`;
 
+/**
+ * The `CREATE INDEX` statements of a schema's declared indexes, from its
+ * snapshot: what `db.$createIndexes().toSQL()` returns.
+ *
+ * @example
+ * createIndexesSQL(appSchema.$snapshot(), { ifNotExists: true });
+ */
 export const createIndexesSQL = (
   snapshot: SchemaSnapshot,
   options: CreateIndexesOptions = {},

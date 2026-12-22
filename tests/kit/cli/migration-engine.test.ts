@@ -24,8 +24,20 @@ import {
   checksum,
 } from "../../../packages/kit/src/migrations/snapshot";
 import { profiledRequests } from "../../../packages/kit/src/cli/commands/profile";
-import { formatSchema } from "../../../packages/kit/src/cli/ui/format";
-import { FLAGS, help } from "../../../packages/kit/src/cli/options";
+import {
+  formatExecution,
+  formatHelp,
+  formatSchema,
+} from "../../../packages/kit/src/cli/ui/format";
+import {
+  closestName,
+  commandHelp,
+  FLAGS,
+  help,
+  parseCommandLine,
+  resolveCommand,
+  type Command,
+} from "../../../packages/kit/src/cli/options";
 import { withMigrationDirectory } from "../../support/directories";
 
 const run = async (directory: string, ...argumentsList: string[]) => {
@@ -118,6 +130,32 @@ Copy that SQL into a migration after the baseline (generate <name> --empty), or 
     expect(
       (await loadMigrations(directory)).map((migration) => migration.id),
     ).toEqual(["000001_baseline"]);
+
+    // A `-- symmetria: reviewed:` note written into a generated migration
+    // is not SQL that a squash would lose: nothing has to be allowed.
+    const noted = join(directory, "noted");
+
+    for (const [name, columns] of [
+      ["initial", { id: int.auto, name: text, legacy: text.nullable }],
+      ["drop_legacy", { id: int.auto, name: text }],
+    ] as const) {
+      const migration = (await generateMigration({
+        directory: noted,
+        name,
+        snapshot: schema({ users: columns }).$snapshot(),
+        allowDestructive: true,
+      }))!;
+      const up = join(noted, migration.id, "up.sql");
+
+      await writeFile(
+        up,
+        `-- symmetria: reviewed: legacy was never written\n${await readFile(up, "utf8")}`,
+      );
+    }
+
+    expect(
+      await squashMigrations({ directory: noted, name: "baseline" }),
+    ).toMatchObject({ id: "000001_baseline" });
   }));
 
 test("squash still finds hand-written SQL in empty migrations of older journals", () =>
@@ -334,15 +372,249 @@ test("the plain schema listing shows index operator classes, INCLUDE and WHERE",
   );
 });
 
+/**
+ * Flags that the README and the reference do not list yet: they were added
+ * in a round whose documentation pass comes after it. The pass that adds
+ * them there empties this list; `--help` lists them already.
+ */
+const AWAITING_DOCS: readonly string[] = [];
+
 test("--help, the README and the reference list every flag", async () => {
   const readme = await readFile(resolve("packages/kit/README.md"), "utf8");
   const reference = await readFile(resolve("docs/reference.md"), "utf8");
 
   for (const flag of Object.keys(FLAGS)) {
     expect(help).toContain(`--${flag}`);
+
+    if (AWAITING_DOCS.includes(flag)) {
+      continue;
+    }
+
     expect(readme).toContain(`\`--${flag}`);
     expect(reference).toContain(`\`--${flag}`);
   }
+
+  // A flag the documentation has caught up with leaves the list.
+  for (const flag of AWAITING_DOCS) {
+    expect(Object.keys(FLAGS)).toContain(flag);
+    expect(
+      readme.includes(`\`--${flag}`) && reference.includes(`\`--${flag}`),
+    ).toBe(false);
+  }
+});
+
+test("a command's own help shows its usage, its flags and an example; help <command> prints the same", () =>
+  withMigrationDirectory(async (directory) => {
+    const generate = await run(directory, "generate", "--help");
+
+    expect(generate).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(generate.stdout.split("\n").slice(0, 3)).toEqual([
+      "symmetria generate <name> [options]",
+      "",
+      "  Generate up.sql and down.sql, and update the snapshot",
+    ]);
+    // Its own flags, each on one line, without the commands' names.
+    expect(generate.stdout).toContain(
+      "  --empty                 Generate an empty, editable SQL migration\n",
+    );
+    expect(generate.stdout).toContain(
+      "  --online                Concurrent indexes and phased validation (transaction none)\n",
+    );
+    expect(generate.stdout).toContain(
+      "  Example\n  symmetria generate add_user_bio --rename users.name=full_name\n",
+    );
+    // Not the flags of other commands, nor those it does not read.
+    for (const flag of ["--steps", "--plan", "--database-url", "--strict"]) {
+      expect(generate.stdout).not.toContain(flag);
+    }
+
+    // The same text however it is asked for, a name given or not.
+    for (const asked of [
+      ["help", "generate"],
+      ["generate", "-h"],
+      ["generate", "add_bio", "--help"],
+      ["--help", "generate"],
+    ]) {
+      expect(await run(directory, ...asked)).toEqual(generate);
+    }
+
+    const migrate = await run(directory, "migrate", "-h");
+
+    expect(migrate.stdout).toStartWith("symmetria migrate [options]\n");
+    expect(migrate.stdout).toContain("  --database-url <url>    ");
+    expect(migrate.stdout).toContain("  --lock-timeout <ms>     ");
+    expect(migrate.stdout).not.toContain("--allow-destructive");
+    // A flag shared by commands says what it does for this one.
+    expect((await run(directory, "discard", "--help")).stdout).toContain(
+      "  --force                 Discard without a database, or with an edited up.sql\n",
+    );
+
+    // Without a command: the list of every command and flag, as before.
+    for (const asked of [["help"], ["--help"], ["-h"], ["help", "--json"]]) {
+      expect(await run(directory, ...asked)).toEqual({
+        exitCode: 0,
+        stdout: `${help}\n`,
+        stderr: "",
+      });
+    }
+
+    expect(help).toContain(
+      "  help [command]          Show this list, or one command's options and an example\n",
+    );
+
+    const unknown = await run(directory, "help", "generat");
+
+    expect(unknown.exitCode).toBe(1);
+    expect(unknown.stderr).toBe(
+      'symmetria: unknown command "generat"; did you mean "generate"? "symmetria help" lists the commands\n',
+    );
+  }));
+
+test("a command's help lists exactly the flags the command line accepts for it", () => {
+  const commands = [
+    ...new Set(
+      help
+        .split("\n")
+        .flatMap((line) => /^ {2}([a-z]+)[ \n]/.exec(line)?.[1] ?? []),
+    ),
+    "dashboard",
+  ].filter((command) => command !== "help") as Command[];
+
+  expect(commands).toHaveLength(21);
+
+  for (const command of commands) {
+    const text = commandHelp(command);
+    const listed = new Set(
+      [...text.matchAll(/^ {2}--([\w-]+)/gm)].map((match) => match[1]!),
+    );
+
+    for (const [flag, definition] of Object.entries(FLAGS)) {
+      // What the command needs besides the flag under test.
+      const required =
+        command === "repair" && flag !== "action"
+          ? ["000001_x", "--action", "retry"]
+          : ["generate", "squash", "repair"].includes(command)
+            ? ["name"]
+            : [];
+      const given =
+        definition.type === "boolean"
+          ? [`--${flag}`]
+          : [
+              `--${flag}`,
+              flag === "transaction"
+                ? "each"
+                : flag === "action"
+                  ? "retry"
+                  : "value",
+            ];
+      const accepted = (() => {
+        try {
+          resolveCommand(
+            parseCommandLine([command, ...required, ...given]),
+            false,
+          );
+
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+
+      // A flag the help lists is accepted. One it leaves out is refused,
+      // unless every command accepts it and this one does not read it.
+      if (listed.has(flag)) {
+        expect([command, flag, accepted]).toEqual([command, flag, true]);
+      } else if (!accepted) {
+        expect(text).not.toContain(`--${flag}`);
+      }
+    }
+  }
+
+  // --sql and --json exclude each other, so diff's help is checked by hand.
+  expect(commandHelp("diff")).toContain("  --check ");
+  expect(commandHelp("status")).not.toContain("--check");
+});
+
+test("a mistyped command or flag is answered with the one that was meant", () =>
+  withMigrationDirectory(async (directory) => {
+    const failure = async (...argumentsList: string[]) => {
+      const result = await run(directory, ...argumentsList);
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+
+      return result.stderr.trimEnd();
+    };
+
+    expect(await failure("migrat")).toBe(
+      'symmetria: unknown command "migrat"; did you mean "migrate"? "symmetria help" lists the commands',
+    );
+    expect(await failure("stauts")).toContain('did you mean "status"?');
+    expect(await failure("frobnicate")).toBe(
+      'symmetria: unknown command "frobnicate"; "symmetria help" lists the commands',
+    );
+    // Not Node's own text about positional arguments.
+    expect(await failure("status", "--jsno")).toBe(
+      "symmetria: unknown option --jsno; did you mean --json?",
+    );
+    expect(await failure("generate", "x", "--allow-destructiv")).toBe(
+      "symmetria: unknown option --allow-destructiv; did you mean --allow-destructive?",
+    );
+    expect(await failure("generate", "x", "--frobnicate")).toBe(
+      'symmetria: unknown option --frobnicate; "symmetria help generate" lists the options',
+    );
+    expect(await failure("-x")).toBe(
+      'symmetria: unknown option -x; "symmetria help" lists the options',
+    );
+    expect(await failure("migrate", "--to")).toBe(
+      "symmetria: --to needs a value",
+    );
+    expect(await failure("status", "--json=1")).toBe(
+      "symmetria: --json takes no value",
+    );
+    // With --json the refusal is JSON, like any other failure.
+    expect(
+      JSON.parse((await run(directory, "status", "--jsno", "--json")).stdout),
+    ).toEqual({
+      error: {
+        message: "symmetria: unknown option --jsno; did you mean --json?",
+      },
+    });
+    // diff has its own flag for what --strict does elsewhere.
+    expect(await failure("diff", "--strict")).toBe(
+      "symmetria: --strict is a lint/drift option; diff --check exits with code 1 when the schema has changes no migration covers",
+    );
+
+    expect(closestName("rollbak", ["rollback", "recover"])).toBe("rollback");
+    expect(closestName("re", ["repair", "recover"])).toBeUndefined();
+    expect(closestName("xyz", ["migrate", "status"])).toBeUndefined();
+  }));
+
+test("help on a terminal colours a command's usage line, headings and example", () => {
+  const strip = (text: string) => text.replace(/\u001b\[[\d;]*m/g, "");
+  const coloured = formatHelp(commandHelp("generate"), true);
+
+  expect(strip(coloured)).toContain(
+    "  Usage  symmetria generate <name> [options]\n",
+  );
+  // Every line of the plain help is there, coloured or not.
+  for (const line of commandHelp("generate").split("\n").slice(1)) {
+    expect(strip(coloured)).toContain(line.trim());
+  }
+
+  expect(coloured).toMatch(/\u001b\[[\d;]*m {2}Options\u001b\[0m/);
+  expect(formatHelp(commandHelp("generate"), false)).toContain(
+    "  Usage  symmetria generate <name> [options]\n",
+  );
+});
+
+test("counts in the execution summary read as one or many", () => {
+  expect(formatExecution(["000001_initial"], "Applied", 12)).toContain(
+    "  Applied 1 migration in 12 ms · Database is up to date.",
+  );
+  expect(formatExecution(["000002_b", "000001_a"], "Reverted", 12)).toContain(
+    "  Reverted 2 migrations in 12 ms",
+  );
 });
 
 test("--version and -v print the version of the installed package", () =>

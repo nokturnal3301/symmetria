@@ -12,6 +12,7 @@ import {
   sum,
   sql,
   databaseError,
+  type InferSource,
 } from "../../../packages/runtime/src";
 import { expectDataError } from "../../support/data-errors";
 
@@ -26,12 +27,8 @@ const lines = table({
 });
 const rows: Record<string, unknown>[] = [];
 const model = schema({ lines }, { executor: async () => rows });
-type Line = Parameters<Parameters<typeof model.lines>[0]>[0];
-const sqlOf = (
-  build: (
-    line: Parameters<Parameters<typeof model.lines>[0]>[0],
-  ) => Record<string, unknown>,
-) =>
+type Line = InferSource<typeof model.lines>;
+const sqlOf = (build: (line: Line) => Record<string, unknown>) =>
   (
     model.lines(build as never) as unknown as {
       toSQL: () => { sql: string; parameters: unknown[] };
@@ -43,7 +40,7 @@ test("a decimal operand turns the other side into numeric", () => {
     sqlOf((line) => ({ total: line.quantity.multiply(line.price) })).sql,
   ).toContain('((("lines"."quantity")::numeric) * "lines"."price") AS "total"');
   expect(sqlOf((line) => ({ total: line.price.multiply("1.2") }))).toEqual({
-    sql: 'SELECT ("lines"."price" * $1::text::numeric) AS "total"\nFROM "lines" AS "lines"',
+    sql: 'SELECT ("lines"."price" * $1::text::numeric) AS "total"\nFROM "lines"',
     parameters: ["1.2"],
   });
   // A decimal column divided by a float column stays exact.
@@ -165,14 +162,26 @@ test("results decode with the promoted type, including sums of products", async 
     whole: 1,
     sum: "607.00",
   });
-  const [row] = await model.lines((line) => ({
-    total: line.quantity.multiply(line.price),
-    views: line.views.plus(1),
-    ratio: line.weight.multiply(1.5),
-    half: line.quantity.divide(2),
-    whole: line.quantity.quotient(2),
-    sum: sum(line.quantity.multiply(line.price)),
-  }));
+  const [row] = await model.lines(
+    (line) => ({
+      total: line.quantity.multiply(line.price),
+      views: line.views.plus(1),
+      ratio: line.weight.multiply(1.5),
+      half: line.quantity.divide(2),
+      whole: line.quantity.quotient(2),
+      sum: sum(line.quantity.multiply(line.price)),
+    }),
+    // Per-row values beside an aggregate are grouped by.
+    {
+      groupBy: (_, { selected }) => [
+        selected.total,
+        selected.views,
+        selected.ratio,
+        selected.half,
+        selected.whole,
+      ],
+    },
+  );
 
   expect(row).toEqual({
     total: "606.30",

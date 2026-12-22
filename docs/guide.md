@@ -212,7 +212,9 @@ example gives Ada ID `1`, you get:
 
 INNER JOIN only returns matching rows. If PostgreSQL row-level security hides
 the author, the author JOIN leaves that post out. This is how the returned
-`authorName` can remain a non-null `string`.
+`authorName` can remain a non-null `string`. A `count()` keeps the JOIN too,
+unless the schema says
+[`rowSecurity: false`](reference.md#tables-without-row-level-security).
 
 A `$scope()` on `users` works differently: the path becomes a LEFT JOIN, so the
 post stays and `authorName` reads `null` there, although its type still says

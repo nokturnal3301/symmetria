@@ -8,6 +8,8 @@
  * query rejects with it.
  */
 
+import { SymmetriaError, ValueError } from "../../errors";
+
 /** The first data error of a build, kept on its plan. */
 export type DeferredError = { readonly error: unknown };
 
@@ -65,4 +67,48 @@ export const throwDataErrors = <Result>(run: () => Result): Result => {
   } finally {
     current = outer;
   }
+};
+
+/** The table and column (the schema's keys) whose value is being read. */
+type ValueSubject = readonly [table: string, column: string];
+
+let subject: ValueSubject | undefined;
+
+/**
+ * Names the column whose value is read next, so a value its codec rejects
+ * says which column it was for. Returns the subject before, to put back.
+ */
+export const valueSubject = (
+  next: ValueSubject | undefined,
+): ValueSubject | undefined => {
+  const previous = subject;
+  subject = next;
+
+  return previous;
+};
+
+/**
+ * What a codec says about a value it rejects, as a `ValueError` that names
+ * the column being read: the same text, then the column. An error of the
+ * application's own (a `customType()` that throws its own class) and one that
+ * is classified already pass through as they are.
+ */
+export const valueError = (error: unknown): unknown => {
+  if (
+    !(error instanceof Error) ||
+    error instanceof SymmetriaError ||
+    !error.message.startsWith("symmetria:")
+  ) {
+    return error;
+  }
+
+  return new ValueError(
+    subject
+      ? `${error.message} (column "${subject[0]}.${subject[1]}")`
+      : error.message,
+    "invalid",
+    subject?.[0],
+    subject?.[1],
+    error.cause === undefined ? undefined : { cause: error.cause },
+  );
 };

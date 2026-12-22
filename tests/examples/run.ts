@@ -123,6 +123,9 @@ await withMigrationDirectory(async (directory) => {
       await run("examples/advanced/index-advice.ts"),
       /index example verified: same 60 posts/,
     );
+    // The cheat sheet for coding agents (docs/agents.md) is a program too:
+    // with the test URL set, its blocks run against PostgreSQL.
+    await run("test", "tests/kit/unit/agent-guide.test.ts");
     assert.match(await run("examples/search.ts"), /search verified/);
     assert.match(await run("examples/legacy.ts"), /legacy verified/);
     assert.match(

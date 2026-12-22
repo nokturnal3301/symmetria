@@ -1,5 +1,48 @@
+import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { defineConfig, type UserConfig } from "tsdown";
+
+const formatterMark = (text: string) => `<!-- prettier-ignore-${text} -->`;
+
+/**
+ * AGENTS.md of each package, written from the cheat sheet for coding agents
+ * (docs/agents.md), so an agent finds the rules of the installed version in
+ * `node_modules`: the whole page for `symmetria`, and its part about the CLI
+ * for `symmetria-kit`. Notes to editors are left out; the marks that keep
+ * the formatter away from the page's layout stay, since the copies are
+ * Markdown files of the repository too.
+ */
+const agentGuide = async (name: "runtime" | "kit") => {
+  const page = (
+    await readFile(resolve(import.meta.dirname, "docs/agents.md"), "utf8")
+  )
+    .replace(/^<!--(?! prettier-ignore-).*-->\n+/gm, "")
+    .replace(/\n{3,}/g, "\n\n");
+  const migrations = /^## Migrations\n[^]*?(?=^## )/m.exec(page)?.[0];
+
+  if (name === "kit" && !migrations) {
+    throw new Error('docs/agents.md has no "## Migrations" section');
+  }
+
+  await writeFile(
+    resolve(import.meta.dirname, "packages", name, "AGENTS.md"),
+    name === "runtime"
+      ? page
+      : `# Symmetria Kit for coding agents
+
+${formatterMark("start")}
+
+Symmetria Kit is the \`symmetria\` command: it writes SQL migrations from a Symmetria schema and
+applies them. Queries and the schema itself are in \`node_modules/symmetria/AGENTS.md\`: read that
+page before you write either. \`symmetria agents\` puts the short rules for both into a project's
+AGENTS.md and brings them up to date after an upgrade.
+
+${migrations!.trimEnd()}
+
+${formatterMark("end")}
+`,
+  );
+};
 
 const shared = {
   format: "esm",
@@ -39,6 +82,7 @@ export default defineConfig([
       internal: "src/entries/internal.ts",
     },
     copy: [{ from: "../../LICENSE", to: "." }],
+    hooks: { "build:prepare": () => agentGuide("runtime") },
   },
   {
     ...shared,
@@ -51,5 +95,6 @@ export default defineConfig([
       "cli/query-inspect": "src/cli/screens/query-inspector.ts",
     },
     copy: [{ from: "../../LICENSE", to: "." }],
+    hooks: { "build:prepare": () => agentGuide("kit") },
   },
 ]);

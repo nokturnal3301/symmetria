@@ -47,7 +47,7 @@ test("groupBy, having and orderBy read the projection's fields from their third 
       )
       .toSQL(),
   ).toEqual({
-    sql: `SELECT "author"."name" AS "author", COUNT(*) AS "publications", SUM("posts"."views")::numeric AS "views"\nFROM "posts" AS "posts"\nINNER JOIN "users" AS "author" ON "posts"."author_id" = "author"."id"\nWHERE "posts"."state" = $1\nGROUP BY "author"."name"\nHAVING COUNT(*) > $2\nORDER BY COUNT(*) DESC`,
+    sql: `SELECT "author"."name" AS "author", COUNT(*) AS "publications", SUM("posts"."views")::numeric AS "views"\nFROM "posts"\nINNER JOIN "users" AS "author" ON "posts"."author_id" = "author"."id"\nWHERE "posts"."state" = $1\nGROUP BY "author"."name"\nHAVING COUNT(*) > $2\nORDER BY COUNT(*) DESC`,
     parameters: ["published", 2],
   });
 
@@ -66,7 +66,7 @@ test("groupBy, having and orderBy read the projection's fields from their third 
       )
       .toSQL(),
   ).toEqual({
-    sql: `SELECT to_char("posts"."created_at", $1) AS "month", COUNT(*) AS "posts"\nFROM "posts" AS "posts"\nGROUP BY to_char("posts"."created_at", $1)\nORDER BY to_char("posts"."created_at", $1) ASC`,
+    sql: `SELECT to_char("posts"."created_at", $1) AS "month", COUNT(*) AS "posts"\nFROM "posts"\nGROUP BY to_char("posts"."created_at", $1)\nORDER BY to_char("posts"."created_at", $1) ASC`,
     parameters: ["YYYY-MM"],
   });
 });
@@ -102,7 +102,7 @@ test("a nested aggregate is ordered by without writing it twice, at the root and
       )
       .toSQL(),
   ).toEqual({
-    sql: `SELECT "users"."id" AS "id", (SELECT SUM("__symmetria_aggregate_0"."total")::numeric AS "sum"\nFROM "orders" AS "__symmetria_aggregate_0"\nWHERE "users"."id" = "__symmetria_aggregate_0"."customer_id") AS "spent", (SELECT COALESCE(json_agg("__symmetria_row"), '[]'::json) FROM (SELECT "__symmetria_aggregate_0"."id" AS "id", round("__symmetria_aggregate_0"."total") AS "rounded"\nFROM "orders" AS "__symmetria_aggregate_0"\nWHERE "users"."id" = "__symmetria_aggregate_0"."customer_id"\nORDER BY round("__symmetria_aggregate_0"."total") DESC, "__symmetria_aggregate_0"."id" ASC\nLIMIT 3) AS "__symmetria_row") AS "orders"\nFROM "users" AS "users"\nORDER BY COALESCE((SELECT SUM("__symmetria_aggregate_0"."total")::numeric AS "sum"\nFROM "orders" AS "__symmetria_aggregate_0"\nWHERE "users"."id" = "__symmetria_aggregate_0"."customer_id"), $1) DESC, "users"."id" ASC\nLIMIT 10`,
+    sql: `SELECT "users"."id" AS "id", (SELECT SUM("orders"."total")::numeric AS "sum"\nFROM "orders"\nWHERE "users"."id" = "orders"."customer_id") AS "spent", (SELECT COALESCE(json_agg("row".*), '[]'::json) FROM (SELECT "orders"."id" AS "id", round("orders"."total") AS "rounded"\nFROM "orders"\nWHERE "users"."id" = "orders"."customer_id"\nORDER BY round("orders"."total") DESC, "orders"."id" ASC\nLIMIT 3) AS "row") AS "orders"\nFROM "users"\nORDER BY COALESCE((SELECT SUM("orders"."total")::numeric AS "sum"\nFROM "orders"\nWHERE "users"."id" = "orders"."customer_id"), $1) DESC, "users"."id" ASC\nLIMIT 10`,
     parameters: ["0"],
   });
 });
@@ -112,7 +112,7 @@ test("reusable shapes, later option calls and prepared queries receive the field
     id: post.id,
     headline: sql<string>`upper(${post.title})`,
   }));
-  const ordered = `SELECT "posts"."id" AS "id", upper("posts"."title") AS "headline"\nFROM "posts" AS "posts"\nORDER BY upper("posts"."title") DESC, "posts"."id" ASC`;
+  const ordered = `SELECT "posts"."id" AS "id", upper("posts"."title") AS "headline"\nFROM "posts"\nORDER BY upper("posts"."title") DESC, "posts"."id" ASC`;
 
   expect(
     database
@@ -144,7 +144,7 @@ test("reusable shapes, later option calls and prepared queries receive the field
       }))
       .toSQL().sql,
   ).toBe(
-    `SELECT (SELECT COALESCE(json_agg("__symmetria_row"), '[]'::json) FROM (SELECT "__symmetria_aggregate_0"."id" AS "id", upper("__symmetria_aggregate_0"."title") AS "headline"\nFROM "posts" AS "__symmetria_aggregate_0"\nWHERE "users"."id" = "__symmetria_aggregate_0"."author_id"\nORDER BY upper("__symmetria_aggregate_0"."title") ASC) AS "__symmetria_row") AS "posts"\nFROM "users" AS "users"`,
+    `SELECT (SELECT COALESCE(json_agg("row".*), '[]'::json) FROM (SELECT "posts"."id" AS "id", upper("posts"."title") AS "headline"\nFROM "posts"\nWHERE "users"."id" = "posts"."author_id"\nORDER BY upper("posts"."title") ASC) AS "row") AS "posts"\nFROM "users"`,
   );
 
   const busy = prepare({ minimum: int }, (parameters) =>
@@ -162,7 +162,7 @@ test("reusable shapes, later option calls and prepared queries receive the field
     ),
   );
   expect(busy.toSQL({ minimum: 2 })).toEqual({
-    sql: `SELECT "posts"."author_id" AS "authorId", COUNT(*) AS "posts"\nFROM "posts" AS "posts"\nGROUP BY "posts"."author_id"\nHAVING COUNT(*) >= $1\nORDER BY COUNT(*) DESC, "posts"."author_id" ASC`,
+    sql: `SELECT "posts"."author_id" AS "authorId", COUNT(*) AS "posts"\nFROM "posts"\nGROUP BY "posts"."author_id"\nHAVING COUNT(*) >= $1\nORDER BY COUNT(*) DESC, "posts"."author_id" ASC`,
     parameters: [2],
   });
 });

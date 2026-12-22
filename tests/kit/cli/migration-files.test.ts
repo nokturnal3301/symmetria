@@ -386,9 +386,11 @@ export default defineMigrationConfig({ schema: schema({ records: { id: int.auto,
       return { stdout, stderr, exitCode };
     };
 
+    // Without a terminal too, generate says where the migration is.
     expect(await run("generate", "initial")).toMatchObject({
       exitCode: 0,
-      stdout: "Generated 000001_initial\n",
+      stdout:
+        "Generated 000001_initial\n  generated/000001_initial/up.sql\n  generated/000001_initial/down.sql\n  generated/meta/snapshot.json\n  generated/meta/migration.json\n",
     });
     expect(await run("generate", "unchanged")).toMatchObject({
       exitCode: 0,

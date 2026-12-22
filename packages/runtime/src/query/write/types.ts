@@ -4,7 +4,7 @@
  */
 import type { DeferredError } from "../codecs/deferred";
 import type {
-  Predicate,
+  Condition,
   PredicateDescription,
   SelectedColumn,
 } from "../expressions";
@@ -68,17 +68,25 @@ type WritableColumnNames<Insert> = {
 type ColumnNames<Row extends Record<string, unknown>> = keyof Columns<Row> &
   string;
 /**
- * The options form of `.where()`: a callback, predicates, or an object of
- * equalities (`{ id: 1 }`), which must name at least one column.
+ * The options form of `.where()`: a callback, conditions, or an object of
+ * equalities (`{ id: 1 }`), which must name at least one column. A boolean
+ * column is a condition by itself (`where: ({ archived }) => archived`).
  */
 export type WriteOptions<WhereScope> = {
+  /**
+   * The rows to write: a callback, a list of conditions or an object of
+   * equalities. A filter that names no row to spare is refused.
+   *
+   * @example
+   * db.posts.delete({ where: { state: "draft", editorId: null } }); // => "posts"."editor_id" IS NULL)
+   */
   readonly where?:
-    | Predicate
+    | Condition
     | PredicateList
     | EqualityFilter<WhereScope>
     | ((
         scope: WhereScope,
-      ) => Predicate | PredicateList | EqualityFilter<WhereScope>)
+      ) => Condition | PredicateList | EqualityFilter<WhereScope>)
     | undefined;
 };
 /** `upsert()`: the conflict key and, optionally, the columns an existing row takes. */
@@ -94,7 +102,12 @@ export type UpsertOptions<
    * key, or the key's name (`by.<name>`).
    */
   readonly by: KeyColumns | KeyNames | readonly [KeyColumns, ...KeyColumns[]];
-  /** Columns to overwrite on conflict; by default every column the rows carry except the key. */
+  /**
+   * Columns to overwrite on conflict; by default every column the rows carry except the key.
+   *
+   * @example
+   * db.users.upsert([{ email: "ada@x.io", name: "Ada", active: true }], { by: "email", update: ["active"] });
+   */
   readonly update?: readonly WritableColumnNames<Insert>[] | undefined;
 };
 
@@ -144,9 +157,14 @@ export type NestedInsertQuery<
   Single extends boolean,
   Selection extends Projection | undefined = undefined,
 > = {
+  /**
+   * What the insert resolves to in place of `{ affectedRows }`: the inserted
+   * row, some of its columns, or the fields a callback selects.
+   */
   readonly returning: {
     /** The whole inserted row. */
     (): NestedInsertQuery<Row, TableName, Single, Columns<Row>>;
+    /** The named columns of the inserted row. Not `returning({ id: true })`. */
     <const Names extends readonly [ColumnNames<Row>, ...ColumnNames<Row>[]]>(
       ...columns: Names
     ): NestedInsertQuery<
@@ -155,6 +173,9 @@ export type NestedInsertQuery<
       Single,
       Pick<Columns<Row>, Names[number]>
     >;
+    /**
+     * The fields a callback returns from the inserted row, or a reusable shape.
+     */
     <const NextSelection extends Projection>(
       selector:
         | ((row: Columns<Row>, tools: ReturningTools) => NextSelection)
@@ -163,7 +184,7 @@ export type NestedInsertQuery<
   };
   readonly execute: () => Promise<MutationResult<Selection, Single>>;
 } & Awaitable<MutationResult<Selection, Single>>;
-type Mutation<
+export type Mutation<
   Row extends Record<string, unknown>,
   Insert extends Record<string, unknown>,
   TableName extends string,
@@ -177,13 +198,27 @@ type Mutation<
   /** The columns of the primary key and the unique keys, which onConflict() takes. */
   KeyColumns extends string = keyof Row & string,
 > = Preparable<MutationResult<Selection, Single, Optional>, "mutation"> & {
+  /**
+   * The write compiled once, to run many times. For values that change
+   * between runs use the `prepare()` function, which takes parameters.
+   */
   readonly prepare: () => PreparedQuery<
     MutationResult<Selection, Single, Optional>,
     Record<never, never>,
     "mutation"
   >;
+  /**
+   * What the write resolves to in place of `{ affectedRows }`: the written
+   * rows, some of their columns, or the fields a callback selects.
+   */
   readonly returning: {
-    /** The whole written row. */
+    /**
+     * The whole written row: one object for `insert(object)`, an array for
+     * `insert(array)`, `update()` and `delete()`.
+     *
+     * @example
+     * const removed = await db.posts.delete({ where: { state: "draft" } }).returning();
+     */
     (): Mutation<
       Row,
       Insert,
@@ -196,7 +231,12 @@ type Mutation<
       KeyNames,
       KeyColumns
     >;
-    /** The named columns. */
+    /**
+     * The named columns of each written row. Not `returning({ id: true })`.
+     *
+     * @example
+     * const { id } = await db.users.insert({ email: "ada@x.io", name: "Ada" }).returning("id");
+     */
     <const Names extends readonly [ColumnNames<Row>, ...ColumnNames<Row>[]]>(
       ...columns: Names
     ): Mutation<
@@ -211,6 +251,15 @@ type Mutation<
       KeyNames,
       KeyColumns
     >;
+    /**
+     * The fields a callback returns from each written row, or a reusable
+     * shape of the table. Relations and aggregates are not available here.
+     *
+     * @example
+     * const changed = await db.posts
+     *   .update({ state: "published" }, { where: { state: "draft" } })
+     *   .returning(({ id, title }) => ({ id, title }));
+     */
     <const NextSelection extends Projection>(
       selector:
         | ((row: Columns<Row>, tools: ReturningTools) => NextSelection)
@@ -228,13 +277,34 @@ type Mutation<
       KeyColumns
     >;
   };
+  /**
+   * The statement and its parameters, without running it.
+   *
+   * @example
+   * const { sql, parameters } = db.posts.byId(1).delete().toSQL();
+   */
   readonly toSQL: () => CompiledQuery;
+  /** Runs the write; `await` does the same. */
   readonly execute: () => Promise<MutationResult<Selection, Single, Optional>>;
 } & Awaitable<MutationResult<Selection, Single, Optional>> &
   (Kind extends "insert"
     ? {
-        /** The conflict target: its columns, or the name of a unique key (`by.<name>`). */
+        /**
+         * What to do when the row's key already exists (`ON CONFLICT`): name the
+         * key's columns, or a unique key by its name, then call `doNothing()` or
+         * `doUpdate()`.
+         *
+         * @example
+         * db.users
+         *   .insert({ email: "ada@x.io", name: "Ada" })
+         *   .onConflict("email")
+         *   .doNothing(); // => ON CONFLICT ("email") DO NOTHING
+         */
         readonly onConflict: (...target: KeyColumns[] | [KeyNames]) => {
+          /**
+           * Leaves the existing row as it is. With `returning()`, a single insert
+           * that was skipped resolves to `null`.
+           */
           readonly doNothing: () => Mutation<
             Row,
             Insert,
@@ -244,6 +314,10 @@ type Mutation<
             Single,
             true
           >;
+          /**
+           * Updates the existing row: column names, values, or a callback
+           * `(row, excluded)`, where `excluded` is the row that was not inserted.
+           */
           readonly doUpdate: {
             /** Update only when `where` holds for the conflicting row; otherwise nothing is written and a single `returning()` is `null`. */
             (
@@ -257,9 +331,18 @@ type Mutation<
                 readonly where: (
                   row: Columns<Row>,
                   excluded: Columns<Row>,
-                ) => Predicate | PredicateList;
+                ) => Condition | PredicateList;
               },
             ): Mutation<Row, Insert, TableName, Kind, Selection, Single, true>;
+            /**
+             * The named columns take their values from the row that was not inserted.
+             *
+             * @example
+             * db.users
+             *   .insert({ email: "ada@x.io", name: "Ada" })
+             *   .onConflict("email")
+             *   .doUpdate("name"); // => DO UPDATE SET "name" = "excluded"."name"
+             */
             (
               first: WritableColumnNames<Insert>,
               ...columns: WritableColumnNames<Insert>[]
@@ -272,6 +355,16 @@ type Mutation<
               Single,
               Optional
             >;
+            /**
+             * Values for the existing row, or a callback `(row, excluded)` that
+             * computes them; `excluded` is the row that was not inserted.
+             *
+             * @example
+             * db.users
+             *   .insert({ email: "ada@x.io", name: "Ada" })
+             *   .onConflict("email")
+             *   .doUpdate((row, excluded) => ({ name: excluded.name, active: row.active }));
+             */
             (
               values:
                 | UpdateValues<Insert>
@@ -297,9 +390,12 @@ type Mutation<
          * correlated subquery. A filter that holds for every row (an empty
          * list, `and()`, `notIn([])`) is refused like a missing one; call
          * `all()` to write every row.
+         *
+         * @example
+         * db.posts.delete().where(({ author }) => author.name.is("Ada"));
          */
         readonly where: (
-          predicate: (scope: WhereScope) => Predicate | PredicateList,
+          predicate: (scope: WhereScope) => Condition | PredicateList,
         ) => Mutation<
           Row,
           Insert,
@@ -312,7 +408,12 @@ type Mutation<
           KeyNames,
           KeyColumns
         >;
-        /** Confirms a whole-table UPDATE or DELETE; without where() or all() the statement is refused. */
+        /**
+         * Confirms a whole-table UPDATE or DELETE; without where() or all() the statement is refused.
+         *
+         * @example
+         * db.posts.update({ state: "draft" }).all(); // => SET "state" = $1
+         */
         readonly all: () => Mutation<
           Row,
           Insert,
@@ -338,7 +439,20 @@ export type TableMutations<
   /** The columns of the primary key and the unique keys: what a conflict target names. */
   KeyColumns extends string = keyof Row & string,
 > = {
+  /**
+   * Inserts one row (an object) or several (an array); `returning()` and
+   * `onConflict()` follow it.
+   */
   readonly insert: {
+    /**
+     * Inserts one row (an object) or several (an array). Awaited, it is
+     * `{ affectedRows }`; with `returning()`, the row, or an array of rows for
+     * an array. Not `create({ data })`, not `insert(table).values()`.
+     *
+     * @example
+     * const ada = await db.users.insert({ email: "ada@x.io", name: "Ada" }).returning("id");
+     * await db.tags.insert([{ label: "sql" }, { label: "bun" }]);
+     */
     (
       values: readonly FlatInsert<Insert, RelationNames>[],
     ): Mutation<
@@ -370,6 +484,16 @@ export type TableMutations<
   };
   /** Insert, or overwrite the row that has the same key: `upsert(row, { by: "sku" })`. */
   readonly upsert: {
+    /**
+     * Inserts the row, or updates the row that already has its key
+     * (`ON CONFLICT … DO UPDATE`). `by` is the primary key or a unique key.
+     * Not `upsert({ where, create, update })`.
+     *
+     * @example
+     * db.users.upsert({ email: "ada@x.io", name: "Ada" }, {
+     *   by: "email",
+     * }); // => ON CONFLICT ("email") DO UPDATE SET "name" = "excluded"."name"
+     */
     (
       values: readonly FlatInsert<Insert, RelationNames>[],
       options: UpsertOptions<Row, Insert, KeyNames, KeyColumns>,
@@ -379,6 +503,18 @@ export type TableMutations<
       options: UpsertOptions<Row, Insert, KeyNames, KeyColumns>,
     ): Mutation<Row, Insert, TableName, "insert", undefined, true>;
   };
+  /**
+   * Updates the rows a filter selects: the `where` option, a chained
+   * `.where()`, or a lookup such as `byId()`. Without a filter it is refused;
+   * `.all()` updates every row. A callback computes from the row itself.
+   * Not `update({ where, data })`, not `{ increment: 1 }`.
+   *
+   * @example
+   * db.posts.update({ state: "published" }, {
+   *   where: ({ views }) => views.above(0),
+   * }); // => SET "state" = $1 WHERE "posts"."views" > $2
+   * db.posts.byId(1).update(({ views }) => ({ views: views.plus(1) }));
+   */
   readonly update: (
     values:
       | UpdateValues<Insert>
@@ -394,6 +530,14 @@ export type TableMutations<
     false,
     WhereScope
   >;
+  /**
+   * Deletes the rows a filter selects, by the rules of `update()`. Awaited,
+   * it is `{ affectedRows }`; with `returning()`, the deleted rows.
+   *
+   * @example
+   * db.posts.delete({ where: { id: 1 } }); // => WHERE "posts"."id" = $1
+   * db.posts.byId(1).delete();
+   */
   readonly delete: (
     options?: WriteOptions<WhereScope>,
   ) => Mutation<

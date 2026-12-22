@@ -1,6 +1,6 @@
 /**
  * Dispatches a parsed command line to the command implementation in ./schema, ./database,
- * ./files, ./graph, ./init, ./pull or ./profile.
+ * ./files, ./graph, ./init, ./agents, ./pull or ./profile.
  */
 import { loadProject, missingDirectoryNote, type CliContext } from "../context";
 import type { Command } from "../options";
@@ -17,6 +17,7 @@ import {
 import { discard, recover, squash } from "./files";
 import { graph } from "./graph";
 import { advise } from "./advise";
+import { agents } from "./agents";
 import { init } from "./init";
 import { profile } from "./profile";
 import { pull } from "./pull";
@@ -57,7 +58,7 @@ const REPORTS_NOTHING: readonly Command[] = [
   "recover",
 ];
 
-/** Runs one command; every command except `profile`, `init` and `pull` works on the loaded project. */
+/** Runs one command; every command except `profile`, `init`, `agents` and `pull` works on the loaded project. */
 export const runCommand = async (
   command: Command,
   name: string | undefined,
@@ -68,6 +69,8 @@ export const runCommand = async (
       return profile(base);
     case "init":
       return init(base, name);
+    case "agents":
+      return agents(base, name);
     case "pull":
       return pull(base, name);
     default:

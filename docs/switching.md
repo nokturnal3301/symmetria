@@ -1,5 +1,8 @@
 # Switching from Prisma or Drizzle
 
+This guide moves a PostgreSQL application from Prisma or Drizzle to Symmetria
+one query at a time.
+
 Start with one read against the **same PostgreSQL database**. Your current
 migration tool can continue deploying while you compare results.
 
@@ -19,14 +22,15 @@ rather than a starter schema.
 ```sh
 npm install symmetria pg
 npm install -D symmetria-kit
-npx --package symmetria-kit symmetria pull src/database/schema.ts
+npx --package symmetria-kit symmetria pull
 npx --package symmetria-kit symmetria init
 npx --package symmetria-kit symmetria inspect
 ```
 
-Review the names and warnings in `src/database/schema.ts`. The examples below
-use a `users` table with `id`, `name` and `email`. If your keys differ, use the
-keys in that module. SQL names can stay unchanged via `.named("User")`.
+`pull` writes `src/database/schema.ts`. Review the names and warnings in it. The
+examples below use a `users` table with `id`, `name` and `email`. If your keys
+differ, use the keys in that module. SQL names can stay unchanged via
+`.named("User")`.
 
 The examples below use `db`, the connection exported by the generated
 `src/database/index.ts`. Compare the two implementations with the same input

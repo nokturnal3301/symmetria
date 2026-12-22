@@ -1,7 +1,7 @@
 /**
  * Compilation state: identifier quoting, alias bindings, parameter collection and expression caching.
  */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../hash";
 import type {
   CommonTableExpression,
   MutationPlan,
@@ -15,6 +15,7 @@ import type {
   ValueNode,
 } from "../expressions";
 import type { PostgresRenderer, RenderContext } from "./postgres/types";
+import { aliasNaming, type ReadableNames, type SourceNames } from "./aliases";
 
 export type Bindings = Readonly<Record<string, TableBinding>>;
 type ExpressionCache = {
@@ -28,10 +29,64 @@ export type ScopeSlot = {
   readonly description: ScopePredicate;
   readonly bindings: Bindings;
   readonly aliases: ReadonlyMap<TableBinding, string>;
+  /**
+   * The statement's readable names and which of them the filter's sources
+   * were given (`asked` before and after it): rendered again, the filter's
+   * sources take the same names, whatever objects they are then.
+   */
+  readonly names: ReadableNames | undefined;
+  readonly from: number;
+  readonly to: number;
   /** Its parameters are `parameters[start..end)`. */
   readonly start: number;
   readonly end: number;
   readonly sql: string;
+};
+
+/**
+ * A page that LIMIT and OFFSET cut in a subquery before the rest of its
+ * SELECT reads it. The subquery hands on the columns the rest reads (see
+ * `carriedColumns` in `select.ts`), and what the rest reads is recorded as
+ * it is rendered: `read`, the columns of `binding` written while the page
+ * itself was not being rendered (`inside`), and `written`, the sql``
+ * templates rendered then, which can name a column no one wrote.
+ */
+export type PageCut = {
+  readonly binding: TableBinding;
+  inside: boolean;
+  readonly read: TableBinding["table"]["columns"][number][];
+  written: Extract<ValueNode, { kind: "raw" }>[] | undefined;
+};
+
+/** Records a column as written, for the page of its source that is being cut. */
+export const readOutsidePage = (
+  cuts: readonly PageCut[],
+  binding: TableBinding,
+  column: TableBinding["table"]["columns"][number],
+): void => {
+  for (let position = cuts.length - 1; position >= 0; position--) {
+    const cut = cuts[position]!;
+
+    if (cut.binding === binding) {
+      if (!cut.inside) {
+        cut.read.push(column);
+      }
+
+      return;
+    }
+  }
+};
+
+/** Records a rendered sql`` template, for every page it is rendered outside of. */
+export const writtenOutsidePage = (
+  cuts: readonly PageCut[],
+  template: Extract<ValueNode, { kind: "raw" }>,
+): void => {
+  for (const cut of cuts) {
+    if (!cut.inside) {
+      (cut.written ??= []).push(template);
+    }
+  }
 };
 
 /** Everything one compilation shares between its render functions. */
@@ -59,6 +114,25 @@ export type Compilation = {
   readonly references: Map<object, string>;
   // Temporary alias overrides for nested source occurrences.
   readonly aliasNames: Map<TableBinding, string>;
+  /**
+   * Names as earlier versions wrote them: `"__symmetria_path_0"` for a
+   * relation path, `"__symmetria_row"` for nested rows and `FROM "t" AS "t"`.
+   * A page cursor's shape keeps them, so cursors those versions issued stay
+   * valid, and so does a statement whose readable names failed their check.
+   */
+  reservedAliases: boolean;
+  /** The readable names of the statement, when it has sources to give them to. */
+  readable: SourceNames | undefined;
+  /**
+   * The statement holds a sql`` template, anywhere: a field, a filter, a
+   * `$scope()` filter as it answers now, a computed field. Hand-written SQL
+   * may name any source or column in its scope, so such a statement keeps
+   * its JOINs where they were written and its relation aggregates per row
+   * (see "Hand-written SQL" in plan/joined-rows.ts).
+   */
+  handwritten: boolean;
+  /** The pages taken first whose SELECT is being rendered, the innermost last. */
+  cuts: PageCut[] | undefined;
   expressionCaches: Map<Bindings, ExpressionCache> | undefined;
   /** The distance whose nearest-neighbour scan this SELECT widens. */
   nearestOrders?: Map<Bindings, ValueNode>;
@@ -97,6 +171,10 @@ export const createCompilation = (
   visiting: new Set(),
   references: new Map(),
   aliasNames: new Map(),
+  reservedAliases: shapeOnly || aliasNaming.reserved,
+  readable: undefined,
+  handwritten: false,
+  cuts: undefined,
   expressionCaches: undefined,
   aggregateReferences: undefined,
   selectSql,
@@ -190,7 +268,7 @@ export const keyAlias = (key: string): string => {
       prefix += character;
     }
 
-    alias = `${prefix}_${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+    alias = `${prefix}_${sha256Hex(key).slice(0, 16)}`;
 
     if (keyAliases.size < 4096) {
       keyAliases.set(key, alias);
@@ -200,11 +278,20 @@ export const keyAlias = (key: string): string => {
   return alias;
 };
 
-export const aliasSql = (
+/** The alias a source is rendered under, unquoted. */
+export const aliasOf = (
   compilation: Compilation,
   binding: TableBinding,
 ): string =>
-  quoteIdentifier(compilation.aliasNames.get(binding) ?? binding.alias);
+  compilation.aliasNames.get(binding) ??
+  (compilation.readable !== undefined && binding.readable !== undefined
+    ? compilation.readable.outside(binding)
+    : binding.alias);
+
+export const aliasSql = (
+  compilation: Compilation,
+  binding: TableBinding,
+): string => quoteIdentifier(aliasOf(compilation, binding));
 
 export const parameter = (compilation: Compilation, value: unknown): string => {
   compilation.parameters.push(value);

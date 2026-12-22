@@ -153,20 +153,17 @@ const model = schema({ users, posts, tags, postTags, handles, wallets });
     .insert({ tenant: "team", handle: "ada", active: 1 })
     // @ts-expect-error an index name is the whole target, not one of its columns
     .onConflict("identity", "tenant");
-  model.handles.upsert(
-    { tenant: "team", handle: "ada", active: 1 },
-    // @ts-expect-error not a key of the table
-    { by: "nope" },
-  );
+  // One line each: TypeScript 5 and 6 report a wrong upsert key on the call,
+  // TypeScript 7 on the key.
+  const ada = { tenant: "team", handle: "ada", active: 1 };
+  // @ts-expect-error not a key of the table
+  model.handles.upsert(ada, { by: "nope" });
   model.handles.upsert(
     { tenant: "team", handle: "ada", active: 1 },
     { by: ["tenant", "handle"] },
   );
-  model.handles.upsert(
-    { tenant: "team", handle: "ada", active: 1 },
-    // @ts-expect-error a column that is part of no key
-    { by: "active" },
-  );
+  // @ts-expect-error a column that is part of no key
+  model.handles.upsert(ada, { by: "active" });
   model.handles
     .insert({ tenant: "team", handle: "ada", active: 1 })
     // @ts-expect-error a column that is part of no key

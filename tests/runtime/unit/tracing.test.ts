@@ -102,7 +102,7 @@ test("every statement is a client span named after its operation and table", asy
         "db.query.summary": "SELECT users",
         "db.collection.name": "users",
         "db.query.text":
-          'SELECT "users"."name" AS "name"\nFROM "users" AS "users"\nWHERE "users"."name" = $1',
+          'SELECT "users"."name" AS "name"\nFROM "users"\nWHERE "users"."name" = $1',
         "db.response.returned_rows": 1,
       },
       status: SpanStatusCode.UNSET,

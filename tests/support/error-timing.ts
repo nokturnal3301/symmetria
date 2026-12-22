@@ -18,7 +18,11 @@ import {
   jsonb,
   customType,
   prepare,
+  defaultValue,
+  SymmetriaError,
 } from "../../packages/runtime/src";
+// Until the package's index exports it.
+import { ValueError } from "../../packages/runtime/src/errors";
 import { testDatabase } from "./postgres";
 
 /** A Standard Schema accepting `{ theme: string }`. */
@@ -138,6 +142,170 @@ export const errorTimingTests = (): void => {
             .doUpdate("name"),
         ),
       ).toMatchObject({ code: "SYMMETRIA_DUPLICATE_CONFLICT_KEY" });
+      expect(await database.items.count()).toBe(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a value error is a class that names the table, the column and the problem", async () => {
+    const { database, close } = await fixture();
+
+    try {
+      const cases: [
+        values: Record<string, unknown>,
+        column: string | undefined,
+        problem: string,
+        message: string,
+      ][] = [
+        [
+          { name: null },
+          "name",
+          "null",
+          'symmetria: "items.name" cannot be null',
+        ],
+        [
+          {},
+          "name",
+          "missing",
+          'symmetria: missing required column "items.name"',
+        ],
+        [
+          { name: defaultValue },
+          "name",
+          "default",
+          'symmetria: "items.name" has no default',
+        ],
+        [
+          { id: 5, name: "x" },
+          "id",
+          "generated",
+          'symmetria: "items.id" is generated always; use defaultValue',
+        ],
+        [
+          { name: { first: "x" } },
+          "name",
+          "invalid",
+          'symmetria: "items.name" is text and takes a string, received an object',
+        ],
+        // What a codec says about the value, then the column it was for.
+        [
+          { name: "x", count: 1.5 },
+          "count",
+          "invalid",
+          'symmetria: integer values are integers from -2147483648 to 2147483647, received 1.5 (column "items.count")',
+        ],
+        [
+          { name: "x", small: 70_000 },
+          "small",
+          "invalid",
+          'symmetria: smallint values are integers from -32768 to 32767, received 70000 (column "items.small")',
+        ],
+        [
+          { name: "x", big: 2 ** 60 },
+          "big",
+          "invalid",
+          'symmetria: bigint columns accept bigint values or safe integers (column "items.big")',
+        ],
+        [
+          { name: "x", at: new Date("not a date") },
+          "at",
+          "invalid",
+          'symmetria: timestamptz values must be valid Dates, received Invalid Date (column "items.at")',
+        ],
+        [
+          { name: "x", tags: ["a", null] },
+          "tags",
+          "invalid",
+          'symmetria: text[] columns cannot store NULL elements (column "items.tags")',
+        ],
+        [
+          { name: "x", settings: { theme: 1 } },
+          "settings",
+          "invalid",
+          'symmetria: invalid jsonb value: theme must be a string (column "items.settings")',
+        ],
+      ];
+
+      for (const [values, column, problem, message] of cases) {
+        const insert = database.items.insert(values as never);
+        const caught = await rejection(insert);
+
+        expect(caught).toBeInstanceOf(ValueError);
+        expect(caught).toBeInstanceOf(SymmetriaError);
+        expect(caught).toMatchObject({
+          name: "ValueError",
+          code: "SYMMETRIA_INVALID_VALUE",
+          table: "items",
+          column,
+          problem,
+          message,
+        });
+        // toSQL() throws the same error; an update rejects with it too.
+        expect(() => insert.toSQL()).toThrow(message);
+      }
+
+      expect(
+        await rejection(
+          database.items.update({ count: 2.5 }).where((item) => item.id.is(1)),
+        ),
+      ).toMatchObject({
+        name: "ValueError",
+        table: "items",
+        column: "count",
+        problem: "invalid",
+      });
+      // An update that sets nothing belongs to its table, and to no column.
+      expect(
+        await rejection(
+          database.items.update({}).where((item) => item.id.is(1)),
+        ),
+      ).toMatchObject({
+        name: "ValueError",
+        code: "SYMMETRIA_INVALID_VALUE",
+        table: "items",
+        column: undefined,
+        problem: "empty",
+        message: "symmetria: update() requires at least one value",
+      });
+      // A row nested in another names its own table.
+      expect(
+        await rejection(
+          database.items.insert({
+            name: "with parts",
+            parts: { create: [{ size: 1 }, { size: 2.5 }] },
+          } as never),
+        ),
+      ).toMatchObject({
+        name: "ValueError",
+        table: "parts",
+        column: "size",
+        problem: "invalid",
+        message:
+          'symmetria: integer values are integers from -2147483648 to 2147483647, received 2.5 (column "parts.size")',
+      });
+      // A filter's value is refused as a value, by the same class.
+      expect(
+        await rejection(database.items({ where: { count: 1.5 } })),
+      ).toMatchObject({
+        name: "ValueError",
+        code: "SYMMETRIA_INVALID_VALUE",
+        problem: "invalid",
+      });
+      // An error a customType() throws is the application's own: it is not
+      // wrapped, so its class and message stay what the application made.
+      const own = await rejection(
+        database.items.insert({ name: "x", price: -1 }),
+      );
+
+      expect(own).not.toBeInstanceOf(ValueError);
+      expect((own as Error).message).toBe("cents must not be negative");
+      // The stack of a value error leads to the call that gave the value.
+      const here = await (async function givesTheValue() {
+        return await rejection(database.items.insert({ name: null as never }));
+      })();
+
+      expect((here as Error).stack).toContain("givesTheValue");
       expect(await database.items.count()).toBe(1);
     } finally {
       await close();

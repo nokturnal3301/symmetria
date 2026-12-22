@@ -13,6 +13,15 @@ import {
   varchar,
   numeric,
   oneOf,
+  bigint,
+  smallint,
+  real,
+  doublePrecision,
+  maybe,
+  many,
+  self,
+  sql,
+  sqlState,
 } from "../../../packages/runtime/src";
 import { fullText } from "../../../packages/runtime/src/entries/search";
 import {
@@ -25,6 +34,7 @@ import {
   discardMigration,
   generateMigration,
   migrator,
+  squashMigrations,
   verifyMigrations,
   MigrationExecutionError,
   type MigratorOptions,
@@ -408,6 +418,224 @@ describe.skipIf(!url)("migration engine on PostgreSQL", () => {
           schemaName: namespace,
           ignoreTables: ["_symmetria_migrations"],
         }),
+      ).toEqual([]);
+    }));
+
+  test("columns widened in one statement keep their rows, defaults, identity, indexes and keys", () =>
+    sandbox(async ({ directory, driver, namespace, rows, runner }) => {
+      const project = (wide: boolean) => {
+        const users = table({
+          id: int.auto,
+          email: text.unique,
+          assigned: many,
+        });
+        const labels = table({
+          id: int.auto,
+          code: (wide ? text : varchar(7)).default("#888888").unique,
+          tasks: many,
+        });
+        const tasks = table({
+          id: wide ? bigint.auto : int.auto,
+          title: text,
+          priority: wide ? bigint.default(0n) : int.default(0),
+          rank: wide ? int : smallint,
+          ratio: (wide ? doublePrecision : real).default(0.5),
+          estimate: (wide ? numeric(10, 2) : numeric(6, 2)).nullable,
+          assignee: maybe(users.assigned).setNull,
+          parent: maybe(self.subtasks),
+          subtasks: many,
+          labels: many(labels.tasks),
+        })
+          .indexes((task) => ({
+            board: index(task.rank, task.priority.descending),
+            urgent: index(sql<number>`(${task.priority} + 1)`).where(
+              task.priority.above(wide ? 1n : (1 as never)),
+            ),
+          }))
+          .checks((task) => ({
+            rank: task.rank.above(0),
+            priority: task.priority.atLeast(wide ? 0n : (0 as never)),
+          }));
+
+        return schema({ users, labels, tasks }).$snapshot();
+      };
+      const drift = (wide: boolean) =>
+        detectDrift({
+          execute: driver.execute,
+          snapshot: project(wide),
+          schemaName: namespace,
+          ignoreTables: ["_symmetria_migrations"],
+        });
+      // Every row as text, and every index, key and check with whether it is valid.
+      const state = async () => ({
+        tasks: await rows(
+          "SELECT id::text, title, priority::text, rank::text, ratio::real::text AS ratio, estimate::text, assignee_id::text, parent_id::text FROM tasks ORDER BY id",
+        ),
+        labels: await rows("SELECT id::text, code FROM labels ORDER BY id"),
+        links: await rows(
+          "SELECT tasks_id::text, labels_id::text FROM tasks_labels ORDER BY tasks_id, labels_id",
+        ),
+        indexes: await rows(
+          "SELECT c.relname AS name, i.indisvalid AS valid, i.indisunique AS is_unique, i.indisprimary AS is_primary FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname NOT LIKE '%symmetria%' ORDER BY 1",
+          [namespace],
+        ),
+        constraints: await rows(
+          "SELECT r.relname AS relation, c.conname AS name, c.contype::text AS kind, c.convalidated AS valid FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE n.nspname = $1 AND r.relname NOT LIKE '%symmetria%' ORDER BY 1, 2",
+          [namespace],
+        ),
+      });
+      const types = () =>
+        rows(
+          "SELECT c.relname || '.' || a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND a.attnum > 0 AND (c.relname, a.attname) IN (('tasks', 'id'), ('tasks', 'priority'), ('tasks', 'rank'), ('tasks', 'ratio'), ('tasks', 'estimate'), ('tasks', 'parent_id'), ('tasks_labels', 'tasks_id'), ('labels', 'code')) ORDER BY 1",
+          [namespace],
+        );
+      const refused = async (statement: string, state: string) => {
+        let code: string | undefined;
+
+        try {
+          await rows(statement);
+        } catch (error) {
+          code = sqlState(error);
+        }
+
+        expect([statement, code]).toEqual([statement, state]);
+      };
+
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: project(false),
+      });
+      await runner().migrate();
+      await rows(
+        "INSERT INTO users (email) VALUES ('a@example.com'), ('b@example.com')",
+      );
+      await rows("INSERT INTO labels (code) VALUES ('#111111'), ('#222222')");
+      await rows(
+        "INSERT INTO tasks (title, priority, rank, ratio, estimate, assignee_id, parent_id) VALUES ('first', 5, 1, 0.25, 12.5, 1, NULL), ('second', 2147483646, 32767, 0.1, 9999.99, 2, 1), ('third', DEFAULT, 3, DEFAULT, NULL, NULL, 2)",
+      );
+      await rows(
+        "INSERT INTO tasks_labels (tasks_id, labels_id) VALUES (1, 1), (2, 1), (2, 2)",
+      );
+
+      const before = await state();
+      const widen = (await generateMigration({
+        directory,
+        name: "widen",
+        snapshot: project(true),
+      }))!;
+
+      // One statement per table for the columns that only get wider. The
+      // keys, the foreign keys, the plain index and the defaults are not
+      // named anywhere in the migration: PostgreSQL carries them through.
+      for (const statement of [
+        'ALTER TABLE "labels" ALTER COLUMN "code" TYPE text;',
+        'ALTER TABLE "tasks" ALTER COLUMN "id" TYPE bigint, ALTER COLUMN "priority" TYPE bigint, ALTER COLUMN "rank" TYPE integer, ALTER COLUMN "estimate" TYPE numeric(10,2), ALTER COLUMN "parent_id" TYPE bigint;',
+        'ALTER TABLE "tasks_labels" ALTER COLUMN "tasks_id" TYPE bigint;',
+      ]) {
+        expect(widen.up).toContain(statement);
+      }
+
+      expect(widen.up).not.toMatch(
+        /_pkey|_fkey|_key|tasks_board_idx|"(?:priority|code)" (?:DROP|SET) DEFAULT/,
+      );
+      expect(await runner().migrate()).toEqual([widen.id]);
+
+      // Nothing was lost on the way: the same rows, and every index, key
+      // and check still there and valid, as the schema declares them.
+      expect(await state()).toEqual(before);
+      expect(await drift(true)).toEqual([]);
+      expect(await types()).toEqual([
+        { name: "labels.code", type: "text" },
+        { name: "tasks.estimate", type: "numeric(10,2)" },
+        { name: "tasks.id", type: "bigint" },
+        { name: "tasks.parent_id", type: "bigint" },
+        { name: "tasks.priority", type: "bigint" },
+        { name: "tasks.rank", type: "integer" },
+        { name: "tasks.ratio", type: "double precision" },
+        { name: "tasks_labels.tasks_id", type: "bigint" },
+      ]);
+      // The identity goes on where it was, now counting in bigint, and the
+      // defaults are the ones the columns had.
+      expect(
+        await rows(
+          "INSERT INTO tasks (title, rank) VALUES ('fourth', 4) RETURNING id::text, priority::text, ratio::text",
+        ),
+      ).toEqual([{ id: "4", priority: "0", ratio: "0.5" }]);
+      expect(
+        await rows(
+          "SELECT format_type(s.seqtypid, NULL) AS type, s.seqmax::text AS max FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'tasks_id_seq'",
+          [namespace],
+        ),
+      ).toEqual([{ type: "bigint", max: "9223372036854775807" }]);
+      expect(
+        await rows("INSERT INTO labels DEFAULT VALUES RETURNING code"),
+      ).toEqual([{ code: "#888888" }]);
+      // The room is there.
+      await rows(
+        "UPDATE tasks SET priority = 9000000000, rank = 40000, estimate = 12345678.25 WHERE id = 4",
+      );
+      await rows(
+        "INSERT INTO labels (code) VALUES ('a code longer than seven characters')",
+      );
+      // And the keys still refuse what they refused.
+      await refused("INSERT INTO labels (code) VALUES ('#111111')", "23505");
+      await refused(
+        "INSERT INTO tasks (id, title, rank) OVERRIDING SYSTEM VALUE VALUES (1, 'again', 1)",
+        "23505",
+      );
+      await refused(
+        "INSERT INTO tasks_labels (tasks_id, labels_id) VALUES (999, 1)",
+        "23503",
+      );
+      await refused(
+        "INSERT INTO tasks (title, rank, parent_id) VALUES ('orphan', 1, 999)",
+        "23503",
+      );
+      await refused(
+        "INSERT INTO tasks (title, rank) VALUES ('unranked', 0)",
+        "23514",
+      );
+      await refused("DELETE FROM tasks WHERE id = 1", "23503");
+      await rows(
+        "INSERT INTO tasks_labels (tasks_id, labels_id) VALUES (4, 2)",
+      );
+      await rows("DELETE FROM tasks WHERE id = 4");
+      expect(
+        await rows("SELECT 1 AS found FROM tasks_labels WHERE tasks_id = 4"),
+      ).toEqual([]);
+
+      // The way back narrows, guarded as before: it refuses the long code
+      // until that row is gone, and then restores the first schema whole.
+      const failure = await runner()
+        .rollback()
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(MigrationExecutionError);
+      expect((failure as MigrationExecutionError).sqlState).toBe("22001");
+      expect(await drift(true)).toEqual([]);
+      await rows("DELETE FROM labels WHERE id > 2");
+      expect(await runner().rollback()).toEqual([widen.id]);
+      expect(await state()).toEqual(before);
+      expect(await drift(false)).toEqual([]);
+      // The identity counts on from where it was: the two refused inserts
+      // above took 5 and 6.
+      expect(
+        await rows(
+          "INSERT INTO tasks (title, rank) VALUES ('fifth', 5) RETURNING id::text, priority::text",
+        ),
+      ).toEqual([{ id: "7", priority: "0" }]);
+
+      // Undoing the first migration drops every table: the keys between
+      // them go first, the key of "tasks" to itself goes with its table.
+      const [initial] = await runner().status();
+
+      expect(await runner().rollback()).toEqual([initial!.id]);
+      expect(
+        await rows(
+          "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename NOT LIKE '%symmetria%'",
+          [namespace],
+        ),
       ).toEqual([]);
     }));
 
@@ -1416,6 +1644,236 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
     30000,
   );
 
+  // A none migration needs a session, which a transaction pooler does not give.
+  test.skipIf(transactionPooling)(
+    "a failed migration says what was rolled back with it and what the run had already committed",
+    () =>
+      sandbox(async ({ directory, rows, runner }) => {
+        await generateMigration({
+          directory,
+          name: "initial",
+          snapshot: schema({ records: { id: int.auto } }).$snapshot(),
+        });
+        await runner().migrate();
+
+        const custom = async (
+          name: string,
+          up: string,
+          down: string,
+          transaction?: "each" | "none",
+        ) => {
+          const migration = (await generateMigration({
+            directory,
+            name,
+            empty: true,
+            ...(transaction ? { transaction } : {}),
+          }))!;
+
+          await writeFile(join(directory, migration.id, "up.sql"), up);
+          await writeFile(join(directory, migration.id, "down.sql"), down);
+
+          return migration.id;
+        };
+        const failure = (run: Promise<unknown>) =>
+          run.then(
+            () => undefined,
+            (error: unknown) => error as MigrationExecutionError,
+          );
+        const statuses = async () =>
+          (await runner().status())
+            .slice(1)
+            .map((entry) => entry.status)
+            .join(" ");
+        const first = await custom(
+          "first",
+          "ALTER TABLE records ADD COLUMN a text;\n",
+          "ALTER TABLE records DROP COLUMN a;\nSELECT 1 / 0;\n",
+        );
+        const second = await custom(
+          "second",
+          "ALTER TABLE records ADD COLUMN b text;\n",
+          "ALTER TABLE records DROP COLUMN b;\n",
+        );
+        const third = await custom(
+          "third",
+          "ALTER TABLE records ADD COLUMN c text;\nSELECT 1 / 0;\n",
+          "SELECT 1 / 0;\n",
+        );
+        const columns = async () =>
+          (
+            await rows(
+              "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'records' ORDER BY ordinal_position",
+            )
+          )
+            .map((row) => (row as { column_name: string }).column_name)
+            .join(" ");
+
+        // One batch, one transaction: the two that ran before the failing
+        // one go back to pending with it.
+        const batch = await failure(runner().migrate());
+
+        expect(batch).toBeInstanceOf(MigrationExecutionError);
+        expect(batch!.message).toBe(
+          `symmetria: migration "${third}" failed (up, statement 2, SQLSTATE 22012): division by zero\nPostgreSQL rolled back the whole transaction, which also held "${first}", "${second}" (migrations of one batch share a transaction): they are pending again, and nothing of "${third}" is applied. The schema and data are as they were before the command.\n\nSQL:\nSELECT 1 / 0`,
+        );
+        expect(batch!.outcome).toEqual({
+          rolledBack: [first, second, third],
+          completed: [],
+        });
+        expect(await statuses()).toBe("pending pending pending");
+        expect(await columns()).toBe("id");
+
+        // A transaction of its own: the batch before it had committed and
+        // stays applied.
+        const meta = join(directory, "meta", "migration.json");
+        const withTransaction = async (transaction: "each" | "none") => {
+          const journal = JSON.parse(await readFile(meta, "utf8"));
+
+          journal.migrations.at(-1).transaction = transaction;
+          await writeFile(meta, `${JSON.stringify(journal, null, 2)}\n`);
+        };
+
+        await withTransaction("each");
+
+        const each = await failure(runner().migrate());
+
+        expect(each!.message).toBe(
+          `symmetria: migration "${third}" failed (up, statement 2, SQLSTATE 22012): division by zero\nPostgreSQL rolled back the transaction of "${third}": nothing of it is applied. Applied earlier in this run, in transactions that had committed, and kept: "${first}", "${second}".\n\nSQL:\nSELECT 1 / 0`,
+        );
+        expect(each!.outcome).toEqual({
+          rolledBack: [third],
+          completed: [first, second],
+        });
+        expect(await statuses()).toBe("applied applied pending");
+        expect(await columns()).toBe("id a b");
+
+        // A rollback of a batch says the same of what it had reverted.
+        const down = await failure(runner().rollback({ steps: 2 }));
+
+        expect(down!.message).toBe(
+          `symmetria: migration "${first}" failed (down, statement 2, SQLSTATE 22012): division by zero\nPostgreSQL rolled back the whole transaction, which also held "${second}" (migrations of one batch share a transaction): it is still applied, and nothing of "${first}" is reverted. The schema and data are as they were before the command.\n\nSQL:\nSELECT 1 / 0`,
+        );
+        expect(down!.outcome).toEqual({
+          rolledBack: [second, first],
+          completed: [],
+        });
+        expect(await statuses()).toBe("applied applied pending");
+        expect(await columns()).toBe("id a b");
+
+        // Without a transaction nothing is rolled back: the statement that
+        // had committed stays, and the journal says the migration is incomplete.
+        await withTransaction("none");
+
+        const none = await failure(runner().migrate());
+
+        expect(none!.message).toBe(
+          `symmetria: migration "${third}" failed (up, statement 2, SQLSTATE 22012): division by zero\nNothing was rolled back: "${third}" runs with transaction: "none", so each of its statements committed as it finished and those before statement 2 stay applied. The journal records the migration as incomplete: inspect the database, then use repair.\n\nSQL:\nSELECT 1 / 0`,
+        );
+        expect(none!.outcome).toBeUndefined();
+        expect(await statuses()).toBe("applied applied incomplete");
+        expect(await columns()).toBe("id a b c");
+        // The journal keeps the failure itself, without the note.
+        expect((await runner().status()).at(-1)!.error).toBe(
+          `symmetria: migration "${third}" failed (up, statement 2, SQLSTATE 22012): division by zero\n\nSQL:\nSELECT 1 / 0`,
+        );
+      }),
+    30000,
+  );
+
+  test(
+    "a first migration that finds its tables there names drift and adopt; a journal that does not match the local chain says what it found and what to run",
+    () =>
+      sandbox(async ({ directory, rows, runner }) => {
+        const first = schema({ records: { id: int.auto } });
+        const initial = (await generateMigration({
+          directory,
+          name: "initial",
+          snapshot: first.$snapshot(),
+        }))!;
+
+        // The schema is there, built by other means; the journal is empty.
+        await rows(
+          "CREATE TABLE records (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+        );
+
+        const NOTE =
+          "The database already holds what this migration creates, and its journal records no applied migration: the schema was built outside these migrations (an existing database, another tool, or a journal that was dropped). Compare it with the chain first (`symmetria drift`), then record the chain as applied instead of running it (`symmetria adopt`, adopt() in the API).";
+        const existing = await runner()
+          .migrate()
+          .then(
+            () => undefined,
+            (error: unknown) => error as MigrationExecutionError,
+          );
+
+        expect(existing).toBeInstanceOf(MigrationExecutionError);
+        expect(existing!.sqlState).toBe("42P07");
+        expect(existing!.message).toBe(
+          `symmetria: migration "${initial.id}" failed (up, statement 1, SQLSTATE 42P07): relation "records" already exists\nPostgreSQL rolled back the transaction of "${initial.id}": nothing of it is applied. The schema and data are as they were before the command.\n${NOTE}\n\nSQL:\n${existing!.sql}`,
+        );
+        expect(await runner().adopt()).toEqual([initial.id]);
+
+        // A later migration that meets an existing object is another story:
+        // the journal has history, and adopt is not the answer.
+        const added = (await generateMigration({
+          directory,
+          name: "notes",
+          snapshot: schema({
+            records: { id: int.auto },
+            notes: { id: int.auto },
+          }).$snapshot(),
+        }))!;
+
+        await rows("CREATE TABLE notes (id integer)");
+        await expect(runner().migrate()).rejects.toThrow(
+          `relation "notes" already exists\nPostgreSQL rolled back the transaction of "${added.id}": nothing of it is applied. The schema and data are as they were before the command.\n\nSQL:`,
+        );
+        await rows("DROP TABLE notes");
+        expect(await runner().migrate()).toEqual([added.id]);
+
+        const ADOPT =
+          "run adopt (`symmetria adopt`, adopt() in the API): it checks that the database schema matches the local chain, then records that chain as applied";
+
+        // The journal holds a migration the local chain has later on.
+        await rows(
+          `DELETE FROM _symmetria_migrations WHERE id = '${initial.id}'`,
+        );
+        await expect(runner().status()).rejects.toThrow(
+          `symmetria: applied migration "${added.id}" is missing or out of order in the local chain: the database applied it as migration 1, where the local chain has "${initial.id}"; locally it comes later, as migration 2. "${initial.id}" was added before a migration that is already applied (two branches merged, or a directory renamed): give it an ID after the applied ones. If the history was rewritten on purpose, ${ADOPT}`,
+        );
+        expect(await runner().adopt()).toEqual([initial.id, added.id]);
+
+        // After a squash the journal names migrations the chain no longer has.
+        const squashed = (await squashMigrations({
+          directory,
+          name: "baseline",
+        }))!;
+
+        for (const read of [
+          () => runner().status(),
+          () => runner().migrate(),
+          () => runner().plan(),
+        ]) {
+          await expect(read()).rejects.toThrow(
+            `symmetria: applied migration "${initial.id}" is missing or out of order in the local chain: the database applied it as migration 1, where the local chain has "${squashed.id}", and no local migration has that ID. If the local history was squashed or rewritten, ${ADOPT}. If the migration was applied from another branch, get its files here instead; and if this is another project's database, check the database URL and the migrations directory`,
+          );
+        }
+
+        expect(await runner().adopt()).toEqual([squashed.id]);
+        expect(await runner().status()).toMatchObject([
+          { id: squashed.id, status: "applied" },
+        ]);
+
+        // A journal longer than the chain: a migration applied from elsewhere.
+        await rows(
+          "INSERT INTO _symmetria_migrations (id, checksum, snapshot_hash) VALUES ('000002_elsewhere', 'x', 'y')",
+        );
+        await expect(runner().status()).rejects.toThrow(
+          'symmetria: applied migration "000002_elsewhere" is missing or out of order in the local chain: the database applied it as migration 2, and the local chain has one migration, none with that ID. If the local history was squashed or rewritten, ',
+        );
+      }),
+    30000,
+  );
+
   test(
     "CLI failures carry PostgreSQL's DETAIL once and print JSON with --json",
     () =>
@@ -1454,6 +1912,11 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
           plain.stderr.split("could not create unique index"),
         ).toHaveLength(2);
 
+        // What the failure undid is said in words and, as JSON, in fields.
+        expect(plain.stderr).toContain(
+          'PostgreSQL rolled back the transaction of "000002_unique_email": nothing of it is applied. The schema and data are as they were before the command.\n\nSQL:\n',
+        );
+
         const json = await runCli(config, "migrate", "--json");
         expect(json.exitCode).toBe(1);
         expect(JSON.parse(json.stdout)).toMatchObject({
@@ -1463,6 +1926,8 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
             statement: 1,
             sqlState: "23505",
             detail: "Key (email)=(ada@example.com) is duplicated.",
+            rolledBack: ["000002_unique_email"],
+            completed: [],
           },
         });
 
@@ -1667,8 +2132,20 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
             statement: 2,
             sqlState: "22012",
           });
+          // Then what the failure left: a batch is rolled back, a none
+          // migration keeps the statements that had committed.
+          const left =
+            transaction === "batch"
+              ? `PostgreSQL rolled back the transaction of "${failing.id}": nothing of it is applied. The schema and data are as they were before the command.`
+              : `Nothing was rolled back: "${failing.id}" runs with transaction: "none", so each of its statements committed as it finished and those before statement 2 stay applied. The journal records the migration as incomplete: inspect the database, then use repair.`;
+
           expect(error!.message).toBe(
-            `symmetria: migration "${failing.id}" failed (up, statement 2, SQLSTATE 22012): division by zero\nThe onEvent listener threw when told of this failure: the logger is down\n\nSQL:\nSELECT 1 / 0`,
+            `symmetria: migration "${failing.id}" failed (up, statement 2, SQLSTATE 22012): division by zero\nThe onEvent listener threw when told of this failure: the logger is down\n${left}\n\nSQL:\nSELECT 1 / 0`,
+          );
+          expect(error!.outcome).toEqual(
+            transaction === "batch"
+              ? { rolledBack: [failing.id], completed: [] }
+              : undefined,
           );
 
           if (transaction === "batch") {
@@ -1753,7 +2230,8 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
             return (error as Error).message;
           };
           const FAILED = `symmetria: migration "${failing.id}" failed (up, statement 2, SQLSTATE 22012): division by zero`;
-          const SQL = "\n\nSQL:\nSELECT 1 / 0";
+          // The run's own note, what the failed transaction undid, comes last.
+          const SQL = `\nPostgreSQL rolled back the transaction of "${failing.id}": nothing of it is applied. The schema and data are as they were before the command.\n\nSQL:\nSELECT 1 / 0`;
           const atError = (fail: () => unknown) => (event: { type: string }) =>
             event.type === "statement-error" ? fail() : undefined;
 
@@ -2615,7 +3093,7 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
           const drift = await runCli(config, "drift");
           expect(drift.exitCode).toBe(0);
           expect(drift.stdout).toBe(
-            `Migration ${broken.id} is incomplete (up, 1 confirmed statements): the schema is between two migrations, so drift does not compare it.\nIt stopped with: migration "${broken.id}" failed (up, statement 2, SQLSTATE 22012): division by zero\nInspect the database, then run \`symmetria repair ${broken.id} --action retry\` after undoing what it did, or \`--action complete\` after finishing it by hand.\n`,
+            `Migration ${broken.id} is incomplete (up, 1 confirmed statement): the schema is between two migrations, so drift does not compare it.\nIt stopped with: migration "${broken.id}" failed (up, statement 2, SQLSTATE 22012): division by zero\nInspect the database, then run \`symmetria repair ${broken.id} --action retry\` after undoing what it did, or \`--action complete\` after finishing it by hand.\n`,
           );
           expect((await runCli(config, "drift", "--strict")).exitCode).toBe(1);
           expect(
@@ -2625,7 +3103,7 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
             incomplete: { id: broken.id, direction: "up", statement: 1 },
           });
           await expect(runner().migrate()).rejects.toThrow(
-            `migration "${broken.id}" is incomplete (up, 1 confirmed statements): it stopped part-way, and no other process is running it (none holds the migration lock). Inspect the database and use repair`,
+            `migration "${broken.id}" is incomplete (up, 1 confirmed statement): it stopped part-way, and no other process is running it (none holds the migration lock). Inspect the database and use repair`,
           );
         },
       ),

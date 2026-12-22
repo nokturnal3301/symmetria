@@ -183,6 +183,22 @@ test("a key whose value is an array is looked up; a list given for a scalar key 
   await expect(bookings.get([1])).rejects.toThrow(
     'symmetria: primary key "id" takes one value, received an array',
   );
+  // A key's value that cannot be compared is a ValueError that names the
+  // table and the column, as an object in the same place is.
+  await expect(bookings.get([1])).rejects.toMatchObject({
+    name: "ValueError",
+    code: "SYMMETRIA_INVALID_VALUE",
+    problem: "invalid",
+    table: "bookings",
+    column: "id",
+  });
+  await expect(bookings.find({ label: ["a"] })).rejects.toMatchObject({
+    name: "ValueError",
+    code: "SYMMETRIA_INVALID_VALUE",
+    problem: "invalid",
+    table: "bookings",
+    column: "label",
+  });
   await expect(bookings.byId([1, 2]).maybeOne()).rejects.toThrow(
     'symmetria: primary key "id" takes one value, received an array',
   );

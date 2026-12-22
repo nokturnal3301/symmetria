@@ -3,7 +3,8 @@
  */
 import { freeze } from "../../plan/freeze";
 import { sqlString } from "./search";
-import type { PostgresRenderer, JsonObjectEntry } from "./types";
+import { pathKeyLiteral } from "./values";
+import type { JsonObjectEntry, PostgresRenderer, RenderContext } from "./types";
 
 const jsonArray = (value: string): string =>
   `NULLIF((${value})::jsonb, 'null'::jsonb)`;
@@ -172,6 +173,43 @@ const castWith =
     }
   };
 
+/** A path key in a statement: a literal, or bound when no literal holds it. */
+const writtenKey = (key: string, context: RenderContext): string =>
+  pathKeyLiteral(key) ?? context.parameter(key);
+
+/** A path key in a page cursor's shape: bound, the form earlier versions sent. */
+const boundKey = (key: string, context: RenderContext): string =>
+  context.parameter(key);
+
+/**
+ * `value #> ARRAY[key::text]`, or `#>>` and a cast for a typed scalar. `key`
+ * writes one key of the path: a literal in a statement, so the path is the
+ * expression an index on it declares; a bound parameter in a page cursor's
+ * shape, the form earlier versions sent.
+ */
+const jsonPathWith =
+  (
+    key: (text: string, context: RenderContext) => string,
+  ): PostgresRenderer["jsonPath"] =>
+  (value, path, options, context) =>
+    `(${value} ${options.scalarType ? "#>>" : "#>"} ARRAY[${path.map((part) => `${key(String(part), context)}::text`).join(", ")}])${options.scalarType ? `::${options.scalarType}` : ""}`;
+
+/**
+ * An array element by its position from zero, NULL past the end. `position`
+ * writes the position: a number in a statement, as schema DDL writes the
+ * index of such an element; a bound parameter in a page cursor's shape.
+ */
+const arrayIndexWith =
+  (
+    position: (position: number, context: RenderContext) => string,
+  ): PostgresRenderer["arrayIndex"] =>
+  (value, index, context) => {
+    const at = position(index, context);
+
+    // Narrow only the guarded subscript; retain the source's aggregate semantics.
+    return `(${value})[(CASE WHEN ${at}::bigint < cardinality(${value}) THEN array_lower(${value}, 1)::bigint + ${at}::bigint END)::integer]`;
+  };
+
 /**
  * Whether a JSON array holds an element (or, with `overlap`, any element of
  * another): TRUE or FALSE, also for a document that is NULL. Queries guard it
@@ -215,22 +253,25 @@ export const postgresRenderer: PostgresRenderer = {
     const aggregate = jsonOutput ? "json_agg" : "jsonb_agg";
     const type = jsonOutput ? "json" : "jsonb";
     const alias = shape?.alias ?? '"__symmetria_row"';
+    // The rows as one value: the reserved alias bare, a readable one as `"row".*`.
+    const whole = shape?.whole ?? alias;
     const row = shape?.fields
       ? jsonObject(shape.fields, jsonOutput)
-      : `${jsonOutput ? "row_to_json" : "to_jsonb"}(${alias})`;
+      : `${jsonOutput ? "row_to_json" : "to_jsonb"}(${whole})`;
 
     return many
-      ? `(SELECT COALESCE(${shape?.fields ? `${aggregate}(${row})` : `${aggregate}(${alias})`}, '[]'::${type}) FROM (${nested}) AS ${alias})`
+      ? `(SELECT COALESCE(${shape?.fields ? `${aggregate}(${row})` : `${aggregate}(${whole})`}, '[]'::${type}) FROM (${nested}) AS ${alias})`
       : `(SELECT ${row} FROM (${nested}) AS ${alias})`;
   },
-  jsonPath: (value, path, options, context) =>
-    `(${value} ${options.scalarType ? "#>>" : "#>"} ARRAY[${path.map((part) => `${context.parameter(String(part))}::text`).join(", ")}])${options.scalarType ? `::${options.scalarType}` : ""}`,
-  arrayIndex: (value, position, context) => {
-    const parameter = context.parameter(position);
-
-    // Narrow only the guarded subscript; retain the source's aggregate semantics.
-    return `(${value})[(CASE WHEN ${parameter}::bigint < cardinality(${value}) THEN array_lower(${value}, 1)::bigint + ${parameter}::bigint END)::integer]`;
-  },
+  pathKey: writtenKey,
+  jsonPath: jsonPathWith(writtenKey),
+  // A position is a nonnegative integer when a path is built; anything else
+  // is bound, never written.
+  arrayIndex: arrayIndexWith((position, context) =>
+    Number.isSafeInteger(position) && position >= 0
+      ? String(position)
+      : context.parameter(position),
+  ),
   arrayLength: (value, json) =>
     json
       ? `jsonb_array_length(CASE WHEN ${isJsonArray(value)} THEN (${value})::jsonb END)`
@@ -276,11 +317,13 @@ freeze(postgresRenderer);
 
 /**
  * The renderer of a page cursor's fingerprint, never executed: casts, JSON
- * has() and length(), nested-object keys and nested rows in the form earlier
- * versions sent, so cursors those versions issued stay valid. A key is a
- * plain `'…'` literal, also with a backslash (queries write `E'…'`), and
- * nested rows always read `"__symmetria_row"` whole, also for a field of that
- * name or a long key (queries rebuild such rows).
+ * has() and length(), nested-object keys, nested rows, JSON path keys and
+ * array positions in the form earlier versions sent, so cursors those
+ * versions issued stay valid. A nested object's key is a plain `'…'`
+ * literal, also with a backslash (queries write `E'…'`), nested rows always
+ * read `"__symmetria_row"` whole, also for a field of that name or a long key
+ * (queries rebuild such rows), and every key of a JSON path and every array
+ * position is a bound parameter (queries write them out).
  */
 export const shapeRenderer: PostgresRenderer = freeze({
   ...postgresRenderer,
@@ -288,6 +331,11 @@ export const shapeRenderer: PostgresRenderer = freeze({
   arrayLength,
   jsonHas,
   jsonObject: jsonObjectWith((key) => `'${key.replaceAll("'", "''")}'`, false),
+  pathKey: boundKey,
+  jsonPath: jsonPathWith(boundKey),
+  arrayIndex: arrayIndexWith((position, context) =>
+    context.parameter(position),
+  ),
   jsonRows: (nested, many, jsonOutput) =>
     postgresRenderer.jsonRows(nested, many, jsonOutput),
 });

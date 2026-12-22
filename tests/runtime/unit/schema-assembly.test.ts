@@ -180,7 +180,7 @@ describe("junction()", () => {
             junction({ post: posts.index, tag: tags }),
         }).$snapshot(),
       ),
-    ).toEqual([["post_tags_tag_id_idx", ['"tag_id"']]]);
+    ).toEqual([["post_tags_tag_id_post_id_idx", ['"tag_id"', '"post_id"']]]);
     expect(
       linkIndexes(
         schema({

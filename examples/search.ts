@@ -92,7 +92,11 @@ try {
   });
   assert.equal(await matching.count(), 1);
   assert.equal(
-    await db.articles({ where: (a) => a.title.ilike("%kotlin%") }).exists(),
+    await db
+      .articles({
+        where: (a) => a.title.includes("kotlin", { ignoreCase: true }),
+      })
+      .exists(),
     false,
   );
 

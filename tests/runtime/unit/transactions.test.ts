@@ -339,3 +339,177 @@ test("a bound database builds table handles on first use and still lists every t
   // A callback that cannot be a filter still fails $scope() itself.
   expect(() => model.$scope({ users: (() => 1) as never })).toThrow();
 });
+
+test("every bound database shares the methods of its queries and runs them on its own connection", async () => {
+  const sent: string[] = [];
+  const row = { id: 1, name: "Ada", title: "T", count: 1 };
+  let ordinal = 0;
+  // Every transaction and savepoint gets a connection of its own, as a pool
+  // gives one; a statement names the connection that ran it.
+  const connect = (name: string): TransactionDriver => {
+    let open = true;
+    const connection: TransactionDriver & { close: () => void } = {
+      execute: async (query) => {
+        if (!open) {
+          throw new Error(`${name} has ended`);
+        }
+
+        sent.push(`${name}: ${query.sql.split("\n", 1)[0]!.slice(0, 6)}`);
+
+        return { rows: [row], affectedRows: 1 };
+      },
+      transaction: async (callback) => {
+        const nested = connect(`${name}/savepoint ${++ordinal}`);
+
+        try {
+          return await callback(nested);
+        } finally {
+          (nested as typeof connection).close();
+        }
+      },
+      close: () => {
+        open = false;
+      },
+    };
+
+    return connection;
+  };
+  const model = schema(
+    {
+      users: { id: int.auto, name: text },
+      posts: { id: int.auto, title: text },
+    },
+    {
+      driver: {
+        execute: async (query) => {
+          sent.push(`pool: ${query.sql.split("\n", 1)[0]!.slice(0, 6)}`);
+
+          return { rows: [row], affectedRows: 1 };
+        },
+        transaction: async (callback) => {
+          const connection = connect(`transaction ${++ordinal}`);
+
+          try {
+            return await callback(connection);
+          } finally {
+            (connection as TransactionDriver & { close: () => void }).close();
+          }
+        },
+        close: async () => {},
+      },
+    },
+  );
+  const members = [
+    "shape",
+    "by",
+    "byId",
+    "get",
+    "find",
+    "insert",
+    "upsert",
+    "update",
+    "delete",
+    "$name",
+  ];
+  const scoped = model.$scope({ users: (user) => user.name.is("Ada") });
+  type Users = typeof model.users;
+  let kept: Users | undefined;
+  let keptLookup: ReturnType<Users["byId"]> | undefined;
+  let keptQuery: PromiseLike<unknown> | undefined;
+
+  // One prototype for the queries and one for the key lookups of every
+  // database; a table's own members stay its own, on each of them.
+  const queries = Object.getPrototypeOf(model.users);
+  const lookups = Object.getPrototypeOf(model.users.byId(1));
+
+  expect(Object.isFrozen(queries)).toBe(true);
+  expect(Object.isFrozen(lookups)).toBe(true);
+  expect(Object.getPrototypeOf(lookups)).toBe(queries);
+  expect(Object.keys(model.users)).toEqual(members);
+  expect(Object.isFrozen(model.users)).toBe(true);
+  expect(model.users.$name).toBe("users");
+
+  await model.$transaction(async (transaction) => {
+    kept = transaction.users;
+    keptLookup = transaction.users.byId(1);
+    keptQuery = transaction.posts((post) => ({ id: post.id }));
+
+    for (const bound of [transaction.users, scoped.users, transaction.posts]) {
+      expect(Object.getPrototypeOf(bound)).toBe(queries);
+      expect(Object.keys(bound)).toEqual(members);
+      expect(Object.isFrozen(bound)).toBe(true);
+    }
+
+    expect(Object.getPrototypeOf(keptLookup)).toBe(lookups);
+    expect(Object.getPrototypeOf(keptQuery)).toBe(queries);
+    expect(transaction.users).not.toBe(model.users);
+    expect(transaction.users.get).not.toBe(model.users.get);
+
+    // Detached members and methods stay bound to their own database.
+    const { get, insert } = transaction.users;
+    const { one } = keptLookup;
+    const { count } = model.users;
+
+    await get(1);
+    await one();
+    await insert({ name: "Bo" });
+    await count();
+    await model.users.get(1);
+    await scoped.users.find(1);
+    await transaction.$transaction(async (savepoint) => {
+      await savepoint.users.byId(1).first();
+      await transaction.users.count();
+    });
+    await transaction.$scope({ posts: (post) => post.id.is(1) }).posts.count();
+  });
+
+  expect(sent).toEqual([
+    "transaction 1: SELECT",
+    "transaction 1: SELECT",
+    "transaction 1: INSERT",
+    "pool: SELECT",
+    "pool: SELECT",
+    "pool: SELECT",
+    "transaction 1/savepoint 2: SELECT",
+    "transaction 1: SELECT",
+    "transaction 1: SELECT",
+  ]);
+
+  // A second transaction is another connection, and what was kept from the
+  // first one still belongs to the first, which has ended.
+  sent.length = 0;
+  await model.$transaction(async (transaction) => {
+    expect(transaction.users).not.toBe(kept);
+    await transaction.users.get(1);
+    await expect(kept!.get(1)).rejects.toThrow("transaction 1 has ended");
+    await expect(kept!.count()).rejects.toThrow("transaction 1 has ended");
+    await expect(keptLookup!.one()).rejects.toThrow("transaction 1 has ended");
+    await expect(Promise.resolve(keptQuery)).rejects.toThrow(
+      "transaction 1 has ended",
+    );
+    await expect(kept!.insert({ name: "Cy" }).execute()).rejects.toThrow(
+      "transaction 1 has ended",
+    );
+  });
+  expect(sent).toEqual(["transaction 3: SELECT"]);
+
+  // A scope stays with the database it was given to.
+  const scopedSQL = scoped.users.byId(1).toSQL();
+  const plainSQL = model.users.byId(1).toSQL();
+
+  expect(scopedSQL.parameters).toEqual(["Ada", 1]);
+  expect(plainSQL.parameters).toEqual([1]);
+  await model.$transaction(async (transaction) => {
+    expect(transaction.users.byId(1).toSQL()).toEqual(plainSQL);
+    expect(
+      transaction
+        .$scope({ users: (user) => user.name.is("Ada") })
+        .users.byId(1)
+        .toSQL(),
+    ).toEqual(scopedSQL);
+  });
+  await scoped.$transaction(async (transaction) => {
+    expect(transaction.users.byId(1).toSQL()).toEqual(scopedSQL);
+    expect(transaction.posts.byId(1).toSQL().parameters).toEqual([1]);
+  });
+});

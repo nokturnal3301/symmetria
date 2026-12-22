@@ -152,8 +152,10 @@ previous run. npm publication is manual.
 2. Update the [changelog](../CHANGELOG.md) and both package READMEs. Run
    `bun run check:release` with the test database URL.
 3. Run `bun run pack` and inspect the tarballs in `.build/packages/`. Only
-   `dist`, README, LICENSE and package metadata ship. The visual README assets,
-   examples and tests stay in the repository.
+   `dist`, README, `AGENTS.md`, LICENSE and package metadata ship. The build
+   writes each package's `AGENTS.md` from the cheat sheet,
+   [`docs/agents.md`](agents.md). The visual README assets, examples and tests
+   stay in the repository.
 4. Confirm the registry and account with `npm config get registry` and
    `npm whoami`. Check the versions in each package directory with
    `npm pkg get name version`.

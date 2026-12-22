@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { types } from "pg";
 import {
   schema,
@@ -12,10 +13,12 @@ import {
   oneOf,
   jsonb,
   timestamptz,
+  uuid,
   prepare,
   createDatabase,
   createProfiler,
   databaseError,
+  sql,
 } from "../../../packages/runtime/dist/index.js";
 import { postgres as pg } from "../../../packages/runtime/dist/pg.js";
 import { testDatabase } from "../../../packages/kit/dist/testing.js";
@@ -728,6 +731,183 @@ for (const [name, driver] of adapters) {
       await pool.close();
     }
   });
+
+  test(`${name}: a failed statement names its class, its SQL and the code that ran it`, {
+    skip: !url,
+  }, async () => {
+    const model = schema({
+      users: table({ id: int, email: text.unique, name: text }),
+    });
+    const fixture = await testDatabase({ url, schema: model, driver, max: 1 });
+    const db = fixture.database;
+
+    try {
+      await db.users.insert({ id: 1, email: "ada", name: "Ada" });
+
+      async function createUser() {
+        return await db.users.insert({ id: 2, email: "ada", name: "Again" });
+      }
+      async function inTransaction() {
+        return await db.$transaction(async function transactionBody(tx) {
+          return await tx.users.insert({ id: 3, email: "ada", name: "T" });
+        });
+      }
+      async function readsOne() {
+        return await db
+          .users((user) => ({ id: user.id, bad: sql`1 / 0` }))
+          .one();
+      }
+
+      const duplicate = await createUser().catch((error) => error);
+
+      // The class in the first line, on both runtimes.
+      assert.equal(duplicate.name, "UniqueViolation");
+      assert.equal(
+        duplicate.stack.split("\n")[0],
+        'UniqueViolation: duplicate key value violates unique constraint "users_email_key"',
+      );
+      // The application's frames: V8 follows the awaiting functions, Bun
+      // has the place the write was made.
+      assert.match(duplicate.stack, /createUser/);
+      assert.match(duplicate.sql, /^INSERT INTO "users"/);
+      assert.deepEqual(duplicate.parameters, [2, "ada", "Again"]);
+      assert.ok(!Object.keys(duplicate).includes("parameters"));
+      assert.deepEqual(duplicate.columns, ["email"]);
+      assert.equal(databaseError(duplicate).kind, "unique");
+
+      const inside = await inTransaction().catch((error) => error);
+
+      assert.equal(inside.name, "UniqueViolation");
+      assert.match(inside.stack, /transactionBody/);
+      assert.match(inside.sql, /^INSERT INTO "users"/);
+
+      const read = await readsOne().catch((error) => error);
+
+      assert.equal(read.stack.split("\n")[0], "QueryError: division by zero");
+      assert.match(read.sql, /^SELECT/);
+      // A read leads back too: V8 follows the functions that await it, Bun
+      // has the place the read was asked for.
+      assert.match(read.stack, /readsOne/);
+
+      const broken = () =>
+        db.users((user) => ({ id: user.id, bad: sql`1 / 0` }), {
+          orderBy: (user) => user.id.ascending,
+        });
+      const reads = {
+        "await query": async function applicationCode() {
+          return await broken();
+        },
+        "maybeOne()": async function applicationCode() {
+          return await broken().maybeOne();
+        },
+        "first()": async function applicationCode() {
+          return await broken().first();
+        },
+        "count()": async function applicationCode() {
+          return await db.users({ where: () => sql`1 / 0 = 1` }).count();
+        },
+        "exists()": async function applicationCode() {
+          return await db.users({ where: () => sql`1 / 0 = 1` }).exists();
+        },
+        "page()": async function applicationCode() {
+          return await broken().page({ size: 2 });
+        },
+        "pages()": async function applicationCode() {
+          for await (const page of broken().pages({ size: 2 })) {
+            void page;
+          }
+        },
+        "stream()": async function applicationCode() {
+          for await (const row of broken().stream()) {
+            void row;
+          }
+        },
+        "$batch()": async function applicationCode() {
+          return await db.$batch((batch) => [
+            batch.users.count(),
+            batch.users((user) => ({ bad: sql`1 / 0` })),
+          ]);
+        },
+        // Bun has the place inside the callback, which runs after BEGIN.
+        "a read in a transaction": async function outside() {
+          return await db.$transaction(async function applicationCode(tx) {
+            return await tx.users((user) => ({
+              id: user.id,
+              bad: sql`1 / 0`,
+            }));
+          });
+        },
+        "a read after an await": async function applicationCode() {
+          await Promise.resolve();
+
+          return await broken();
+        },
+      };
+
+      for (const [name, run] of Object.entries(reads)) {
+        const failed = await run().then(
+          () => undefined,
+          (error) => error,
+        );
+
+        assert.equal(
+          failed?.stack.split("\n")[0],
+          "QueryError: division by zero",
+          name,
+        );
+        assert.match(failed.stack, /applicationCode/, name);
+      }
+
+      // A key the column's type refuses is PostgreSQL's error on the lookup's
+      // statement, and one() without its row an error of the library's own.
+      const lookups = schema({ notes: table({ id: uuid, body: text }) });
+      const notes = await testDatabase({
+        url,
+        schema: lookups,
+        driver,
+        max: 1,
+      });
+
+      try {
+        for (const [name, run] of Object.entries({
+          "get()": async function applicationCode() {
+            return await notes.database.notes.get("not-a-uuid");
+          },
+          "find()": async function applicationCode() {
+            return await notes.database.notes.find("not-a-uuid");
+          },
+          "byId().one()": async function applicationCode() {
+            return await notes.database.notes.byId("not-a-uuid").one();
+          },
+          "byId().first()": async function applicationCode() {
+            return await notes.database.notes.byId("not-a-uuid").first();
+          },
+        })) {
+          const failed = await run().then(
+            () => undefined,
+            (error) => error,
+          );
+
+          assert.equal(failed?.name, "QueryError", name);
+          assert.match(failed.sql, /^SELECT/, name);
+          assert.match(failed.stack, /applicationCode/, name);
+        }
+
+        const missing = await (async function applicationCode() {
+          return await notes.database.notes.get(
+            "00000000-0000-4000-8000-000000000000",
+          );
+        })().catch((error) => error);
+
+        assert.equal(missing.name, "NotFoundError");
+        assert.match(missing.stack, /applicationCode/);
+      } finally {
+        await notes.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
 }
 
 test("pg parsers preserve numeric arrays and leave global parsers unchanged", {
@@ -752,6 +932,36 @@ test("pg parsers preserve numeric arrays and leave global parsers unchanged", {
   } finally {
     await pool.close();
   }
+});
+
+test("importing the library loads no HTTP server until the profiler's endpoint starts", {
+  // process.moduleLoadList is Node's own list of the built-in modules it loaded.
+  skip: typeof Bun !== "undefined",
+}, () => {
+  const entry = new URL(
+    "../../../packages/runtime/dist/index.js",
+    import.meta.url,
+  ).href;
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const loaded = () =>
+        process.moduleLoadList.filter((name) =>
+          /^NativeModule (http|_http_server)$/.test(name),
+        ).length;
+      const { createProfiler } = await import(${JSON.stringify(entry)});
+      const before = loaded();
+      const server = await createProfiler().serve({ port: 0 });
+      await server.stop(true);
+      console.log(JSON.stringify([before, loaded() > 0]));`,
+    ],
+    { encoding: "utf8" },
+  );
+
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), [0, true]);
 });
 
 test("profiler HTTP listener runs in both runtimes", async () => {

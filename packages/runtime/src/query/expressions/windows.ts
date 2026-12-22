@@ -23,8 +23,14 @@ export type WindowBoundary =
   | { readonly following: number };
 
 export type WindowOptions = {
+  /** A separate calculation for each group of rows that share these values. */
   readonly partitionBy?: readonly SelectedColumn[];
+  /** The order of the rows inside each group. */
   readonly orderBy?: Ordering | readonly Ordering[];
+  /**
+   * The rows around the current one that count, from and to:
+   * `["unbounded preceding", "current row"]`, `[{ preceding: 2 }, "current row"]`.
+   */
   readonly rows?: readonly [WindowBoundary, WindowBoundary];
 };
 
@@ -33,6 +39,16 @@ export type WindowExpression<
   Name extends string,
   Traits = {},
 > = QueryColumn<Value, Name, Traits> & {
+  /**
+   * Makes the function or aggregate a window (`OVER (...)`): it is computed
+   * for each row from the rows of its group, and no rows are merged.
+   *
+   * @example
+   * db.posts(({ id, authorId, views }, { sum }) => ({
+   *   id,
+   *   running: sum(views).over({ partitionBy: [authorId], orderBy: id.ascending }),
+   * }));
+   */
   readonly over: (options?: WindowOptions) => QueryColumn<Value, Name, Traits>;
 };
 
@@ -40,6 +56,9 @@ export type WindowExpression<
 export type OutputNameOf<Expression extends SelectedColumn> =
   Expression[typeof COLUMN_EXPRESSION]["outputName"];
 
+/**
+ * `over(expression, options)`: the same window as `expression.over(options)`.
+ */
 export const over = <Expression extends SelectedColumn>(
   expression: Expression,
   options: WindowOptions = {},
@@ -174,6 +193,16 @@ export const windowFunction = <Value, Name extends string, Traits = {}>(
     readColumn(expression) as unknown as ExpressionDescription<Name>,
   );
 
+/**
+ * `ROW_NUMBER()`: 1, 2, 3 … in the window's order; call `.over()` on it.
+ * A WHERE cannot read it: make the query a `cte()` and filter that.
+ *
+ * @example
+ * db.posts(({ id, authorId, views }, { rowNumber }) => ({
+ *   id,
+ *   place: rowNumber().over({ partitionBy: [authorId], orderBy: views.descending }),
+ * }));
+ */
 export const rowNumber = (): WindowExpression<number, "rowNumber"> =>
   windowFunction(
     createExpression({
@@ -183,6 +212,10 @@ export const rowNumber = (): WindowExpression<number, "rowNumber"> =>
     }),
   );
 
+/**
+ * `RANK()`: rows that tie share a place, and the places after them are
+ * skipped (1, 1, 3). Call `.over()` on it.
+ */
 export const rank = (): WindowExpression<number, "rank"> =>
   windowFunction(
     createExpression({
@@ -192,6 +225,10 @@ export const rank = (): WindowExpression<number, "rank"> =>
     }),
   );
 
+/**
+ * `DENSE_RANK()`: rows that tie share a place, and no place is skipped
+ * (1, 1, 2). Call `.over()` on it.
+ */
 export const denseRank = (): WindowExpression<number, "denseRank"> =>
   windowFunction(
     createExpression({
@@ -239,7 +276,12 @@ export const relativeWindow = <
   );
 };
 
-/** The value of the row `offset` rows before; `fallback` (stored like the column) where there is none. */
+/**
+ * The value of the row `offset` rows before; `fallback` (stored like the column) where there is none.
+ *
+ * @example
+ * db.posts(({ id, views }, { lag }) => ({ id, before: lag(views).over({ orderBy: id.ascending }) }));
+ */
 export const lag = <Expression extends SelectedColumn>(
   expression: Expression,
   offset = 1,

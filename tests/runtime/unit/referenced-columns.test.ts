@@ -62,7 +62,7 @@ test("joins, reverse collections and writes use the referenced column", () => {
       .posts((post) => ({ author: post.author.name, owner: post.owner.name }))
       .toSQL().sql,
   ).toContain(
-    'INNER JOIN "users" AS "__symmetria_path_0" ON "posts"."author_email" = "__symmetria_path_0"."email"\nLEFT JOIN "users" AS "__symmetria_path_1" ON "posts"."created_by" = "__symmetria_path_1"."id"',
+    'INNER JOIN "users" AS "author" ON "posts"."author_email" = "author"."email"\nLEFT JOIN "users" AS "owner" ON "posts"."created_by" = "owner"."id"',
   );
   expect(
     model
@@ -71,15 +71,13 @@ test("joins, reverse collections and writes use the referenced column", () => {
         owned: user.owned.count(),
       }))
       .toSQL().sql,
-  ).toContain(
-    'WHERE "users"."email" = "__symmetria_aggregate_0"."author_email"',
-  );
+  ).toContain('WHERE "users"."email" = "posts"."author_email"');
   expect(
     model.posts
       .insert({ title: "x", authorId: "ada@example.com", ownerId: 1 })
       .toSQL(),
   ).toEqual({
-    sql: 'INSERT INTO "posts" AS "posts"\n("title", "author_email", "created_by") VALUES ($1, $2, $3)',
+    sql: 'INSERT INTO "posts"\n("title", "author_email", "created_by") VALUES ($1, $2, $3)',
     parameters: ["x", "ada@example.com", 1],
   });
   expect(
@@ -127,7 +125,7 @@ test("keyed links, self references and composite keys accept by() and column()",
     keyed
       .nodes((node) => ({ parent: node.parent.code, kids: node.kids.count() }))
       .toSQL().sql,
-  ).toContain('ON "nodes"."parent_code" = "__symmetria_path_0"."code"');
+  ).toContain('ON "nodes"."parent_code" = "parent"."code"');
 
   const standalone = table({
     id: int.auto,

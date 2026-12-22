@@ -21,6 +21,7 @@ import {
 import {
   QUERY_PLAN,
   containsBinding,
+  sourceName,
   type ExecutionResult,
   type RowLockOptions,
   type SelectPlan,
@@ -28,6 +29,8 @@ import {
   type TableBinding,
 } from "../plan/types";
 import { childNodes, unhandledKind } from "../plan/traverse";
+import { pauseCollecting, resumeCollecting } from "../expressions/core";
+import { describedValue } from "../expressions/text";
 import type { ProjectionObject, RuntimeScope } from "./types";
 import type { QueryContext } from "./registry";
 
@@ -46,6 +49,13 @@ type QueryState = {
   embedded?: SelectPlan;
   /** The plan with the root's own columns selected, for a query given options only. */
   whole?: SelectPlan;
+  /**
+   * The plan as a terminal runs it, once its grouping was checked: the plan
+   * itself, or the plan failing with what the check found.
+   */
+  checked?: SelectPlan;
+  /** Set once the plan passed the grouping check on its way into another query. */
+  grouped?: true;
 };
 export type QueryHandle = ((callback: never) => object) & {
   readonly [QUERY_STATE]: QueryState;
@@ -147,9 +157,18 @@ export const bindingScope = (
   ) as RuntimeScope[string];
 
   for (const callback of computedFields.get(binding.table) ?? []) {
-    for (const [name, selected] of Object.entries(
-      callback(freeze({ ...columns })),
-    )) {
+    // Computed fields are built where the table is first read, which may be
+    // inside a filter callback: a condition they build is their own.
+    const collecting = pauseCollecting();
+    let fields: ReturnType<typeof callback>;
+
+    try {
+      fields = callback(freeze({ ...columns }));
+    } finally {
+      resumeCollecting(collecting);
+    }
+
+    for (const [name, selected] of Object.entries(fields)) {
       // A field name is a result key: a long one gets a shorter SQL alias.
       quoteIdentifier(keyAlias(name));
 
@@ -245,7 +264,7 @@ export const validateNode = (
 
     if (!containsBinding(bindings, binding)) {
       throw new Error(
-        `symmetria: column "${binding.alias}.${column.name}" belongs to another query scope`,
+        `symmetria: column "${sourceName(binding)}.${column.name}" belongs to another query scope`,
       );
     }
   }
@@ -254,9 +273,33 @@ export const validateNode = (
   childNodes(node).forEach((child) => validateNode(child, bindings));
 };
 
+/**
+ * What a projection field that is no value was meant to be, said by the
+ * caller that knows the callback's source and tools (`comments.count`
+ * without its parentheses); undefined for the general message.
+ */
+export type FieldMistake = (name: string, value: unknown) => string | undefined;
+
+/** A JavaScript value that is no field, as an error names it. */
+const describedField = (value: unknown): string => {
+  if (value === null || value === undefined) {
+    return String(value);
+  }
+
+  if (typeof value === "string") {
+    // `name + "!"` joins a column to a string as JavaScript does.
+    return value.includes("[object Object]")
+      ? `the string ${JSON.stringify(value)}: JavaScript's + and template strings do not build SQL, so join text with column.concat(…) and add numbers with column.plus(…)`
+      : "a string";
+  }
+
+  return `a ${typeof value}`;
+};
+
 export const readSelection = (
   expressions: readonly SelectedColumn[] | ProjectionObject,
   bindings: SelectPlan["bindings"],
+  mistake?: FieldMistake,
 ): readonly ExpressionDescription[] => {
   if (
     expressions &&
@@ -278,7 +321,8 @@ export const readSelection = (
           (typeof selected !== "object" && typeof selected !== "function")
         ) {
           throw new Error(
-            "symmetria: selected fields must be SQL expressions, objects or selected queries",
+            mistake?.(name, selected) ??
+              `symmetria: projection field "${name}" is ${describedField(selected)}; selected fields must be SQL expressions, objects or selected queries`,
           );
         }
 
@@ -327,15 +371,27 @@ export const readSelection = (
             : freeze({ ...description, outputName: name });
         }
 
-        // An uncalled relation, an uncalled tool such as `count`, or a
-        // callback: none of them is a value or a set of fields yet.
+        // An uncalled tool such as `count`, an uncalled method such as
+        // `comments.count`, or a callback: none of them is a value or a set
+        // of fields yet. (A relation left as it is was read as its row by
+        // the shape that returned it.)
         if (typeof selected === "function") {
+          const written = (selected as { name?: unknown }).name;
+
           throw new Error(
-            `symmetria: projection field "${name}" is a function; call it (${name}(...)) or select one of its fields`,
+            mistake?.(name, selected) ??
+              // A function written in place takes the field's own name.
+              (typeof written === "string" && written && written !== name
+                ? `symmetria: projection field "${name}": ${written} is a function: write ${written}(…)`
+                : `symmetria: projection field "${name}" is a function, not a value: call it and select what it returns`),
           );
         }
 
-        const selection = readSelection(selected as ProjectionObject, bindings);
+        const selection = readSelection(
+          selected as ProjectionObject,
+          bindings,
+          mistake,
+        );
 
         return freeze({
           outputName: name,
@@ -489,6 +545,39 @@ export const lockPlan = (
   });
 };
 
+/**
+ * What stands where an ordering is expected, with the ordering to write: a
+ * column without its direction (`orderBy: ({ id }) => id`), a column's name
+ * as a string, or anything else.
+ */
+const notAnOrdering = (entry: unknown): Error => {
+  const expected =
+    "symmetria: orderBy() expects ascending or descending expressions";
+
+  if (entry && typeof entry === "object" && COLUMN_EXPRESSION in entry) {
+    const description = readColumn(entry as SelectedColumn);
+    const column =
+      description.node.kind === "column"
+        ? description.node.description.column.name
+        : undefined;
+    const written = column ?? "expression";
+
+    return new Error(
+      `${expected}: ${describedValue(description)} has no direction. Write ${written}.ascending or ${written}.descending (.asc and .desc are the same)${column ? `, or the object form, orderBy: { ${column}: "asc" }` : ""}`,
+    );
+  }
+
+  if (typeof entry === "string" && /^[A-Za-z_$][\w$]*$/.test(entry)) {
+    return new Error(
+      `${expected}: "${entry}" is a string. Write orderBy: { ${entry}: "asc" }, or a callback, orderBy: ({ ${entry} }) => ${entry}.ascending`,
+    );
+  }
+
+  return new Error(
+    `${expected}, such as orderBy: ({ id }) => id.descending or orderBy: { id: "desc" }`,
+  );
+};
+
 export const readOrdering = (
   ordering: Ordering | readonly Ordering[],
   bindings: SelectPlan["bindings"],
@@ -501,9 +590,7 @@ export const readOrdering = (
         typeof entry !== "object" ||
         !(ORDERING_EXPRESSION in entry)
       ) {
-        throw new Error(
-          "symmetria: orderBy() expects ascending or descending expressions",
-        );
+        throw notAnOrdering(entry);
       }
 
       validateNode(entry[ORDERING_EXPRESSION].expression.node, bindings);

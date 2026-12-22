@@ -221,14 +221,14 @@ h1 {
   letter-spacing: -0.045em;
 }
 @media (forced-colors: none) {
-  .shell h1,
+  .shell :is(h1, .page-title),
   [data-theme="light"] .workspace h1 {
     width: fit-content;
     background: linear-gradient(110deg, var(--ink) 16%, #c4b4ff 68%, #80caff);
     background-clip: text;
     color: transparent;
   }
-  [data-theme="light"] :is(.shell, .workspace) h1 {
+  [data-theme="light"] :is(.shell, .workspace) :is(h1, .page-title) {
     background-image: linear-gradient(
       110deg,
       var(--ink) 16%,
@@ -262,6 +262,16 @@ h4 {
   padding-top: 28px;
   font-size: clamp(23px, 1.9vw, 27px);
   letter-spacing: -0.035em;
+}
+/* The home page keeps its name in the hero as the only h1. The title of the
+   documentation below is a second-level heading with the same appearance. */
+.shell h2.page-title {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  font-size: clamp(34px, 3.3vw, 46px);
+  letter-spacing: -0.045em;
+  scroll-margin-top: 46px;
 }
 .shell h2:has(.step-no) {
   display: flex;
@@ -313,7 +323,7 @@ h4 {
 .shell main > :is(h2, h3, h4) + :is(p, ul, ol) {
   margin-top: 0;
 }
-.shell h1 + p {
+.shell :is(h1, .page-title) + p {
   font-size: 17px;
   line-height: 1.72;
   margin-top: 14px;
@@ -646,7 +656,22 @@ footer {
   padding: 24px 0;
   border-top: 1px solid var(--line);
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 10px 24px;
+}
+.workspace footer {
+  justify-content: flex-end;
+  margin-top: 48px;
+  padding-bottom: 0;
+}
+.not-found {
+  max-width: 72ch;
+  color: var(--text);
+}
+.not-found ul {
+  padding-left: 1.2em;
+  line-height: 2;
 }
 footer a {
   color: var(--dim);

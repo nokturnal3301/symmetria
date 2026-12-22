@@ -38,13 +38,15 @@ This runs the unit, CLI and compile-only type tests. You can leave
 
 Edit the source a reader will actually see. Several pages share Markdown:
 
-| Destination                              | Source                                                                  | Check                                                                                                        |
-| ---------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| GitHub overview and website introduction | [Root README](README.md)                                                | Run `bun run test:packages` with a test database to execute the quick start.                                 |
-| npm package pages                        | [Runtime](packages/runtime/README.md) and [Kit](packages/kit/README.md) | Use absolute links to files outside the package. Check both installed tarballs with `bun run test:packages`. |
-| Website guides and API chapters          | [Source map](site/README.md#editing-the-documentation)                  | Build the site and follow links into the edited sections.                                                    |
-| Example catalog                          | [Examples](examples/README.md)                                          | Run `bun run test:examples` on PostgreSQL.                                                                   |
-| Published benchmark tables               | [Report generator](benchmarks/README.md#develop-and-publish)            | Regenerate the report from a complete run.                                                                   |
+| Destination                              | Source                                                                    | Check                                                                                                              |
+| ---------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| GitHub overview and website introduction | [Root README](README.md)                                                  | Run `bun run test:packages` with a test database to execute the quick start.                                       |
+| npm package pages                        | [Runtime](packages/runtime/README.md) and [Kit](packages/kit/README.md)   | Use absolute links to files outside the package. Check both installed tarballs with `bun run test:packages`.       |
+| Website guides and API chapters          | [Source map](site/README.md#editing-the-documentation)                    | Build the site and follow links into the edited sections.                                                          |
+| Example catalog                          | [Examples](examples/README.md)                                            | Run `bun run test:examples` on PostgreSQL.                                                                         |
+| Cheat sheet for coding agents            | [docs/agents.md](docs/agents.md), shipped in both packages as `AGENTS.md` | Run `SYMMETRIA_FREEZE=1 bun test tests/kit/unit/agent-guide.test.ts`; `test:examples` runs the page on PostgreSQL. |
+| Editor hovers and `.d.ts` examples       | JSDoc `@example` blocks in `packages/*/src`                               | Run `bun test tests/kit/unit/jsdoc-examples.test.ts`: every example is type-checked and its `// =>` SQL compared.  |
+| Published benchmark tables               | [Report generator](benchmarks/README.md#develop-and-publish)              | Regenerate the report from a complete run.                                                                         |
 
 Keep one field per line in table declarations. Include the import path, setup
 and expected result for a runnable example. When changing a heading, check

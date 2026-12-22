@@ -3,6 +3,9 @@
  */
 import { createRowDecoder, cloneParameter } from "../codecs";
 import { QueryError } from "../../errors";
+import { located, startSite, type CallSite } from "../../call-site";
+import { withStatement } from "../../driver/errors";
+import { violatedColumns } from "../write/violated-columns";
 import { throwDataErrors } from "../codecs/deferred";
 import { executorProfiling } from "../../observability/profiling";
 import { postgresRenderer, shapeRenderer } from "./postgres/render";
@@ -32,6 +35,10 @@ export { quoteIdentifier };
 /** A compiled plan and where its $scope() filters landed; never handed to callers. */
 export type CompiledStatement = CompiledQuery & {
   readonly scopes: readonly ScopeSlot[] | undefined;
+  /** How the statement names its sources, for a part of it rendered again. */
+  readonly reservedAliases: boolean;
+  /** Whether it holds a sql`` template, which decides the form of that part too. */
+  readonly handwritten: boolean;
 };
 
 type Placeholder = (node: PlaceholderNode) => unknown;
@@ -41,6 +48,8 @@ const compileStatement = (
   placeholder?: Placeholder,
   scopeValues?: ReadonlyMap<ScopePredicate, PredicateDescription>,
   shapeOnly = false,
+  /** Write every source under its reserved name (see `compile/aliases.ts`). */
+  reservedAliases = false,
 ): CompiledStatement => {
   const output = shapeOnly ? undefined : resultOutput(plan);
   const compilation = createCompilation(
@@ -53,6 +62,7 @@ const compileStatement = (
     shapeOnly,
   );
 
+  if (reservedAliases) compilation.reservedAliases = true;
   if (output?.sources) compilation.outputSources = output.sources;
   collectCommonTables(compilation);
 
@@ -63,16 +73,26 @@ const compileStatement = (
       : mutationSql(compilation, compilation.plan)
   }`;
 
+  // The readable names were given on what the plan holds. Should the
+  // rendered statement hold anything else that one of them could mean, it is
+  // written again with reserved names, which nothing else can be.
+  if (compilation.readable && !compilation.readable.holds()) {
+    return compileStatement(plan, placeholder, scopeValues, shapeOnly, true);
+  }
+
   return {
     sql: statement,
     parameters: compilation.parameters,
     scopes: compilation.scopes,
+    reservedAliases: compilation.reservedAliases,
+    handwritten: compilation.handwritten,
   };
 };
 
 /** One $scope() result rendered where its slot sits, or undefined when it cannot be. */
 const renderScope = (
   plan: SelectPlan | MutationPlan,
+  statement: CompiledStatement,
   slot: ScopeSlot,
   predicate: PredicateDescription,
   values: ReadonlyMap<ScopePredicate, PredicateDescription>,
@@ -95,6 +115,12 @@ const renderScope = (
   for (const [binding, alias] of slot.aliases) {
     compilation.aliasNames.set(binding, alias);
   }
+
+  // Sources inside the filter take the names they took in the statement,
+  // and its nested queries the forms they took there.
+  compilation.reservedAliases = statement.reservedAliases;
+  compilation.handwritten = statement.handwritten;
+  compilation.readable = slot.names?.replay(slot.from, slot.to);
 
   try {
     return {
@@ -141,6 +167,7 @@ export const currentScopes = (
   for (const slot of slots) {
     const rendered = renderScope(
       plan,
+      statement,
       slot,
       values.get(slot.description)!,
       values,
@@ -234,10 +261,15 @@ export const compilePlan = (plan: SelectPlan | MutationPlan): CompiledQuery => {
     : { sql: cached.sql, parameters };
 };
 
-/** Compiles and runs a plan; a compilation error, such as a deferred data error, rejects. */
+/**
+ * Compiles and runs a plan; a compilation error, such as a deferred data
+ * error, rejects. `site` is where the application made the query, for the
+ * stack of a failure (see `located()`).
+ */
 export const executePlan = (
   plan: SelectPlan | MutationPlan,
   executor?: QueryExecutor,
+  site?: CallSite | null,
 ): Promise<ExecutionResult> => {
   // Inside an open $batch(), a read waits for the batch's single statement.
   const batched =
@@ -248,6 +280,11 @@ export const executePlan = (
   if (batched) {
     return batched;
   }
+
+  // Called by the application itself (execute(), a prepared query), this is
+  // the place. A caller that recorded one, or that has none to give (`null`:
+  // a statement the library runs for a query of its own), passes it.
+  const here = site === undefined ? startSite() : undefined;
 
   const profile = executorProfiling(executor);
   const started = profile ? performance.now() : 0;
@@ -264,18 +301,88 @@ export const executePlan = (
     compiled,
     executor,
     profile ? performance.now() - started : 0,
+    here ?? site,
+    !here,
   );
 };
 
+/**
+ * The rows of a plan, for the `then` of a query: its promise takes the
+ * engine's own resolve and reject functions as they are
+ * (`executeRows(plan, executor, site).then(onFulfilled, onRejected)`), which
+ * is what lets V8 follow an `await` of the query back to the code that
+ * awaits it. A callback wrapped around `onFulfilled` ends the trace there.
+ */
+export const executeRows = async (
+  plan: SelectPlan | MutationPlan,
+  executor?: QueryExecutor,
+  site?: CallSite | null,
+): Promise<ExecutionResult["rows"]> =>
+  (await executePlan(plan, executor, site)).rows;
+
 /** PostgreSQL's wire protocol counts a statement's bound values in 16 bits. */
 const PARAMETER_LIMIT = 65535;
+
+/**
+ * What a failed statement reports: a database error names the statement
+ * (also one from an executor of the caller's own) and, for a constraint of
+ * the table a write wrote, the columns the schema declares it on; its stack
+ * leads back to the code that ran the query.
+ */
+const failed = (
+  error: unknown,
+  plan: SelectPlan | MutationPlan,
+  compiled: CompiledQuery,
+  site: CallSite | undefined,
+  recorded: boolean,
+): unknown => {
+  if (error instanceof QueryError) {
+    withStatement(error, compiled);
+
+    if (
+      plan.kind !== "select" &&
+      (error as { columns?: unknown }).columns === undefined
+    ) {
+      const columns = violatedColumns(plan.root.table, error);
+
+      if (columns) {
+        Object.defineProperty(error, "columns", {
+          value: columns,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+
+  return located(error, site, executeCompiled, recorded);
+};
 
 export const executeCompiled = async (
   plan: SelectPlan | MutationPlan,
   compiled: CompiledQuery,
   executor?: QueryExecutor,
   compileMs = 0,
+  /**
+   * Where the application made the query, or `null` for a statement with no
+   * place to record. Left out, it is the place this function was called
+   * from, which is the application's only when it runs the query itself
+   * (a prepared query, a lookup).
+   */
+  site?: CallSite | null,
+  /**
+   * False when `site` is only where the execution started, which an `await`
+   * starts from no application code: a caller further out that recorded the
+   * real place may still say so.
+   */
+  recorded = true,
 ): Promise<ExecutionResult> => {
+  if (site === undefined) {
+    site = startSite();
+    recorded = false;
+  }
+
   if (!executor) {
     throw new Error(
       "symmetria: configure a query executor or driver before calling execute()",
@@ -285,10 +392,16 @@ export const executeCompiled = async (
   // The drivers would send a count that wrapped around, which PostgreSQL
   // answers with a misleading protocol error (a ConnectionError on pg).
   if (compiled.parameters.length > PARAMETER_LIMIT) {
-    throw new QueryError(
-      `symmetria: the statement binds ${compiled.parameters.length} values; PostgreSQL takes at most 65,535 in one statement. An in() list of plain values binds as one array, a list of expressions one value each`,
-      { kind: "other", sqlState: "54000" },
-      undefined,
+    throw failed(
+      new QueryError(
+        `symmetria: the statement binds ${compiled.parameters.length} values; PostgreSQL takes at most 65,535 in one statement. An in() list of plain values binds as one array, a list of expressions one value each`,
+        { kind: "other", sqlState: "54000" },
+        undefined,
+      ),
+      plan,
+      compiled,
+      site ?? undefined,
+      recorded,
     );
   }
 
@@ -309,6 +422,8 @@ export const executeCompiled = async (
       rows,
       affectedRows: result.affectedRows,
     };
+  } catch (error) {
+    throw failed(error, plan, compiled, site ?? undefined, recorded);
   } finally {
     profile?.annotate(compiled, { kind: plan.kind, compileMs, decodeMs });
   }

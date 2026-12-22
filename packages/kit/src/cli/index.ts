@@ -9,7 +9,12 @@ import { fileURLToPath } from "node:url";
 import { runCommand } from "./commands";
 import { createContext, leftClosing, type Output } from "./context";
 import { formatHelp } from "./ui/format";
-import { help, parseCommandLine, resolveCommand } from "./options";
+import {
+  help,
+  parseCommandLine,
+  requestedHelp,
+  resolveCommand,
+} from "./options";
 import { flagGiven } from "./signals";
 import { formatError, supportsColor, terminalOutput } from "./ui/style";
 import { sqlState } from "symmetria";
@@ -26,6 +31,14 @@ const errorJSON = (error: unknown, message: string) => {
       sql: error.sql,
       ...(error.sqlState ? { sqlState: error.sqlState } : {}),
       ...(error.detail ? { detail: error.detail } : {}),
+      // What the failed transaction took back, and what the run had
+      // committed before it (absent for transaction: "none").
+      ...(error.outcome
+        ? {
+            rolledBack: error.outcome.rolledBack,
+            completed: error.outcome.completed,
+          }
+        : {}),
     };
   }
 
@@ -93,14 +106,17 @@ const runMigrationCLI = async (
     return;
   }
 
-  if (
-    parsed.values.help ||
-    (!parsed.positionals.length && !context.interactive)
-  ) {
+  // `--help` or `help`, with a command for its own help; without a terminal
+  // there is no dashboard to open, so no command at all asks for the list.
+  const requested =
+    requestedHelp(parsed) ??
+    (!parsed.positionals.length && !context.interactive ? help : undefined);
+
+  if (requested !== undefined) {
     output(
       context.pretty && !parsed.values.json && !parsed.values.sql
-        ? formatHelp(help, context.color)
-        : help,
+        ? formatHelp(requested, context.color)
+        : requested,
     );
 
     return;

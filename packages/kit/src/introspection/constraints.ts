@@ -26,7 +26,8 @@ import type {
   PulledCheck,
   PulledTable,
 } from "./pulled";
-import { type TableFacts, renameFix } from "./model";
+import { type TableFacts, renameFix, UNMANAGED_NOTE } from "./model";
+import { definitionText } from "../migrations/unmanaged";
 
 /** Warns, with a RENAME CONSTRAINT fix, when the primary key is not named `<table>_pkey`. */
 export const primaryKeyName = (
@@ -508,17 +509,30 @@ export const declareIndex = (
   tools: IndexTools,
   options: {
     exact?: boolean;
+    /** The index backs a constraint, which is reported (and listed as unmanaged) on its own. */
+    owned?: boolean;
     /** Notes for the index's `// pull:` comment. */
     comments?: readonly string[];
   },
 ): void => {
   const { table, declared, warn } = tools;
+  // An index of its own that stays undeclared is one drift would report as
+  // extra: it is listed as unmanaged.
   const skip = (reason: string) =>
     warn({
       code: "index",
       table: table.sqlName,
       object: row.index_name,
-      message: `index "${row.index_name}" is not declared: ${reason} (${row.definition})`,
+      message: `index "${row.index_name}" is not declared: ${reason} (${row.definition})${options.owned ? "" : `; ${UNMANAGED_NOTE}`}`,
+      ...(options.owned
+        ? {}
+        : {
+            unmanaged: {
+              table: table.sqlName,
+              index: row.index_name,
+              definition: definitionText(row.definition),
+            },
+          }),
     });
 
   if (row.nulls_not_distinct) {

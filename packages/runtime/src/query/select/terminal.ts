@@ -5,7 +5,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { currentFrame, currentHolders, runHolding } from "../../driver/serial";
-import { NotFoundError, TooManyRowsError } from "../../errors";
+import { NotFoundError, SymmetriaError, TooManyRowsError } from "../../errors";
 import { freeze } from "../plan/freeze";
 import {
   count,
@@ -303,8 +303,25 @@ export const deferredRead = <Value>(
   executor?: QueryExecutor,
 ): Promise<Value> => new DeferredRead(start, executor);
 
-export const readCount = (rows: readonly Record<string, unknown>[]): number =>
-  rows[0]!.count as number;
+/**
+ * The number a `count()` statement answered. PostgreSQL always answers
+ * `SELECT COUNT(*)` with one row, so none means the executor did not hand
+ * over the statement's result (a test double that answers every statement
+ * with `[]`). That is reported, not read as 0: an executor that drops
+ * results would otherwise make every table look empty.
+ */
+export const readCount = (rows: readonly Record<string, unknown>[]): number => {
+  const [row] = rows;
+
+  if (!row) {
+    throw new SymmetriaError(
+      "symmetria: count() received no row: a COUNT statement always answers with one row, so the executor did not return the statement's result. An executor that answers every statement with [] must answer this one with [{ count: 0 }]",
+      "SYMMETRIA_EXECUTOR_RESULT",
+    );
+  }
+
+  return row.count as number;
+};
 
 export const readExists = (rows: readonly Record<string, unknown>[]): boolean =>
   rows.length > 0;

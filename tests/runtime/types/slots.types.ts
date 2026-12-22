@@ -10,7 +10,14 @@ import {
   int,
   text,
   timestamptz,
+  TABLE,
 } from "../../../packages/runtime/src";
+import type {
+  NormalizeDefinitions,
+  ValidateDirectReferences,
+  ValidateSchema,
+  ValidateSlots,
+} from "../../../packages/runtime/src/schema/graph";
 
 type Equal<Actual, Expected> = [Actual] extends [Expected]
   ? [Expected] extends [Actual]
@@ -159,6 +166,17 @@ maybe(users.posts).setNull;
   const pets = table({ id: int.auto, owner: one(owners.pets) });
   // @ts-expect-error owners.toys is never claimed
   schema({ owners, pets });
+  type Unclaimed = Expect<
+    Equal<
+      ValidateSlots<{
+        owners: (typeof owners)[typeof TABLE]["columns"];
+        pets: (typeof pets)[typeof TABLE]["columns"];
+      }>,
+      {
+        readonly "A slot is never claimed; on the other table write one(<table>.<slot>), maybe(...) or many(...)": "owners.toys";
+      }
+    >
+  >;
 }
 
 {
@@ -171,6 +189,161 @@ maybe(users.posts).setNull;
   });
   // @ts-expect-error owners.pets is claimed twice
   schema({ owners, pets });
+
+  // Each mistake has its own sentence, with the names it is about.
+  type Written = {
+    owners: (typeof owners)[typeof TABLE]["columns"];
+    pets: (typeof pets)[typeof TABLE]["columns"];
+  };
+  type Twice = Expect<
+    Equal<
+      ValidateSchema<NormalizeDefinitions<Written>, Written>,
+      {
+        readonly "A slot is claimed twice; each reference needs a slot of its own, such as edited: many for maybe(<table>.edited)": "owners.pets";
+      }
+    >
+  >;
+  // Two references that both name the reverse side with .inverse(): no slot.
+  const keepers = table({ id: int.auto });
+  const animals = table({
+    id: int.auto,
+    owner: keepers.inverse("animals"),
+    keeper: keepers.inverse("animals"),
+  });
+  type Named = {
+    keepers: (typeof keepers)[typeof TABLE]["columns"];
+    animals: (typeof animals)[typeof TABLE]["columns"];
+  };
+  type Ambiguous = Expect<
+    Equal<
+      ValidateSchema<NormalizeDefinitions<Named>, Named>,
+      {
+        readonly "Name ambiguous inverse relations with .inverse()": "keepers.animals";
+      }
+    >
+  >;
+}
+
+{
+  // A reference to a table that is not in the schema names the reference.
+  const owners = table({ id: int.auto, pets: many });
+  const pets = table({ id: int.auto, owner: one(owners.pets) });
+  // @ts-expect-error owners is not passed to schema()
+  schema({ pets });
+  type Missing = Expect<
+    Equal<
+      ValidateDirectReferences<{
+        pets: (typeof pets)[typeof TABLE]["columns"];
+      }>,
+      {
+        readonly "A reference points at a table that is not in this schema; pass that table to schema() as well": "pets.owner";
+      }
+    >
+  >;
+}
+
+{
+  // Lookup tables with the same columns. A claim cannot say which of them it
+  // means, and does not need to: each of them declares the slot and gets one
+  // of the claims, and their rows have one type.
+  const statuses = table({ id: int.auto, name: text, tasks: many });
+  const priorities = table({ id: int.auto, name: text, tasks: many });
+  const tasks = table({
+    id: int.auto,
+    title: text,
+    status: one(statuses.tasks),
+    priority: maybe(priorities.tasks),
+  });
+  const board = schema({ statuses, priorities, tasks });
+  const listed = board.tasks(({ title, status, priority }) => ({
+    title,
+    status: status.name,
+    priority: priority.name,
+  }));
+  type Listed = Expect<
+    Equal<
+      Awaited<typeof listed>,
+      { title: string; status: string; priority: string | null }[]
+    >
+  >;
+  const counted = board.statuses(({ name, tasks }) => ({
+    name,
+    open: tasks.count(),
+    titles: tasks(({ title }) => ({ title })),
+  }));
+  type Counted = Expect<
+    Equal<
+      Awaited<typeof counted>,
+      { name: string; open: number; titles: { title: string }[] }[]
+    >
+  >;
+  type Task = Expect<
+    Equal<
+      typeof board.tasks.$row,
+      {
+        id: number;
+        title: string;
+        statusId: number;
+        priorityId: number | null;
+      }
+    >
+  >;
+  board.tasks.insert({ title: "a", statusId: 1 });
+  board.tasks.insert([{ title: "a", statusId: 1, priorityId: 2 }]);
+  board.tasks.insert({ title: "a", status: { connect: 1 } });
+  board.tasks({ where: ({ status }) => status.name.is("open") });
+  // @ts-expect-error a status is required
+  board.tasks.insert({ title: "a" });
+
+  // One of the tables is left without a claim: both are named, since the
+  // types cannot tell which.
+  const levels = table({ id: int.auto, name: text, tasks: many });
+  const single = table({ id: int.auto, status: one(statuses.tasks) });
+  // @ts-expect-error statuses.tasks or levels.tasks is never claimed
+  schema({ statuses, levels, tasks: single });
+  type Left = Expect<
+    Equal<
+      ValidateSlots<{
+        statuses: (typeof statuses)[typeof TABLE]["columns"];
+        levels: (typeof levels)[typeof TABLE]["columns"];
+        tasks: (typeof single)[typeof TABLE]["columns"];
+      }>,
+      {
+        readonly "A slot is never claimed; on the other table write one(<table>.<slot>), maybe(...) or many(...)":
+          | "statuses.tasks"
+          | "levels.tasks";
+      }
+    >
+  >;
+
+  // More claims than tables.
+  const crowded = table({
+    id: int.auto,
+    first: one(statuses.tasks),
+    second: one(priorities.tasks),
+    third: maybe(statuses.tasks),
+  });
+  // @ts-expect-error three claims for the slot of two tables
+  schema({ statuses, priorities, tasks: crowded });
+
+  // A reference that claims no slot cannot be shared out like that.
+  const kinds = table({ id: int.auto, name: text });
+  const sorts = table({ id: int.auto, name: text });
+  const items = table({ id: int.auto, kind: kinds });
+  // @ts-expect-error kinds and sorts have the same columns
+  schema({ kinds, sorts, items });
+  type Plain = Expect<
+    Equal<
+      ValidateDirectReferences<{
+        kinds: (typeof kinds)[typeof TABLE]["columns"];
+        sorts: (typeof sorts)[typeof TABLE]["columns"];
+        items: (typeof items)[typeof TABLE]["columns"];
+      }>,
+      {
+        readonly "Ambiguous table reference: several tables have the same columns; claim a slot with one(<table>.<slot>), use a keyed callback or branded primary keys": "items.kind";
+      }
+    >
+  >;
 }
 
 {

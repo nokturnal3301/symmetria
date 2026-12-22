@@ -29,7 +29,7 @@ test("a to-one condition relation joins LEFT on its first match by primary key",
     .toSQL();
 
   expect(sql).toContain(
-    'LEFT JOIN "users" AS "__symmetria_path_0" ON "__symmetria_path_0"."id" = (SELECT "__symmetria_path_0_2"."id" AS "id"\nFROM "users" AS "__symmetria_path_0_2"\nWHERE "posts"."author_name" = "__symmetria_path_0_2"."name"\nORDER BY "__symmetria_path_0_2"."id" ASC\nLIMIT 1)',
+    'LEFT JOIN "users" AS "author" ON "author"."id" = (SELECT "author_2"."id" AS "id"\nFROM "users" AS "author_2"\nWHERE "posts"."author_name" = "author_2"."name"\nORDER BY "author_2"."id" ASC\nLIMIT 1)',
   );
   expect(
     model
@@ -47,9 +47,7 @@ test("a to-one condition relation joins LEFT on its first match by primary key",
     model
       .posts((post) => ({ author: post.author((user) => ({ id: user.id })) }))
       .toSQL().sql,
-  ).toContain(
-    'WHERE "__symmetria_aggregate_0"."id" = (SELECT "__symmetria_aggregate_0_2"."id" AS "id"',
-  );
+  ).toContain('WHERE "author"."id" = (SELECT "author_2"."id" AS "id"');
 });
 
 test("a to-one condition relation needs a primary key on its target", () => {
@@ -107,7 +105,7 @@ test("to-many condition relations nest, aggregate and quantify through the predi
     .toSQL().sql;
 
   expect(nested).toContain(
-    'FROM "comments" AS "__symmetria_aggregate_0"\nWHERE "__symmetria_aggregate_0"."post_title" = "posts"."title"',
+    'FROM "comments" AS "mentions"\nWHERE "mentions"."post_title" = "posts"."title"',
   );
   expect(nested).toContain("COUNT(*)");
   expect(
@@ -133,7 +131,7 @@ test("inverse() exposes the relation from the target table as a collection", () 
     `("${alias}"."reviewer_name" = "users"."name" AND "users"."id" IS NOT NULL AND NOT EXISTS (SELECT 1 AS "present"\nFROM "users" AS "users_2"\nWHERE "${alias}"."reviewer_name" = "users_2"."name" AND "users_2"."id" < "users"."id"))`;
 
   expect(sql).toContain(
-    `FROM "posts" AS "__symmetria_aggregate_0"\nWHERE ${firstMatch("__symmetria_aggregate_0")}`,
+    `FROM "posts" AS "reviewed"\nWHERE ${firstMatch("reviewed")}`,
   );
   // In every form: counts, quantifiers, join helpers and write filters.
   for (const query of [
@@ -149,9 +147,7 @@ test("inverse() exposes the relation from the target table as a collection", () 
       where: (user) => user.reviewed.every((post) => post.title.is("x")),
     }),
   ]) {
-    expect(query.toSQL().sql).toContain(
-      `WHERE ${firstMatch("__symmetria_aggregate_0")}`,
-    );
+    expect(query.toSQL().sql).toContain(`WHERE ${firstMatch("reviewed")}`);
   }
   expect(
     model
@@ -168,7 +164,7 @@ test("inverse() exposes the relation from the target table as a collection", () 
       .users((user) => ({ total: user.reviewed.count() }))
       .toSQL().sql,
   ).toContain(
-    'WHERE "__symmetria_aggregate_0"."reviewer_name" = "users_2"."name" AND "users_2"."active" = $1 AND "users_2"."id" < "users"."id"',
+    'WHERE "reviewed"."reviewer_name" = "users_2"."name" AND "users_2"."active" = $1 AND "users_2"."id" < "users"."id"',
   );
   // A many() relation's inverse lists every match, as before.
   const notes = table({ id: int.auto, topic: text });
@@ -183,9 +179,7 @@ test("inverse() exposes the relation from the target table as a collection", () 
     schema({ notes, tags })
       .notes((note) => ({ total: note.tags.count() }))
       .toSQL().sql,
-  ).toContain(
-    'WHERE "notes"."topic" = "__symmetria_aggregate_0"."topic") AS "total"',
-  );
+  ).toContain('WHERE "notes"."topic" = "tags"."topic") AS "total"');
 });
 
 test("scoped predicates are ANDed into the condition JOIN", () => {
@@ -196,7 +190,7 @@ test("scoped predicates are ANDed into the condition JOIN", () => {
 
   // The first match is picked among the rows the scope admits.
   expect(sql).toContain(
-    'WHERE "posts"."author_name" = "__symmetria_path_0_2"."name" AND "__symmetria_path_0_2"."active" = $1\nORDER BY "__symmetria_path_0_2"."id" ASC\nLIMIT 1) AND "__symmetria_path_0"."active" = $2)',
+    'WHERE "posts"."author_name" = "author_2"."name" AND "author_2"."active" = $1\nORDER BY "author_2"."id" ASC\nLIMIT 1) AND "author"."active" = $2)',
   );
 });
 
@@ -275,7 +269,7 @@ test("keyed links, plain records and thunks all name their target", () => {
 
   expect(
     keyed.posts((post) => ({ author: post.author.name })).toSQL().sql,
-  ).toContain('WHERE "posts"."author_name" = "__symmetria_path_0_2"."name"');
+  ).toContain('WHERE "posts"."author_name" = "author_2"."name"');
 
   const people = { id: int.auto, name: text };
   const notes = table({ id: int.auto, owner: text }).relations(

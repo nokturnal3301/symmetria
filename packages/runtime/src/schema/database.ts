@@ -1,4 +1,4 @@
-import type { TraitedRow } from "../query/expressions";
+import type { Condition, TraitedRow } from "../query/expressions";
 import type { Column } from "./column";
 import type { Casing, SchemaSnapshot } from "./assembly";
 import type { PrimaryKeyNames, TABLE_SEARCH, TABLE_UNIQUE_KEYS } from "./table";
@@ -8,7 +8,6 @@ import type {
   QueryExecutor,
   Driver,
   Columns,
-  Predicate,
 } from "../query/select";
 import type {
   IndexDefinition,
@@ -113,16 +112,35 @@ export type NestedOne<
   By extends string | undefined = undefined,
 > =
   | {
+      /**
+       * Links an existing row, named by its primary key's value or by an object
+       * of one unique key. A missing row rejects with `NotFoundError`.
+       *
+       * @example
+       * await db.posts.insert({ title: "Linked", author: { connect: 1 } });
+       */
       connect: ConnectValue<Definition, TableName, By>;
       create?: undefined;
       connectOrCreate?: undefined;
     }
   | {
+      /**
+       * Inserts the related row with this one, in the same transaction.
+       *
+       * @example
+       * await db.posts.insert({ title: "With its author", author: { create: { email: "ed@x.io", name: "Ed" } } });
+       */
       create: NestedInsert<Definition, Relations, TableName, Omitted>;
       connect?: undefined;
       connectOrCreate?: undefined;
     }
   | {
+      /**
+       * Links the row that has this unique key, or inserts it when there is none.
+       *
+       * @example
+       * await db.posts.insert({ title: "Tagged", authorId: 1, tags: { connectOrCreate: [{ label: "sql" }] } });
+       */
       connectOrCreate: Omit<Insert<Definition, TableName>, Omitted>;
       connect?: undefined;
       create?: undefined;
@@ -207,6 +225,7 @@ export type NestedInsert<
         }
           ? Many extends true
             ? {
+                /** Links existing rows, each named by its key. */
                 connect?:
                   | readonly ConnectValue<
                       Definition,
@@ -214,6 +233,9 @@ export type NestedInsert<
                       ThroughBy<Definition, Origin>
                     >[]
                   | undefined;
+                /**
+                 * Inserts the related rows with this one, in the same transaction.
+                 */
                 create?:
                   | readonly NestedInsert<
                       Definition,
@@ -224,6 +246,9 @@ export type NestedInsert<
                         : never
                     >[]
                   | undefined;
+                /**
+                 * For each entry, links the row that has its unique key or inserts it.
+                 */
                 connectOrCreate?:
                   | readonly Omit<
                       Insert<Definition, Target>,
@@ -244,6 +269,13 @@ export type NestedInsert<
           : never);
   };
 
+/** No further arguments for an array that is not an array of rows; otherwise more than a call has. */
+type InvalidRows<Source, Row> = [Source] extends [readonly unknown[]]
+  ? [Source] extends [readonly Row[]]
+    ? [never, never]
+    : []
+  : [never, never];
+
 export type SchemaOptions<
   Rows extends Record<string, Record<string, unknown>> = Record<
     string,
@@ -254,7 +286,12 @@ export type SchemaOptions<
     IndexDefinition
   >,
 > = {
+  /** A function that runs a compiled statement, in place of a driver. */
   readonly executor?: QueryExecutor;
+  /**
+   * A connection pool for the schema itself; `createDatabase({ schema, driver })`
+   * binds one to a schema declared without it.
+   */
   readonly driver?: Driver;
   /** PostgreSQL extensions the schema needs (for example `["vector"]`); migrations create them first. */
   readonly extensions?: readonly string[];
@@ -263,8 +300,42 @@ export type SchemaOptions<
    * `created_at`, `author` → `author_id`. `"preserve"`: keys are used as written,
    * `author` → `authorId`, the convention of databases created by Prisma.
    * `.named()` on a table or column overrides either rule.
+   *
+   * @example
+   * schema({ user: table({ id: int.auto, createdAt: timestamptz.now }).named("User") }, { casing: "preserve" });
    */
   readonly casing?: Casing;
+  /**
+   * `false` promises that no table of this schema has a PostgreSQL row-level
+   * security policy that hides rows from the roles the application connects
+   * as, and that the foreign keys it declares are enforced, as migrations
+   * create them. A row that a required foreign key points at can then always
+   * be read, so a JOIN that would only prove it exists is left out or made
+   * after the page is cut: `count()` and `exists()` of a list no longer join
+   * what only its fields read, a many-to-many `count()`, `exists()`, `some()`
+   * and `none()` read the link table alone, and a `limit`/`offset` page
+   * joins required relations for its own rows only. A JOIN to a table with a
+   * `$scope()` always stays. Left out (the default), every such JOIN stays,
+   * so a row whose related row a policy hides is still left out.
+   *
+   * `true` says that policies do hide rows of these tables from the roles
+   * the application connects as. It changes no result, only how relation
+   * aggregates of a read without `where` or `limit` are computed: per parent
+   * row returned, where a schema that says nothing or `false` groups the
+   * related rows of the whole table once, which reads every related row the
+   * role can see, also those of parents the policy hides.
+   *
+   * @example
+   * schema({ users, tags, posts }, { rowSecurity: false });
+   */
+  readonly rowSecurity?: boolean;
+  /**
+   * Indexes declared for the whole schema, by their SQL names. The callback
+   * receives every table's columns, a junction table's too.
+   *
+   * @example
+   * schema({ users, tags, posts }, { indexes: ({ posts }) => ({ posts_views_idx: index(posts.views) }) });
+   */
   readonly indexes?: (
     scope: {
       readonly [TableName in keyof Rows]: Columns<
@@ -305,8 +376,82 @@ export type SchemaKeys<Indexes, TableName extends string> = {
 export type ScopeDefinitions<Definition extends SchemaDefinitions> = {
   readonly [TableName in StringKeys<Definition>]?: (
     columns: Columns<QueryRows<Definition>[TableName]>,
-  ) => Predicate;
+  ) => Condition;
 };
+
+/**
+ * A table of a database, as `db.posts` is. Its name is what TypeScript writes
+ * for a table exported by itself (`export const posts = db.posts`) when a
+ * project emits declaration files: the same type without a name is written
+ * out member by member, which no declaration file can hold. The table comes
+ * first among the type parameters, as a query's does in `Query`.
+ */
+export type DatabaseTable<
+  TableName extends StringKeys<Definition> & StringKeys<Relations>,
+  Definition extends SchemaDefinitions,
+  Relations extends RelationMap = RelationGraph<Definition>,
+  Indexes = {},
+> = QueryTable<
+  QueryRows<Definition>,
+  Relations,
+  TableName,
+  Insert<Definition, TableName>,
+  PrimaryKeyNames<Definition[TableName]>[number] &
+    keyof QueryRows<Definition>[TableName] &
+    string,
+  UniqueKeys<Definition[TableName]> & SchemaKeys<Indexes, TableName>
+> & {
+  readonly insert: {
+    /** Several rows, each with its related rows. */
+    (
+      values: readonly NestedInsert<Definition, Relations, TableName>[],
+    ): NestedInsertQuery<QueryRows<Definition>[TableName], TableName, false>;
+    /**
+     * One row with its related rows, in one transaction. A relation takes
+     * `{ connect }` (an existing row, by key), `{ create }` (a new row) or
+     * `{ connectOrCreate }`; a to-many relation takes lists of them. Give the
+     * relation or its key column (`author` or `authorId`), never both.
+     *
+     * @example
+     * const post = await db.posts
+     *   .insert({ title: "Nested", author: { connect: 1 }, tags: { connectOrCreate: [{ label: "sql" }] } })
+     *   .returning("id");
+     */
+    (
+      values: NestedInsert<Definition, Relations, TableName>,
+    ): NestedInsertQuery<QueryRows<Definition>[TableName], TableName, true>;
+    // Never the signature of a valid call: those match one above. It is
+    // there for the error of an array of rows with a wrong or missing
+    // field. TypeScript reports a mistake against the last signature it
+    // could call, which without this one is the single row, and "the array
+    // is not a row" names no field. For anything but such an array this
+    // signature asks for more arguments than a call has, so it is left
+    // out. (A plain comment: as JSDoc it would be what a hover shows.)
+    <Source>(
+      values: Source &
+        readonly NestedInsert<Definition, Relations, TableName>[],
+      ...invalid: InvalidRows<
+        Source,
+        NestedInsert<Definition, Relations, TableName>
+      >
+    ): NestedInsertQuery<QueryRows<Definition>[TableName], TableName, false>;
+  };
+  /** The table's SQL name. */
+  readonly $name: string;
+} & (Definition[TableName] extends { readonly [TABLE_SEARCH]: infer Searches }
+    ? {
+        readonly search: TableSearch<
+          QueryRows<Definition>,
+          Relations,
+          TableName,
+          Searches
+        >;
+      }
+    : unknown) & {
+    /** Type-only row and insert shapes. */
+    readonly $row: Row<Definition, TableName>;
+    readonly $insert: Insert<Definition, TableName>;
+  };
 
 export type Database<
   Definition extends SchemaDefinitions,
@@ -315,44 +460,23 @@ export type Database<
   Indexes = {},
 > = {
   readonly [TableName in StringKeys<Definition> &
-    StringKeys<Relations>]: QueryTable<
-    QueryRows<Definition>,
-    Relations,
+    StringKeys<Relations>]: DatabaseTable<
     TableName,
-    Insert<Definition, TableName>,
-    PrimaryKeyNames<Definition[TableName]>[number] &
-      keyof QueryRows<Definition>[TableName] &
-      string,
-    UniqueKeys<Definition[TableName]> & SchemaKeys<Indexes, TableName>
-  > & {
-    readonly insert: {
-      (
-        values: readonly NestedInsert<Definition, Relations, TableName>[],
-      ): NestedInsertQuery<QueryRows<Definition>[TableName], TableName, false>;
-      (
-        values: NestedInsert<Definition, Relations, TableName>,
-      ): NestedInsertQuery<QueryRows<Definition>[TableName], TableName, true>;
-    };
-    readonly $name: string;
-  } & (Definition[TableName] extends { readonly [TABLE_SEARCH]: infer Searches }
-      ? {
-          readonly search: TableSearch<
-            QueryRows<Definition>,
-            Relations,
-            TableName,
-            Searches
-          >;
-        }
-      : unknown) & {
-      /** Type-only row and insert shapes. */
-      readonly $row: Row<Definition, TableName>;
-      readonly $insert: Insert<Definition, TableName>;
-    };
+    Definition,
+    Relations,
+    Indexes
+  >;
 } & {
   readonly [SCHEMA_BIND]: (
     driver: Driver,
   ) => Database<Definition, Relations, Indexes>;
-  /** Tenant or visibility filters that follow the tables into joins, paths, collections and writes. */
+  /**
+   * Tenant or visibility filters that follow the tables into joins, paths, collections and writes.
+   *
+   * @example
+   * const mine = db.$scope({ posts: ({ authorId }) => authorId.is(7) });
+   * mine.posts({ where: { state: "draft" } }); // => "author_id" = $1 AND "posts"."state" = $2
+   */
   $scope: (
     scopes: ScopeDefinitions<Definition>,
   ) => Database<Definition, Relations, Indexes>;
@@ -360,6 +484,14 @@ export type Database<
    * Several reads as one statement: one round trip, one snapshot of the data.
    * The callback returns them at once, as an array or an object:
    * `db.$batch((db) => [db.users.get(1), db.posts({ limit: 10 }), db.posts.count()])`.
+   *
+   * Not `$transaction([...])`.
+   *
+   * @example
+   * const { items, total } = await db.$batch((db) => ({
+   *   items: db.posts({ orderBy: { id: "desc" }, limit: 20 }),
+   *   total: db.posts.count(),
+   * }));
    */
   $batch: <
     const Reads extends readonly unknown[] | Readonly<Record<string, unknown>>,
@@ -368,9 +500,42 @@ export type Database<
       database: BatchDatabase<Definition, Relations, Indexes>,
     ) => Reads,
   ) => Promise<{ -readonly [Key in keyof Reads]: Awaited<Reads[Key]> }>;
+  /**
+   * The schema as plain data (tables, columns, relations, indexes), as
+   * migrations and other tools read it.
+   */
   $snapshot: () => SchemaSnapshot;
+  /**
+   * Closes the driver's connection pool. Call it once, when the process is
+   * done with the database.
+   *
+   * @example
+   * await db.$close();
+   */
   $close: () => Promise<void>;
+  /**
+   * The `CREATE INDEX` statements of the declared indexes, to print with
+   * `toSQL()` or run with `execute()`: for a database kept without migrations.
+   *
+   * @example
+   * await db.$createIndexes({ ifNotExists: true }).execute();
+   */
   $createIndexes: (options?: CreateIndexesOptions) => IndexQuery;
+  /**
+   * Runs the callback in a transaction: its result is returned after COMMIT,
+   * and a throw rolls back. Use `tx` for every statement inside; `db` there
+   * runs outside the transaction. It takes a callback, not a list. Options:
+   * `isolationLevel`, `readOnly`, `deferrable`, `retries`, `retryDelayMs`.
+   *
+   * @example
+   * const post = await db.$transaction(
+   *   async (tx) => {
+   *     const ada = await tx.users.insert({ email: "ada@x.io", name: "Ada" }).returning("id");
+   *     return tx.posts.insert({ title: "First", authorId: ada.id }).returning();
+   *   },
+   *   { retries: 3, isolationLevel: "serializable" },
+   * );
+   */
   $transaction: <Result>(
     callback: (
       transaction: TransactionDatabase<Definition, Relations, Indexes>,
@@ -433,6 +598,15 @@ export type TransactionDatabase<
   readonly $scope: (
     scopes: ScopeDefinitions<Definition>,
   ) => TransactionDatabase<Definition, Relations, Indexes>;
+  /**
+   * A savepoint inside the transaction: a throw in its callback rolls back to
+   * it, and the outer transaction goes on if the error is caught.
+   *
+   * @example
+   * await db.$transaction(async (tx) => {
+   *   await tx.$transaction((inner) => inner.posts.byId(1).delete()).catch(() => {});
+   * });
+   */
   readonly $transaction: <Result>(
     callback: (
       transaction: TransactionDatabase<Definition, Relations, Indexes>,
@@ -445,7 +619,14 @@ export type TransactionDatabase<
   ) => IndexQuery;
 };
 
-/** Infer the transaction or savepoint context from a schema or connected database. */
+/**
+ * Infer the transaction or savepoint context from a schema or connected database.
+ *
+ * @example
+ * import type { Transaction } from "symmetria";
+ * const publish = (tx: Transaction<typeof db>, id: number) => tx.posts.byId(id).update({ state: "published" });
+ * await db.$transaction((tx) => publish(tx, 1));
+ */
 export type Transaction<
   DatabaseInstance extends {
     readonly $transaction: (...argumentsList: never[]) => Promise<unknown>;

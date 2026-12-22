@@ -31,13 +31,23 @@ import {
   SEARCH_IMPORTS,
   VECTOR_IMPORTS,
 } from "../../../packages/kit/src/introspection/names";
-import { migrationSnapshot } from "../../../packages/kit/src";
+import { inspectDrift, migrationSnapshot } from "../../../packages/kit/src";
+import {
+  definitionText,
+  unmanagedObjects,
+} from "../../../packages/kit/src/migrations/unmanaged";
 import {
   int,
   schema,
   table as declaredTable,
 } from "../../../packages/runtime/src";
 import { withMigrationDirectory } from "../../support/directories";
+
+/** What a warning says of an object `pull` lists as unmanaged. */
+const UNMANAGED_NOTE =
+  "it stays in the database as it is and is listed in the module's `unmanaged` export, which the migration config takes; migrations do not create it";
+const UNMANAGED_LISTED =
+  "it is listed in the module's `unmanaged` export, which the migration config takes, so drift and adopt leave it as it is";
 
 type Column = {
   name: string;
@@ -1664,11 +1674,24 @@ describe("pull: columns", () => {
     ).toEqual(
       kept.map(
         (key) =>
-          `"notes.${snake(key)}_words" is a generated column; the schema declares a plain column, so a migration from this module would drop the stored documents and add an empty column that nothing fills`,
+          `"notes.${snake(key)}_words" is a generated column, which the schema cannot declare: it is declared as a plain column, and its expression stays in the database as it is, listed in the module's \`unmanaged\` export, which the migration config takes. Migrations do not create the expression: a database built from them gets a plain column that nothing fills (no stored documents), unless a migration with custom SQL adds it. The database computes the column, so never write it`,
       ),
     );
-    expect(renderSchema(model)).toContain(
-      "lowerWords: tsvector.nullable, // pull: generated column; the expression is not declared: a migration from this module would rebuild the column empty",
+    // Each is listed with the expression the database computes it from.
+    expect(model.unmanaged).toHaveLength(kept.length);
+    expect(model.unmanaged[0]).toEqual({
+      table: "notes",
+      column: "lower_words",
+      generated: expect.stringContaining("to_tsvector('simple'::regconfig"),
+    });
+
+    const source = renderSchema(model);
+
+    expect(source).toContain(
+      "lowerWords: tsvector.nullable, // pull: generated column: the database computes it, so never write it; its expression is not declared and is listed in `unmanaged`",
+    );
+    expect(source).toContain(
+      `export const unmanaged = [\n  { table: "notes", column: "lower_words", generated: ${JSON.stringify((model.unmanaged[0] as { generated: string }).generated)} },`,
     );
   });
 });
@@ -1776,12 +1799,12 @@ describe("pull: what the schema cannot declare", () => {
       [
         "row-security",
         "notes",
-        '"notes" has row-level security enabled with policies "notes_owner", "notes_read"; the schema declares neither, so a database built from this schema leaves every row of the table visible and writable',
+        '"notes" has row-level security enabled with policies "notes_owner", "notes_read"; the schema declares neither, so a database built from this schema leaves every row of the table visible and writable. Do not pass rowSecurity: false to schema() unless the application always connects as a role the policies do not apply to: that option promises that no policy hides rows, and count() and exists() then leave out the JOINs that would notice a hidden row. With the option, drift reports the table until the migration config vouches for it: unmanaged: [{ table: "notes", rowSecurity: true }]',
       ],
       [
         "row-security",
         "people",
-        '"people" has row-level security enabled without policies; the schema declares neither, so a database built from this schema leaves every row of the table visible and writable',
+        '"people" has row-level security enabled without policies; the schema declares neither, so a database built from this schema leaves every row of the table visible and writable. Do not pass rowSecurity: false to schema() unless the application always connects as a role the policies do not apply to: that option promises that no policy hides rows, and count() and exists() then leave out the JOINs that would notice a hidden row. With the option, drift reports the table until the migration config vouches for it: unmanaged: [{ table: "people", rowSecurity: true }]',
       ],
       [
         "row-security",
@@ -1810,6 +1833,12 @@ describe("pull: what the schema cannot declare", () => {
       "people",
       "staff",
     ]);
+    // pull warns of row-level security and never vouches for it: which role
+    // the application connects as is not something the database can say.
+    expect(model.unmanaged).toEqual([]);
+    expect(renderSchema(model, { module: runtime })).not.toContain(
+      "rowSecurity",
+    );
   });
 
   test("a sequence shared between columns keeps its default and gets no identity fix", () => {
@@ -2005,17 +2034,17 @@ describe("pull: what the schema cannot declare", () => {
       [
         "unique-constraint",
         "held_a_b_key",
-        'multi-column unique constraint "held_a_b_key" (a, b) is DEFERRABLE INITIALLY DEFERRED, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the transaction: a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared',
+        `multi-column unique constraint "held_a_b_key" (a, b) is DEFERRABLE INITIALLY DEFERRED, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the transaction: a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared; ${UNMANAGED_LISTED}`,
       ],
       [
         "unique-constraint",
         "late_a_b_key",
-        'multi-column unique constraint "late_a_b_key" (a, b) is DEFERRABLE, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the statement (or of the transaction, after SET CONSTRAINTS): a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared',
+        `multi-column unique constraint "late_a_b_key" (a, b) is DEFERRABLE, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the statement (or of the transaction, after SET CONSTRAINTS): a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared; ${UNMANAGED_LISTED}`,
       ],
       [
         "unique-constraint",
         "nulls_a_b_key",
-        'multi-column unique constraint "nulls_a_b_key" (a, b) is NULLS NOT DISTINCT, which the schema cannot declare; the constraint stays undeclared, and a database built from this schema lacks it',
+        `multi-column unique constraint "nulls_a_b_key" (a, b) is NULLS NOT DISTINCT, which the schema cannot declare; the constraint stays undeclared, and a database built from this schema lacks it; ${UNMANAGED_LISTED}`,
       ],
       [
         "index",
@@ -2053,7 +2082,246 @@ describe("pull: what the schema cannot declare", () => {
     }
 
     expect(source).not.toContain("nulls_a_b_key:");
+    // The constraints no SQL can make match are listed as unmanaged, each
+    // once (the NULLS NOT DISTINCT one has two warnings); the plain one has a
+    // fix, and what drift does not compare (rules, storage) is not listed.
+    expect(model.unmanaged).toEqual([
+      { table: "held", constraint: "held_a_b_key", definition: "held_a_b_key" },
+      { table: "late", constraint: "late_a_b_key", definition: "late_a_b_key" },
+      {
+        table: "nulls",
+        constraint: "nulls_a_b_key",
+        definition: "nulls_a_b_key",
+      },
+    ]);
   });
+
+  test("an unmanaged list is checked before anything is compared, and its definitions read on one line without the table's schema", async () => {
+    const queries: string[] = [];
+    const drift = (unmanaged: unknown) =>
+      inspectDrift({
+        execute: async ({ sql }) => {
+          queries.push(sql);
+
+          return [];
+        },
+        snapshot: migrationSnapshot(
+          schema({ items: declaredTable({ id: int }) }).$snapshot(),
+        ),
+        unmanaged: unmanaged as never,
+      });
+
+    for (const [list, problem] of [
+      ["events.shout", "expected an array of { table, column }"],
+      [[null], "entry 1 (null) is not an object"],
+      [[{ table: "", column: "shout" }], "names no table"],
+      [[{ table: "events", column: 5 }], "has a column that is not a name"],
+      [
+        [{ table: "events", rowSecurity: "on" }],
+        "has a rowSecurity that is not true",
+      ],
+      [
+        [{ table: "events", rowSecurity: true, column: "shout" }],
+        "names column and rowSecurity at once",
+      ],
+      [
+        [{ table: "events", constraint: "c", generated: "x" }],
+        'has "generated", which a constraint entry does not take',
+      ],
+      [
+        [{ table: "events", index: "i", definition: 5 }],
+        "has a definition that is not text",
+      ],
+    ] as const) {
+      const error = await drift(list).then(
+        () => undefined,
+        (failure: Error) => failure,
+      );
+
+      expect(error?.message).toStartWith("symmetria: invalid unmanaged: ");
+      expect(error?.message).toContain(problem);
+    }
+
+    expect(queries).toEqual([]);
+    expect(
+      unmanagedObjects(
+        [{ table: "events", column: "shout", reason: "kept by the reports" }],
+        "unmanaged in the config",
+      ),
+    ).toEqual([
+      { table: "events", column: "shout", reason: "kept by the reports" },
+    ]);
+    expect(unmanagedObjects(undefined)).toEqual([]);
+    expect(
+      definitionText(
+        'CREATE UNIQUE INDEX "Odd Name" ON ONLY "My Schema"."My Table"\n  USING btree (a,\n  b)',
+      ),
+    ).toBe(
+      'CREATE UNIQUE INDEX "Odd Name" ON ONLY "My Table" USING btree (a, b)',
+    );
+    // A constraint's definition has no schema to leave out.
+    expect(definitionText("FOREIGN KEY (a)  REFERENCES other.t(id)")).toBe(
+      "FOREIGN KEY (a) REFERENCES other.t(id)",
+    );
+  });
+
+  test("what drift would report and no SQL fixes is listed as unmanaged and exported; comments are counted", () =>
+    withMigrationDirectory(async (directory) => {
+      const built = catalog([
+        {
+          name: "items",
+          primaryKey: ["order_id", "line_no"],
+          columns: [
+            { name: "order_id", type: "bigint" },
+            { name: "line_no", type: "smallint" },
+          ],
+        },
+        {
+          name: "events",
+          primaryKey: ["id"],
+          columns: [
+            { name: "id", type: "integer", identity: "a" },
+            { name: "order_id", type: "bigint" },
+            { name: "line_no", type: "smallint" },
+            { name: "title", type: "text" },
+            {
+              name: "shout",
+              type: "text",
+              nullable: true,
+              generated: true,
+              default: "upper(title)",
+            },
+          ],
+          indexes: [
+            { name: "events_title_bloom", keys: ["title"], method: "bloom" },
+          ],
+        },
+      ]);
+      const extra = (
+        entry: Pick<CatalogConstraint, "name" | "kind" | "columns"> &
+          Partial<CatalogConstraint>,
+      ) =>
+        built.constraints.push({
+          ...built.constraints[0]!,
+          table_name: "events",
+          ...entry,
+        });
+
+      extra({
+        name: "events_order_id_line_no_fkey",
+        kind: "f",
+        columns: ["order_id", "line_no"],
+        reference_table: "items",
+        reference_columns: ["order_id", "line_no"],
+        on_delete: "c",
+        on_update: "a",
+        match: "s",
+        definition:
+          "FOREIGN KEY (order_id, line_no)\n  REFERENCES items(order_id, line_no) ON DELETE CASCADE",
+      });
+      extra({
+        name: "events_title_excl",
+        kind: "x",
+        columns: ["title"],
+        definition: "EXCLUDE USING gist (title WITH =)",
+      });
+      built.comments = [
+        { table_name: "events", column_name: null },
+        { table_name: "events", column_name: "title" },
+        { table_name: "items", column_name: "line_no" },
+      ];
+
+      const model = buildPulledSchema(built);
+      const unmanaged = [
+        {
+          table: "events",
+          constraint: "events_order_id_line_no_fkey",
+          // On one line, as drift compares it.
+          definition:
+            "FOREIGN KEY (order_id, line_no) REFERENCES items(order_id, line_no) ON DELETE CASCADE",
+        },
+        { table: "events", column: "shout", generated: "upper(title)" },
+        {
+          table: "events",
+          constraint: "events_title_excl",
+          definition: "EXCLUDE USING gist (title WITH =)",
+        },
+        {
+          table: "events",
+          index: "events_title_bloom",
+          definition: "CREATE INDEX events_title_bloom",
+        },
+      ];
+
+      expect(model.unmanaged).toEqual(unmanaged);
+      // Each warning carries the entry listed for its object.
+      expect(
+        model.warnings.flatMap((warning): unknown[] =>
+          warning.unmanaged ? [[warning.code, warning.unmanaged]] : [],
+        ),
+      ).toEqual(
+        ["foreign-key", "generated-column", "exclusion", "index"].map(
+          (code, position) => [code, unmanaged[position]],
+        ),
+      );
+      expect(
+        model.warnings
+          .filter((warning) =>
+            ["foreign-key", "exclusion", "index", "comment"].includes(
+              warning.code,
+            ),
+          )
+          .map((warning) => warning.message),
+      ).toEqual([
+        `foreign key "events_order_id_line_no_fkey" is kept as a plain column: composite foreign keys are not supported; ${UNMANAGED_NOTE}`,
+        `exclusion constraint "events_title_excl" cannot be declared; ${UNMANAGED_NOTE}`,
+        `index "events_title_bloom" is not declared: unsupported access method bloom (CREATE INDEX events_title_bloom); ${UNMANAGED_NOTE}`,
+        '3 comments (1 on a table, 2 on columns) are not carried over: the schema has no place for COMMENT ON text, so the generated module does not hold them and a database built from this schema lacks them; the database keeps its comments ("events", "events.title", "items.line_no")',
+      ]);
+
+      // The module exports the list as plain data, after the schema.
+      const source = renderSchema(model, { module: runtime });
+      const path = join(directory, "schema.ts");
+      await writeFile(path, source);
+      const loaded = await import(pathToFileURL(path).href);
+
+      expect(loaded.unmanaged).toEqual(unmanaged);
+      expect(source).toContain(
+        " * Pass the list to the migration config, `defineMigrationConfig({ schema: appSchema, unmanaged })`,",
+      );
+      expect(source).toContain(
+        "shout: text.nullable, // pull: generated column: the database computes it, so never write it; its expression is not declared and is listed in `unmanaged`",
+      );
+      expect(source.indexOf("export const unmanaged = [")).toBeGreaterThan(
+        source.indexOf("export const appSchema = schema("),
+      );
+      // A schema exported under the list's name keeps it.
+      expect(
+        renderSchema(model, { module: runtime, exportName: "unmanaged" }),
+      ).toContain("export const unmanagedObjects = [");
+      // A database without such objects gets no list, and one comment reads so.
+      expect(
+        renderSchema(
+          buildPulledSchema(
+            catalog([
+              {
+                name: "items",
+                primaryKey: ["id"],
+                columns: [{ name: "id", type: "integer", identity: "a" }],
+              },
+            ]),
+          ),
+        ),
+      ).not.toContain("unmanaged");
+      expect(
+        buildPulledSchema({
+          ...built,
+          comments: [{ table_name: "items", column_name: null }],
+        }).warnings.find((warning) => warning.code === "comment")?.message,
+      ).toBe(
+        '1 comment (1 on a table) is not carried over: the schema has no place for COMMENT ON text, so the generated module does not hold it and a database built from this schema lacks it; the database keeps its comment ("items")',
+      );
+    }));
 });
 
 describe("pull: tables and relations", () => {
@@ -2207,6 +2475,245 @@ describe("pull: tables and relations", () => {
     expect(
       model.warnings.filter((warning) => warning.code === "unique-constraint"),
     ).toHaveLength(1);
+  });
+
+  test("a reference's own index next to an index that leads with its column is declared; alone it is the reference's", () => {
+    const posts = (indexes: NonNullable<Table["indexes"]>, key = ["id"]) => {
+      const model = buildPulledSchema(
+        catalog([
+          {
+            name: "users",
+            primaryKey: ["id"],
+            columns: [{ name: "id", type: "integer", identity: "a" }],
+          },
+          {
+            name: "posts",
+            primaryKey: key,
+            columns: [
+              { name: "id", type: "integer", identity: "a" },
+              { name: "author_id", type: "integer" },
+              { name: "title", type: "text" },
+            ],
+            foreignKeys: [{ column: "author_id", table: "users" }],
+            indexes,
+          },
+        ]),
+      );
+      const table = model.tables.find((entry) => entry.sqlName === "posts")!;
+
+      expect(model.warnings).toEqual([]);
+
+      return {
+        index: reference(model, "posts", "author_id").index,
+        declared: table.indexes.map((entry) => [entry.key, entry.comments]),
+        source: renderSchema(model, { module: runtime }),
+      };
+    };
+    const own = { name: "posts_author_id_idx", keys: ["author_id"] };
+    const latest = {
+      name: "posts_latest_idx",
+      keys: ["author_id", "id"],
+      options: [0, 3],
+    };
+
+    // Alone, the index is the one the reference gets by itself.
+    expect(posts([own])).toMatchObject({ index: true, declared: [] });
+    expect(posts([own]).source).toContain(
+      "author: one(users).onDelete.noAction,",
+    );
+    // Next to an index that serves the same lookups the schema would leave it
+    // out, so it is declared, under the name the database has.
+    const both = posts([own, latest]);
+
+    expect(both).toMatchObject({
+      index: true,
+      declared: [
+        [
+          "authorId",
+          [
+            'declared because "posts_latest_idx" starts with the same column: without this line that index alone serves lookups by it',
+          ],
+        ],
+        ["latest", []],
+      ],
+    });
+    expect(both.source).toContain("author: one(users).onDelete.noAction,");
+    expect(both.source).toContain(
+      'authorId: index(posts.authorId), // pull: declared because "posts_latest_idx" starts with the same column: without this line that index alone serves lookups by it',
+    );
+    // Without an own index, the reference needs no `.noIndex` either: the
+    // schema gives it none while the declared index is there.
+    expect(posts([latest])).toMatchObject({
+      index: true,
+      declared: [["latest", []]],
+    });
+    // No index at all is `.noIndex`, as before.
+    expect(posts([])).toMatchObject({ index: false, declared: [] });
+    expect(posts([]).source).toContain(
+      "author: one(users).noIndex.onDelete.noAction,",
+    );
+
+    // An index that does not serve every lookup by the column changes
+    // nothing: the own index stays the reference's, and without one the
+    // reference says `.noIndex`.
+    for (const other of [
+      { name: "posts_other_idx", keys: ["author_id"], predicate: "(id > 5)" },
+      { name: "posts_other_idx", keys: ["author_id"], method: "hash" },
+      {
+        name: "posts_other_idx",
+        keys: ["author_id"],
+        opclasses: ["int4_ops2"],
+      },
+      { name: "posts_other_idx", keys: ["(author_id + 1)"] },
+      { name: "posts_other_idx", keys: ["title", "author_id"] },
+    ]) {
+      expect([other, posts([own, other]).index]).toEqual([other, true]);
+      expect([other, posts([own, other]).declared.map(([key]) => key)]).toEqual(
+        [other, ["other"]],
+      );
+      expect([other, posts([other]).index]).toEqual([other, false]);
+    }
+
+    // A primary key that contains the column: `.noIndex` and a declared
+    // index, as before.
+    expect(posts([own], ["author_id", "id"])).toMatchObject({
+      index: false,
+      declared: [["authorId", []]],
+    });
+  });
+
+  test("a junction's index on both keys is its own; the one-column index of an earlier release is declared", () => {
+    const junction = (
+      indexes: NonNullable<Table["indexes"]>,
+      unique: string[] = [],
+    ) => {
+      const model = buildPulledSchema(
+        catalog([
+          {
+            name: "posts",
+            primaryKey: ["id"],
+            columns: [{ name: "id", type: "integer", identity: "a" }],
+          },
+          {
+            name: "tags",
+            primaryKey: ["id"],
+            columns: [{ name: "id", type: "integer", identity: "a" }],
+          },
+          {
+            name: "post_tags",
+            primaryKey: ["post_id", "tag_id"],
+            columns: [
+              { name: "post_id", type: "integer" },
+              { name: "tag_id", type: "integer" },
+            ],
+            foreignKeys: [
+              { column: "post_id", table: "posts", onDelete: "c" },
+              { column: "tag_id", table: "tags", onDelete: "c" },
+            ],
+            unique,
+            indexes,
+          },
+        ]),
+      );
+      const table = model.tables.find(
+        (entry) => entry.sqlName === "post_tags",
+      )!;
+
+      return {
+        declared: table.indexes.map((entry) => [entry.key, entry.comments]),
+        warnings: model.warnings.map((warning) => [
+          warning.code,
+          warning.message,
+          warning.fix,
+        ]),
+      };
+    };
+    const pair = {
+      name: "post_tags_tag_id_post_id_idx",
+      keys: ["tag_id", "post_id"],
+    };
+    const earlier = { name: "post_tags_tag_id_idx", keys: ["tag_id"] };
+    const note =
+      'the one-column index of an earlier release: without this line the junction gets "post_tags_tag_id_post_id_idx" on both keys';
+
+    expect(junction([pair])).toEqual({ declared: [], warnings: [] });
+    expect(junction([earlier])).toEqual({
+      declared: [["tagId", [note]]],
+      warnings: [],
+    });
+    // Both, as between the two statements of the migration: each is declared.
+    expect(junction([earlier, pair])).toEqual({
+      declared: [
+        ["tagId", [note]],
+        ["tagIdPostId", []],
+      ],
+      warnings: [],
+    });
+    // The pair under another name, or in another order of directions, is an
+    // index like any other, and stands for the automatic one.
+    expect(
+      junction([
+        { name: "post_tags_reverse_idx", keys: ["tag_id", "post_id"] },
+      ]),
+    ).toEqual({ declared: [["reverse", []]], warnings: [] });
+    expect(junction([{ ...pair, options: [0, 3] }])).toEqual({
+      declared: [["tagIdPostId", []]],
+      warnings: [],
+    });
+    // An index that does not serve every lookup by the second key (partial,
+    // another method, a named operator class, an expression) stands for
+    // nothing: it is declared, and the automatic index is still the
+    // junction's, or still missing.
+    const missing = [
+      "junction-index",
+      'junction "post_tags" gets an automatic index "post_tags_tag_id_post_id_idx" on its second key and its first, which the database does not have',
+      'CREATE INDEX "post_tags_tag_id_post_id_idx" ON "post_tags" ("tag_id", "post_id");',
+    ];
+
+    for (const other of [
+      {
+        name: "post_tags_other_idx",
+        keys: ["tag_id"],
+        predicate: "(post_id > 5)",
+      },
+      { name: "post_tags_other_idx", keys: ["tag_id"], method: "hash" },
+      {
+        name: "post_tags_other_idx",
+        keys: ["tag_id"],
+        opclasses: ["int4_ops2"],
+      },
+      { name: "post_tags_other_idx", keys: ["(tag_id + 1)"] },
+    ]) {
+      expect([
+        other,
+        junction([other, pair]).declared.map(([key]) => key),
+      ]).toEqual([other, ["other"]]);
+      expect([other, junction([other, pair]).warnings]).toEqual([other, []]);
+      expect([other, junction([other]).declared.map(([key]) => key)]).toEqual([
+        other,
+        ["other"],
+      ]);
+      expect([other, junction([other]).warnings]).toEqual([other, [missing]]);
+    }
+
+    // A unique second key has its constraint's index: nothing is missing,
+    // and an index on both keys is declared like any other.
+    expect(junction([], ["tag_id"])).toEqual({ declared: [], warnings: [] });
+    expect(junction([pair], ["tag_id"])).toEqual({
+      declared: [["tagIdPostId", []]],
+      warnings: [],
+    });
+    // No index that leads with the second key: the schema will want one.
+    expect(junction([])).toEqual({
+      declared: [],
+      warnings: [
+        [
+          "junction-index",
+          'junction "post_tags" gets an automatic index "post_tags_tag_id_post_id_idx" on its second key and its first, which the database does not have',
+          'CREATE INDEX "post_tags_tag_id_post_id_idx" ON "post_tags" ("tag_id", "post_id");',
+        ],
+      ],
+    });
   });
 
   test("ineligible foreign keys stay plain columns", () => {
@@ -2899,8 +3406,7 @@ describe("pull: tables and relations", () => {
       model.warnings.find((warning) => warning.code === "foreign-key"),
     ).toMatchObject({
       column: "srid",
-      message:
-        'foreign key "items_srid_fkey" is kept as a plain column: the referenced table "spatial_ref_sys" is ignored (ignoreTables)',
+      message: `foreign key "items_srid_fkey" is kept as a plain column: the referenced table "spatial_ref_sys" is ignored (ignoreTables); ${UNMANAGED_NOTE}`,
     });
   });
 
@@ -3187,17 +3693,17 @@ describe("pull: tables and relations", () => {
       [
         "foreign-key",
         "memberships_person_fk",
-        'foreign key "memberships_person_fk" is not declared: "memberships.owner_id" has more than one foreign key and the schema declares one per column, here "memberships_account_fk" (the first by name); migrations neither create nor drop "memberships_person_fk", and a database built from this schema lacks it (FOREIGN KEY (owner_id) REFERENCES people(id))',
+        `foreign key "memberships_person_fk" is not declared: "memberships.owner_id" has more than one foreign key and the schema declares one per column, here "memberships_account_fk" (the first by name); migrations neither create nor drop "memberships_person_fk", and a database built from this schema lacks it (FOREIGN KEY (owner_id) REFERENCES people(id)); ${UNMANAGED_LISTED}`,
       ],
       [
         "foreign-key",
         "notes_account_late_fkey",
-        'foreign key "notes_account_late_fkey" is kept as a plain column: deferrable constraints are not supported',
+        `foreign key "notes_account_late_fkey" is kept as a plain column: deferrable constraints are not supported; ${UNMANAGED_NOTE}`,
       ],
       [
         "foreign-key",
         "fk_notes_account",
-        'foreign key "fk_notes_account" is not declared: "notes.account_id" has more than one foreign key and the schema declares one per column, here "notes_account_id_fkey" (the one with the name the schema gives the key); migrations neither create nor drop "fk_notes_account", and a database built from this schema lacks it (FOREIGN KEY (account_id) REFERENCES accounts(id))',
+        `foreign key "fk_notes_account" is not declared: "notes.account_id" has more than one foreign key and the schema declares one per column, here "notes_account_id_fkey" (the one with the name the schema gives the key); migrations neither create nor drop "fk_notes_account", and a database built from this schema lacks it (FOREIGN KEY (account_id) REFERENCES accounts(id)); ${UNMANAGED_LISTED}`,
       ],
       [
         "constraint-name",

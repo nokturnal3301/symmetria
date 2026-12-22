@@ -3,10 +3,30 @@
  * volatile defaults, with safer rewrites. Every ALTER TABLE action is reviewed on its own, and
  * comments, string literals and function bodies never take part in the classification.
  */
-import { parseMigrationSQL } from "./sql";
+import { parseMigrationScript, type ScriptComment } from "./sql";
 import type { LintFinding } from "./lint";
 
-export type SQLFinding = LintFinding & { readonly statement: number };
+export type SQLFinding = LintFinding & {
+  /**
+   * The statement the finding is about, counted from 1; 0 for a finding
+   * about a note that belongs to no statement, which has `line` instead.
+   */
+  readonly statement: number;
+  /** The line of the file, counted from 1, of a note that marks nothing. */
+  readonly line?: number;
+  /**
+   * The migration the statement belongs to (the name given to
+   * lintMigrationSQL). `table` holds the same value, as it did before this
+   * field existed; read this one.
+   */
+  readonly migration: string;
+  /**
+   * The reason of the statement's `-- symmetria: reviewed: …` note: its
+   * author has checked this finding. `lint` lists such findings apart and
+   * does not fail for them.
+   */
+  readonly reviewed?: string;
+};
 
 /**
  * The comment generate writes before a statement that loses data (a
@@ -22,7 +42,11 @@ const DESTRUCTIVE_LINE = /^--\s*symmetria:\s*destructive:\s*(.*)/;
  * contain the key that held, a foreign key rebuilt to change only its
  * actions. Lint of the saved file rates the statement a caution, as generate
  * did; the note counts only on such statements, never on one that drops a
- * table or column or changes values.
+ * table or column or changes values. Because it lowers a rating, it counts
+ * only where generate writes it or where a `reviewed` note would (see
+ * REVIEWED_NOTE): directly above its statement, or at the end of the line
+ * the statement ends on. One left above a statement that was commented
+ * out, or above an empty line, lowers nothing.
  */
 export const CAUTION_NOTE = "-- symmetria: caution:";
 const CAUTION_LINE = /^--\s*symmetria:\s*caution:\s*(.*)/;
@@ -36,6 +60,79 @@ const CAUTION_LINE = /^--\s*symmetria:\s*caution:\s*(.*)/;
  * found nothing); the note never lowers a rating, and counts for nothing on
  * a statement lint rates destructive.
  */
+/**
+ * The comment an author writes for a statement whose findings they have
+ * checked, with the reason: `-- symmetria: reviewed: the table is empty until
+ * the launch`. Every finding of that statement is then marked reviewed (see
+ * SQLFinding.reviewed) at whatever level it has; `lint` lists it apart and
+ * does not fail for it. What runs is not changed by it: `rollback` still
+ * lists a marked statement that removes data before it asks.
+ *
+ * A note marks one statement, and which one is decided by where it stands
+ * and by nothing else. On a line of its own it marks the statement that
+ * starts directly below it: only the comment lines generate writes above a
+ * statement (other `-- symmetria:` notes, the `-- Backfill …` marker) may
+ * stand between the two. At the end of a line it marks the statement that
+ * ends on that line, before the note. Anywhere else (inside a statement,
+ * above an empty line or a comment of another kind, such as a statement that
+ * was commented out, at the end of the file) it marks nothing, and neither
+ * does a note without a reason: lint reports such a note as a caution with
+ * its line, so a statement is never taken for reviewed by mistake.
+ */
+export const REVIEWED_NOTE = "-- symmetria: reviewed:";
+const REVIEWED_LINE = /^--\s*symmetria:\s*reviewed:\s*(.*)/;
+
+/**
+ * A script without its `-- symmetria: reviewed:` notes, wherever they stand:
+ * a note on a line of its own goes with its line, one at the end of a line
+ * with the spaces before it. Only comments are removed, as the splitter that
+ * runs the script reads them (never text inside a string, a quoted name or a
+ * dollar body), so what is left runs the same SQL. squash and discard use it
+ * to tell a migration whose only edit is such a note from one whose SQL was
+ * edited. A script that cannot be split comes back as it is.
+ */
+export const withoutReviewedNotes = (sql: string): string => {
+  let parsed;
+
+  try {
+    parsed = parseMigrationScript(sql);
+  } catch {
+    return sql;
+  }
+
+  const notes = [
+    ...parsed.statements.flatMap(({ notes: own }) => own),
+    ...parsed.unplaced,
+  ]
+    .filter(({ text }) => REVIEWED_LINE.test(text))
+    .sort((left, right) => right.offset - left.offset);
+  let text = sql;
+
+  // From the last note to the first, so that the places of the others hold.
+  for (const note of notes) {
+    const lineStart =
+      Math.max(
+        text.lastIndexOf("\n", note.offset - 1),
+        text.lastIndexOf("\r", note.offset - 1),
+      ) + 1;
+    const ownLine = !text.slice(lineStart, note.offset).trim();
+    const end = note.offset + note.text.length;
+    const from = ownLine
+      ? lineStart
+      : note.offset -
+        (/[ \t]*$/.exec(text.slice(lineStart, note.offset))?.[0].length ?? 0);
+    const lineBreak = ownLine
+      ? (/^(?:\r\n|\n|\r)/.exec(text.slice(end))?.[0].length ?? 0)
+      : 0;
+
+    text = `${text.slice(0, from)}${text.slice(end + lineBreak)}`;
+  }
+
+  return text;
+};
+
+const REVIEWED_PLACE =
+  "Write it on a line of its own directly above the statement it is for, with no empty line and no other comment between them, or at the end of the line that statement ends on. A note marks one whole statement.";
 export const JSON_NULL_NOTE = "-- symmetria: json null:";
 const JSON_NULL_LINE = /^--\s*symmetria:\s*json null:\s*(.*)/;
 /** The sentence of that note, which generate and lint of the schema print too. */
@@ -141,6 +238,28 @@ const TYPE_NAME = String.raw`(?:"(?:[^"]|"")+"(?:\s*\.\s*"(?:[^"]|"")+")?|(?:pg_
 // literal (`interval '1 day'`), cast or not, in parentheses or not.
 const CONSTANT = String.raw`(?:NULL|TRUE|FALSE|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|(?:E|U&)?''|${TYPE_NAME}\s+'')`;
 const CONSTANT_VALUE = String.raw`(?:\(\s*${CONSTANT}\s*\)|${CONSTANT}|CAST\s*\(\s*${CONSTANT}\s+AS\s+${TYPE_NAME}\s*\))(?:\s*::\s*${TYPE_NAME})*`;
+// A string literal (blanked to ''), and a number or boolean: the constants
+// that are not NULL, each as a whole expression.
+const STRING_LITERAL = /^(?:E|U&)?''$/i;
+const PLAIN_LITERAL =
+  /^(?:TRUE|FALSE|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$/i;
+// `type 'text'`: the literal read by the type's input function. The word
+// before it is kept apart, since a keyword there is no type (`NULL ''`).
+const TYPED_LITERAL = new RegExp(String.raw`^(${TYPE_NAME})\s+''$`, "i");
+// Calls and keywords of PostgreSQL that never give NULL.
+const NOT_NULL_CALL =
+  /^(?:(?:pg_catalog\s*\.\s*)?(?:now|clock_timestamp|statement_timestamp|transaction_timestamp|gen_random_uuid|uuidv4|uuidv7)\s*\(\s*\)|(?:pg_catalog\s*\.\s*)?nextval\s*\(\s*''(?:\s*::\s*regclass)?\s*\)|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)$/i;
+// One cast, in either spelling: its operand and its type.
+const CAST_TO = new RegExp(String.raw`^([\s\S]*?)\s*::\s*(${TYPE_NAME})$`, "i");
+const CAST_CALL = new RegExp(
+  String.raw`^CAST\s*\(([\s\S]*)\s+AS\s+(${TYPE_NAME})\s*\)$`,
+  "i",
+);
+// The types a number or a boolean becomes without ever becoming NULL: the
+// built-in numbers, texts and boolean. A cast to any other type runs a
+// function lint does not know.
+const PLAIN_TYPE =
+  /^(?:pg_catalog\s*\.\s*)?(?:smallint|integer|int|bigint|int2|int4|int8|numeric|decimal|real|float4|float8|double\s+precision|text|varchar|character\s+varying|boolean|bool)(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$/i;
 // `USING NULL`, or any other constant as the whole expression (`USING 0`,
 // `USING '{}'::jsonb`), gives every row the same value. A column compared
 // with a literal (`USING at AT TIME ZONE 'UTC'`, `flag LIKE 'y%'`) is no constant.
@@ -158,6 +277,22 @@ const KEEPS_TABLE_VALUES =
   /^(?:ADD|DROP|VALIDATE CONSTRAINT|RENAME|SET|RESET|ENABLE|DISABLE|OWNER TO|CLUSTER ON|REPLICA IDENTITY|NO FORCE|FORCE)\b/;
 const KEEPS_COLUMN_VALUES =
   /^(?:SET DEFAULT|DROP DEFAULT|SET NOT NULL|DROP NOT NULL|SET STATISTICS|SET STORAGE|SET COMPRESSION|ADD GENERATED|SET GENERATED|SET INCREMENT|SET START|SET (?:NO )?(?:MINVALUE|MAXVALUE|CYCLE)|RESTART|DROP IDENTITY)\b/;
+// `UPDATE [ONLY] table [alias] SET …`: ONLY, the table, its alias and the rest.
+const UPDATED_TABLE = new RegExp(
+  String.raw`^\s*UPDATE\s+(ONLY\s+)?${TABLE_NAME}\s*\*?\s+(?:(?:AS\s+)?(?!SET\s)(${IDENTIFIER})\s+)?SET\s+([\s\S]*)$`,
+  "i",
+);
+const ASSIGNMENT = new RegExp(String.raw`^(${IDENTIFIER})\s*=\s*([\s\S]+)$`);
+// What may stand after a proof that a column holds no NULL (see backfills in
+// lintMigrationSQL): statements that write no row and give no relation
+// another name. Everything else ends every proof: any statement that writes
+// rows, and any statement lint does not know.
+const KEEPS_BACKFILL =
+  /^(?:CREATE (?:UNIQUE )?INDEX|DROP INDEX|CREATE (?:(?:GLOBAL |LOCAL )?(?:TEMP |TEMPORARY |UNLOGGED ))?TABLE(?!.* AS\b)|CREATE (?:TYPE|SCHEMA|SEQUENCE)|ALTER (?:INDEX|SEQUENCE)|COMMENT|GRANT|REVOKE|SET|RESET|LOCK|ANALYZE)\b/;
+// The ALTER TABLE actions among them. ADD, DROP and ALTER of a column end the
+// proofs of columns of that name; RENAME of a constraint is the one rename.
+const KEEPS_BACKFILL_ACTION =
+  /^(?:ADD|DROP|ALTER|VALIDATE CONSTRAINT|RENAME CONSTRAINT|SET|RESET|ENABLE|DISABLE|OWNER TO|CLUSTER ON|REPLICA IDENTITY|NO FORCE|FORCE)\b/;
 /** Functions evaluated for each row (their values may still repeat). */
 export const VOLATILE_FUNCTION =
   /\b(?:CLOCK_TIMESTAMP|TIMEOFDAY|RANDOM|RANDOM_NORMAL|GEN_RANDOM_UUID|GEN_RANDOM_BYTES|UUIDV4|UUIDV7|UUID_GENERATE_V1|UUID_GENERATE_V1MC|UUID_GENERATE_V4|NEXTVAL)\b/i;
@@ -326,11 +461,47 @@ const KEY_USING_INDEX = new RegExp(
   "i",
 );
 
-/** An identifier the way PostgreSQL folds it: quoted names verbatim, others lower-cased. */
+/**
+ * An identifier the way PostgreSQL folds it: quoted names verbatim, others
+ * lower-cased. A dot inside a quoted name is written `%2E` (and `%` as
+ * `%25`), so that a key joined from several of these with dots (schema.table,
+ * table.column) still says which parts it was joined from: `"a.b"` is one
+ * name and `a.b` two, and the two never compare equal.
+ */
 const identifierKey = (name: string): string =>
   name.startsWith('"')
-    ? name.slice(1, -1).replaceAll('""', '"')
+    ? name
+        .slice(1, -1)
+        .replaceAll('""', '"')
+        .replaceAll("%", "%25")
+        .replaceAll(".", "%2E")
     : name.toLowerCase();
+
+/**
+ * The words PostgreSQL does not read as a name when they stand unquoted
+ * where a column or a table is named by itself: its reserved keywords and
+ * those that may only name a function or a type (pg_get_keywords(), classes
+ * R and T: the same 101 words in PostgreSQL 16, 17 and 18). Most are a
+ * syntax error there; fifteen are a value of their own (`user`,
+ * `current_date`, `true`, `null`…), so `WHERE user IS NULL` asks about the
+ * session's role and not about the column "user". Every other word, the
+ * keywords of the two other classes included, is the column. After a dot
+ * (`accounts.user`) any word is.
+ */
+const NOT_A_NAME = new Set(
+  "all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate collation column concurrently constraint create cross current_catalog current_date current_role current_schema current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign freeze from full grant group having ilike in initially inner intersect into is isnull join lateral leading left like limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary references returning right select session_user similar some symmetric system_user table tablesample then to trailing true union unique user using variadic verbose when where window with".split(
+    " ",
+  ),
+);
+
+/**
+ * The name an identifier gives where a column or a table stands by itself:
+ * none for an unquoted word PostgreSQL reads as something else (NOT_A_NAME).
+ */
+const plainName = (identifier: string): string | undefined =>
+  identifier.startsWith('"') || !NOT_A_NAME.has(identifier.toLowerCase())
+    ? identifierKey(identifier)
+    : undefined;
 
 // Every identifier of a name (match() starts a global search from the start).
 const IDENTIFIERS = new RegExp(IDENTIFIER, "g");
@@ -736,6 +907,248 @@ const notNullChecks = () => {
   };
 };
 
+/**
+ * Code split where one of the keywords stands outside parentheses and quoted
+ * names: the text before the first of them, then each keyword with the text
+ * after it. The code's literals are already blanked.
+ */
+const splitClauses = (
+  code: string,
+  keywords: readonly string[],
+): { head: string; clauses: Map<string, string> } => {
+  const boundary = new RegExp(String.raw`\b(${keywords.join("|")})\b`, "iy");
+  const found: { keyword: string; start: number; end: number }[] = [];
+  let depth = 0;
+  let quoted = false;
+
+  for (let position = 0; position < code.length; position++) {
+    const character = code[position];
+
+    if (character === '"') {
+      quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (character === "(") {
+      depth++;
+    } else if (character === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (!depth && !/[\w$]/.test(code[position - 1] ?? "")) {
+      boundary.lastIndex = position;
+
+      const keyword = boundary.exec(code);
+
+      if (keyword) {
+        found.push({
+          keyword: keyword[1]!.toUpperCase(),
+          start: position,
+          end: position + keyword[0].length,
+        });
+        position += keyword[0].length - 1;
+      }
+    }
+  }
+
+  return {
+    head: code.slice(0, found[0]?.start ?? code.length).trim(),
+    clauses: new Map(
+      found.map(({ keyword, end }, index) => [
+        keyword,
+        code.slice(end, found[index + 1]?.start ?? code.length).trim(),
+      ]),
+    ),
+  };
+};
+
+/** Whether the parenthesis that opens the text closes at its end. */
+const enclosed = (text: string): boolean => {
+  if (!text.startsWith("(") || !text.endsWith(")")) {
+    return false;
+  }
+
+  let depth = 0;
+  let quoted = false;
+
+  for (let position = 0; position < text.length; position++) {
+    const character = text[position];
+
+    if (character === '"') {
+      quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (character === "(") {
+      depth++;
+    } else if (character === ")" && --depth === 0) {
+      return position === text.length - 1;
+    }
+  }
+
+  return false;
+};
+
+/** An expression without the parentheses around the whole of it. */
+const bare = (expression: string): string => {
+  const text = expression.trim();
+
+  return enclosed(text) ? bare(text.slice(1, -1)) : text;
+};
+
+/**
+ * Whether an expression (its literals blanked) cannot be NULL whatever the
+ * row holds:
+ *
+ * - a string literal, a number, TRUE or FALSE;
+ * - `type 'text'`, and a string literal under one cast (`'draft'::state`,
+ *   `CAST('{}' AS jsonb)`): the type's input function reads the text, and
+ *   an input function gives a value or fails;
+ * - a number or boolean under one cast to a built-in number, text or
+ *   boolean type (PLAIN_TYPE);
+ * - a call that always gives a value (`now()`, `gen_random_uuid()`,
+ *   `nextval(…)`);
+ * - COALESCE with such an argument;
+ * - any of these in parentheses.
+ *
+ * Nothing else. A cast of anything but a literal runs a conversion that may
+ * give NULL for a value that is not (`'null'::jsonb::integer` is NULL in
+ * PostgreSQL 18), and an expression over columns (`lower(name)`, `a + b`, a
+ * CASE, a subquery, NULLIF) may be NULL as far as lint can tell, since it
+ * does not know which columns hold NULL.
+ */
+const neverNull = (expression: string): boolean => {
+  const text = bare(expression);
+
+  if (
+    STRING_LITERAL.test(text) ||
+    PLAIN_LITERAL.test(text) ||
+    NOT_NULL_CALL.test(text)
+  ) {
+    return true;
+  }
+
+  // A reserved word before a literal is no type: `NULL ''`, `NOT ''`.
+  const typed = TYPED_LITERAL.exec(text)?.[1];
+
+  if (typed !== undefined) {
+    return !NOT_A_NAME.has(typed.toLowerCase());
+  }
+
+  const coalesce = /^COALESCE\s*(\([\s\S]*\))$/i.exec(text)?.[1];
+
+  if (coalesce !== undefined && enclosed(coalesce)) {
+    return splitActions(coalesce.slice(1, -1)).some(neverNull);
+  }
+
+  const called = CAST_CALL.exec(text);
+  const cast =
+    called && enclosed(text.slice(text.indexOf("(")))
+      ? called
+      : CAST_TO.exec(text);
+
+  if (!cast) {
+    return false;
+  }
+
+  const operand = bare(cast[1]!);
+
+  return (
+    STRING_LITERAL.test(operand) ||
+    (PLAIN_LITERAL.test(operand) && PLAIN_TYPE.test(cast[2]!))
+  );
+};
+
+/**
+ * The columns a plain `UPDATE table SET column = value, …` leaves without a
+ * NULL in any row, with the table by its parts: its schema, if one is
+ * written, and its name.
+ *
+ * A column is filled when nothing lets a row keep its NULL: the UPDATE has
+ * no ONLY (which leaves out the rows of partitions and child tables) and no
+ * FROM (rows without a match stay as they are), it has no WHERE, or `WHERE
+ * column IS NULL` on that very column, every assignment is a plain `column =
+ * value` (no list of columns, field or array element), and the value cannot
+ * be NULL (see neverNull). Undefined for anything else, a WITH query
+ * included.
+ *
+ * Every name is read as PostgreSQL reads it (see plainName). The column of
+ * the WHERE is the one it names only when it is quoted, when it is no word
+ * PostgreSQL gives another meaning (`WHERE user IS NULL` is about the role),
+ * or when it follows the name the table goes by in the statement: its alias
+ * if it has one, else its own name.
+ */
+const filledColumns = (
+  code: string,
+):
+  | { schema: string | undefined; name: string; columns: string[] }
+  | undefined => {
+  const update = code.match(UPDATED_TABLE);
+
+  if (!update || update[1] !== undefined) {
+    return undefined;
+  }
+
+  const { head, clauses } = splitClauses(update[4]!, [
+    "FROM",
+    "WHERE",
+    "RETURNING",
+  ]);
+  const assignments = splitActions(head).map((assignment) =>
+    assignment.match(ASSIGNMENT),
+  );
+  const table = (update[2]!.match(IDENTIFIERS) ?? []).map(plainName);
+  const [schema, name] = table.length === 1 ? [undefined, table[0]] : table;
+  const assigned = assignments.map((assignment) =>
+    assignment ? plainName(assignment[1]!) : undefined,
+  );
+  // The name the table goes by in the statement.
+  const exposed = update[3] === undefined ? name : plainName(update[3]);
+
+  if (
+    clauses.has("FROM") ||
+    !assignments.length ||
+    assigned.includes(undefined) ||
+    table.includes(undefined) ||
+    name === undefined ||
+    exposed === undefined
+  ) {
+    return undefined;
+  }
+
+  const where = clauses.get("WHERE");
+  const only =
+    where === undefined
+      ? undefined
+      : new RegExp(
+          String.raw`^\(*\s*(?:(${IDENTIFIER})\s*\.\s*)?(${IDENTIFIER})\s+IS\s+NULL\s*\)*$`,
+          "i",
+        ).exec(where);
+  // The column the WHERE asks about, when it is one.
+  const asked = !only
+    ? undefined
+    : only[1] === undefined
+      ? plainName(only[2]!)
+      : plainName(only[1]) === exposed
+        ? identifierKey(only[2]!)
+        : undefined;
+
+  if (where !== undefined && asked === undefined) {
+    return undefined;
+  }
+
+  return {
+    schema,
+    name,
+    columns: assignments.flatMap((assignment, position) => {
+      const column = assigned[position]!;
+
+      return neverNull(assignment![2]!) &&
+        // A column assigned twice is an error in PostgreSQL: no proof.
+        assigned.indexOf(column) === assigned.lastIndexOf(column) &&
+        (asked === undefined || column === asked)
+        ? [column]
+        : [];
+    }),
+  };
+};
+
 /** Keywords and unquoted identifiers of code whose literals are already blanked. */
 const wordsOf = (code: string): string[] =>
   (
@@ -777,10 +1190,11 @@ const levelOrder = { destructive: 0, blocking: 1, caution: 2 } as const;
  * Reviews the SQL that will execute. Comments, strings and function bodies
  * never classify a statement, except the `-- symmetria: caution:` and
  * `-- symmetria: destructive:` notes generate writes on their own line, which
- * rate it as generate did (see CAUTION_NOTE and DESTRUCTIVE_NOTE).
+ * rate it as generate did (see CAUTION_NOTE and DESTRUCTIVE_NOTE), and the
+ * `-- symmetria: reviewed:` note of an author (see REVIEWED_NOTE).
  */
 export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
-  const statements = parseMigrationSQL(sql);
+  const { statements, unplaced } = parseMigrationScript(sql);
   // Tables created earlier in the same migration are new and empty, so locks and
   // existing-row preconditions on them cannot block anything.
   const created = dottedNames(true);
@@ -789,6 +1203,18 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
   // Columns added earlier whose rows each got their own value (an identity, a
   // volatile default): a unique key over one of them cannot fail.
   const distinctColumns = dottedNames();
+  // Proofs that a column holds no NULL: an UPDATE earlier in the migration
+  // filled it (see filledColumns) and no statement since can have put a
+  // NULL back or changed what the names mean. Each keeps the table by its
+  // parts (the schema, if one was written, and the name), the column and the
+  // statement of the UPDATE. A proof is used only for a table whose parts
+  // are the same, one by one; it ends on any doubt.
+  let backfills: {
+    readonly schema: string | undefined;
+    readonly name: string;
+    readonly column: string;
+    readonly at: number;
+  }[] = [];
   // Columns retyped earlier: re-adding their keys and checks rebuilds what held before.
   const retyped = dottedNames();
   // Constraints and indexes dropped earlier in this migration.
@@ -1273,7 +1699,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
   const checks = notNullChecks();
 
   const findings = statements.flatMap(
-    ({ words, code, lineComments }, position): SQLFinding[] => {
+    ({ words, code, notes }, position): SQLFinding[] => {
       const text = words.join(" ");
       const createdTable = code.match(CREATED_TABLE)?.[1];
 
@@ -1303,6 +1729,78 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
 
       if (!ALTER_TABLE.test(code) && !KEEPS_VALUES.test(text)) {
         forget();
+      }
+
+      /**
+       * What the statement does to the proofs that a column holds no NULL.
+       * They stand only after a statement that writes no row and renames
+       * nothing (KEEPS_BACKFILL). A column added, dropped or changed with an
+       * expression ends the proofs of columns of that name, in any table,
+       * since the statement reaches child tables and partitions too.
+       * Everything else ends all of them: an INSERT, UPDATE, DELETE, MERGE
+       * or COPY (rows arrive or change directly, through a partition or a
+       * view, or get NULL from a foreign key), a rename of a table or a
+       * column, ATTACH PARTITION and INHERIT, code lint cannot read, and
+       * any statement it does not know. A relation created, moved or
+       * dropped ends the proofs of tables of that name. All of it is done
+       * before the statement's own actions are rated: PostgreSQL does not
+       * run the actions of one ALTER TABLE in the order they are written.
+       */
+
+      if (backfills.length) {
+        const change = relationChanges[position]!;
+        const alteration = code.match(ALTER_TABLE);
+
+        if (change.opaque || change.moved) {
+          backfills = [];
+        } else if (alteration) {
+          for (const action of splitActions(alteration[2]!)) {
+            const actionText = wordsOf(action).join(" ");
+            const changed = action.match(ALTERED_COLUMN);
+            const named = changed
+              ? KEEPS_COLUMN_VALUES.test(wordsOf(changed[2]!).join(" "))
+                ? undefined
+                : changed[1]
+              : /^ADD\b/.test(actionText)
+                ? action.match(ADDED_COLUMN)?.[1]
+                : action.match(DROPPED_COLUMN)?.[1];
+
+            if (
+              !KEEPS_BACKFILL_ACTION.test(actionText) ||
+              (/^DROP\b/.test(actionText) &&
+                named === undefined &&
+                !DROPPED_CONSTRAINT.test(action))
+            ) {
+              backfills = [];
+            } else if (named !== undefined) {
+              backfills = backfills.filter(
+                (backfill) => backfill.column !== identifierKey(named),
+              );
+            }
+          }
+        } else if (!KEEPS_BACKFILL.test(text)) {
+          backfills = [];
+        }
+
+        if (change.names.length) {
+          const objects = new Set(change.names.map(objectKey));
+
+          backfills = backfills.filter(
+            (backfill) => !objects.has(backfill.name),
+          );
+        }
+      }
+
+      // The UPDATE that fills columns starts their proofs.
+      const filled = filledColumns(code);
+
+      for (const filledColumn of filled?.columns ?? []) {
+        backfills.push({
+          schema: filled!.schema,
+          name: filled!.name,
+          column: filledColumn,
+          at: position,
+        });
       }
 
       // A relation created, renamed, moved or dropped: a name a NOT NULL
@@ -1359,6 +1857,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
       ): SQLFinding => ({
         level,
         table: name,
+        migration: name,
         statement: position + 1,
         message: `Statement ${position + 1}: ${message}`,
         advice,
@@ -1425,7 +1924,10 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
 
       const alteration = code.match(ALTER_TABLE);
       const actions = alteration ? splitActions(alteration[2]!) : [];
-      const note = noteText(lineComments, CAUTION_LINE);
+      const note = noteText(
+        notes.map(({ text: written }) => written),
+        CAUTION_LINE,
+      );
 
       if (note !== undefined) {
         const only = actions.length === 1 ? actions[0]! : undefined;
@@ -1507,8 +2009,12 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
           }
 
           const check = action.match(NOT_NULL_CHECK);
+          // The column the CHECK is about: none for an unquoted word that
+          // PostgreSQL reads as something else (`CHECK (user IS NOT NULL)`
+          // is about the session's role).
+          const checked = check ? plainName(check[2]!) : undefined;
 
-          if (check) {
+          if (check && checked !== undefined) {
             checks.add(
               `${table}`,
               objectKey(alteration[1]!),
@@ -1518,7 +2024,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
                 since: position,
                 qualified: schemaKey(alteration[1]!) !== undefined,
               },
-              identifierKey(check[2]!),
+              checked,
             );
           }
 
@@ -1616,11 +2122,42 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
               }
             }
 
+            // An UPDATE earlier in the migration left no NULL in the column,
+            // and nothing since can have put one back: what the advice below
+            // asks for. The same table, part by part (the same schema, or
+            // none in both and the same search_path), and the same column,
+            // each name as PostgreSQL reads it. The scan under the lock
+            // stays.
+            const parts = (alteration[1]!.match(IDENTIFIERS) ?? []).map(
+              plainName,
+            );
+            const [ofSchema, ofTable] =
+              parts.length === 1 ? [undefined, parts[0]] : parts;
+            const notNull = plainName(altered![1]!);
+            const backfill = backfills.find(
+              (proof) =>
+                proof.schema === ofSchema &&
+                proof.name === ofTable &&
+                proof.column === notNull &&
+                (proof.schema !== undefined ||
+                  !pathChangedBetween(proof.at, position)),
+            );
+
+            if (backfill !== undefined) {
+              return [
+                finding(
+                  "caution",
+                  `Sets NOT NULL on a column that statement ${backfill.at + 1} of this migration fills in every row; PostgreSQL scans the table under a lock that blocks reads and writes, and the statement fails if a row holds NULL after all (one that another session wrote after the backfill, or that a trigger changed).`,
+                  "On a large table prove it first with CHECK (column IS NOT NULL) NOT VALID and VALIDATE CONSTRAINT, as generate --online writes it; SET NOT NULL then skips the scan.",
+                ),
+              ];
+            }
+
             return [
               finding(
                 "blocking",
                 "Requires non-null values in existing rows.",
-                "Backfill first, then validate the constraint.",
+                "Fill the column right before this statement: an UPDATE of the whole table (no WHERE, or WHERE the column IS NULL) that sets a value which cannot be NULL (a constant, now(), COALESCE(…, constant)). Or prove it with a validated CHECK (column IS NOT NULL). A statement you have checked takes a `-- symmetria: reviewed: <reason>` line directly above it.",
               ),
             ];
           }
@@ -1864,7 +2401,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
           finding(
             "caution",
             "Index construction blocks writes.",
-            "Use a dedicated nontransactional migration with CREATE INDEX CONCURRENTLY on large tables.",
+            "On a large table build it with CREATE INDEX CONCURRENTLY in a migration that runs outside a transaction: generate --online writes one.",
           ),
         ];
       }
@@ -1912,6 +2449,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
             {
               level: "destructive",
               table: name,
+              migration: name,
               statement: position + 1,
               message: `Statement ${position + 1}: ${note}`,
               advice:
@@ -1955,6 +2493,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
             {
               level: highest.get(statement) ?? "caution",
               table: name,
+              migration: name,
               statement,
               message: `Statement ${statement}: ${note}`,
               advice: JSON_NULL_ADVICE,
@@ -1963,9 +2502,66 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
   );
   const explainedStatements = new Set(explained.map((note) => note.statement));
 
+  // The statements whose author marked them reviewed, with the reason given
+  // (the reasons, when several notes stand on one statement), and the notes
+  // that mark nothing: one without a reason, one that is no statement's.
+  const reviews = new Map<number, string>();
+  const unused: SQLFinding[] = [];
+  const unusedNote = (
+    { text, offset }: ScriptComment,
+    problem: string,
+    advice: string,
+  ): void => {
+    const line = (sql.slice(0, offset).match(/\r\n|\r|\n/g) ?? []).length + 1;
+
+    unused.push({
+      level: "caution",
+      table: name,
+      migration: name,
+      statement: 0,
+      line,
+      message: `Line ${line}: the note "${text.length > 80 ? `${text.slice(0, 79)}…` : text}" ${problem}`,
+      advice,
+    });
+  };
+
+  statements.forEach(({ notes }, position) => {
+    const reasons: string[] = [];
+
+    for (const note of notes) {
+      const reason = REVIEWED_LINE.exec(note.text)?.[1]!.trim();
+
+      if (reason) {
+        reasons.push(reason);
+      } else if (reason !== undefined) {
+        unusedNote(
+          note,
+          "gives no reason, so it marks nothing.",
+          "Write the reason after the colon: -- symmetria: reviewed: <reason>.",
+        );
+      }
+    }
+
+    if (reasons.length) {
+      reviews.set(position + 1, reasons.join("; "));
+    }
+  });
+
+  for (const comment of unplaced) {
+    if (REVIEWED_LINE.test(comment.text)) {
+      unusedNote(
+        comment,
+        "belongs to no statement, so it marks nothing.",
+        REVIEWED_PLACE,
+      );
+    }
+  }
+
+  unused.sort((left, right) => left.line! - right.line!);
+
   // A caution note (on a shape generate writes it on) replaces what lint finds
   // in its statement, which SQL alone would rate higher.
-  return [
+  const rated = [
     ...noted,
     ...[
       ...explained,
@@ -1983,6 +2579,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
         ([statement, message]): SQLFinding => ({
           level: "caution",
           table: name,
+          migration: name,
           statement,
           message: `Statement ${statement}: ${message}`,
           advice:
@@ -1990,5 +2587,16 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
         }),
       ),
     ].sort((left, right) => left.statement - right.statement),
+  ];
+
+  return [
+    ...(reviews.size
+      ? rated.map((finding) =>
+          reviews.has(finding.statement)
+            ? { ...finding, reviewed: reviews.get(finding.statement)! }
+            : finding,
+        )
+      : rated),
+    ...unused,
   ];
 };

@@ -290,10 +290,19 @@ const lossy = (effect: string): TypeConversion => ({
 });
 
 /**
- * A type change that only makes room: more digits before the decimal point, a
- * longer `varchar`, `varchar` to `text`. PostgreSQL changes the column's
- * declaration without rewriting the table or the indexes and constraints on
- * it, so nothing that uses the column has to be dropped and built again.
+ * A type change that only makes room, carried out by a cast PostgreSQL applies
+ * on its own: a larger integer type, more digits before the decimal point, a
+ * longer `varchar`, `varchar` to `text`. Every stored value fits and stays
+ * what it was, and `ALTER COLUMN … TYPE` without USING carries the column's
+ * default, its identity, its indexes and keys and the foreign keys on both
+ * sides through the change: PostgreSQL converts or rebuilds each inside that
+ * one statement (checked on PostgreSQL 14, 16 and 17), so they need not be
+ * dropped and built again around it.
+ *
+ * Not `real` to `double precision`, which PostgreSQL also casts on its own: a
+ * default or a condition kept through it goes on reading its literals in
+ * single precision (`0.1` as 0.100000001490116), which is another value than
+ * the one the schema declares for the wider column.
  */
 export const widens = (
   before: MigrationColumn,
@@ -314,6 +323,12 @@ export const widens = (
     return false;
   }
 
+  const digits = INTEGER_DIGITS.get(source.base);
+
+  if (digits !== undefined) {
+    return (INTEGER_DIGITS.get(target.base) ?? 0) > digits;
+  }
+
   if (DECIMALS.has(source.base) && DECIMALS.has(target.base)) {
     return (
       target.first === undefined ||
@@ -332,6 +347,21 @@ export const widens = (
         lengthLimit(target) >= lengthLimit(source)))
   );
 };
+
+/**
+ * Whether a widening (see widens) stores its values in another form: integers
+ * of another size. PostgreSQL then rewrites the table and builds the column's
+ * indexes again inside the statement, and a condition that names the column
+ * keeps the literals of the smaller type (`n > 1` where the schema now
+ * declares `n > '1'::bigint`: the same rows, another text in the catalog). A
+ * longer `varchar`, `text` and more `numeric` digits change the declaration
+ * only.
+ */
+export const widensByRewrite = (
+  before: MigrationColumn,
+  after: MigrationColumn,
+): boolean =>
+  widens(before, after) && INTEGER_DIGITS.has(parse(before.sqlType).base);
 
 /**
  * A type change PostgreSQL has no cast for, so `USING "column"::type` fails

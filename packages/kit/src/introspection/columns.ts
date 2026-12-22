@@ -425,13 +425,18 @@ export const columnMember = (
     const document = normalizeSqlType(column.data_type) === "tsvector";
 
     comments.push(
-      `generated column; the expression is not declared${document ? ": a migration from this module would rebuild the column empty" : ""}`,
+      "generated column: the database computes it, so never write it; its expression is not declared and is listed in `unmanaged`",
     );
     tools.warn({
       code: "generated-column",
       table: table.sqlName,
       column: column.column_name,
-      message: `"${table.sqlName}.${column.column_name}" is a generated column; the schema declares a plain column${document ? ", so a migration from this module would drop the stored documents and add an empty column that nothing fills" : ""}`,
+      message: `"${table.sqlName}.${column.column_name}" is a generated column, which the schema cannot declare: it is declared as a plain column, and its expression stays in the database as it is, listed in the module's \`unmanaged\` export, which the migration config takes. Migrations do not create the expression: a database built from them gets a plain column that nothing fills${document ? " (no stored documents)" : ""}, unless a migration with custom SQL adds it. The database computes the column, so never write it`,
+      unmanaged: {
+        table: table.sqlName,
+        column: column.column_name,
+        ...(column.default === null ? {} : { generated: column.default }),
+      },
     });
 
     return member;

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   schema,
   table,
@@ -14,6 +15,11 @@ import {
   timestamptz,
 } from "../../../packages/runtime/src";
 import { objectName } from "../../../packages/runtime/src/schema/naming";
+import { keyAlias } from "../../../packages/runtime/src/query/compile/state";
+import {
+  portableSha256Hex,
+  sha256Hex,
+} from "../../../packages/runtime/src/hash";
 import { createSchemaSQL } from "../../../packages/kit/src";
 
 const ddl = (model: {
@@ -65,7 +71,7 @@ test('casing "preserve" produces the names a Prisma-created database uses', () =
       })
       .toSQL().sql,
   ).toBe(
-    'SELECT "post"."title" AS "title", "__symmetria_path_0"."email" AS "author"\nFROM "Post" AS "post"\nINNER JOIN "User" AS "__symmetria_path_0" ON "post"."authorId" = "__symmetria_path_0"."id"\nWHERE "post"."viewCount" > $1',
+    'SELECT "post"."title" AS "title", "author"."email" AS "author"\nFROM "Post" AS "post"\nINNER JOIN "User" AS "author" ON "post"."authorId" = "author"."id"\nWHERE "post"."viewCount" > $1',
   );
 });
 
@@ -253,6 +259,76 @@ test("derived index and check names over 63 bytes are hashed like constraint nam
   ).toThrow(/63 bytes/);
 });
 
+test("hashed names are SHA-256 of the full name, with and without node:crypto", () => {
+  // The names an existing database already has: a different hash would be drift.
+  expect(
+    objectName(
+      "customer_subscription_billing_adjustments",
+      "previous_invoice_reference",
+      "idx",
+    ),
+  ).toBe("customer_subscription_billing_adjustments_previous_6e9edace9246");
+  expect(
+    keyAlias(
+      "aVeryLongResultKeyThatDoesNotFitIntoPostgresIdentifiersBecauseItIsLong",
+    ),
+  ).toBe("aVeryLongResultKeyThatDoesNotFitIntoPostgresId_78945df72ab16fe2");
+
+  expect(portableSha256Hex("")).toBe(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  );
+  expect(portableSha256Hex("abc")).toBe(
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+
+  // The hash computed without node:crypto (a browser) against node:crypto's,
+  // over every length around the 64-byte blocks and their 56-byte boundary,
+  // in one-byte and multi-byte characters and unpaired surrogates.
+  let seed = 20261222;
+  const random = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+
+    return seed / 2 ** 32;
+  };
+  const alphabets = [
+    [..."abc_XYZ019"],
+    [..."é√漢字😀\u0000"],
+    ["\ud800", "x", "\udfff", "я"],
+  ];
+  let compared = 0;
+
+  for (let length = 0; length <= 200; length++) {
+    for (const alphabet of alphabets) {
+      let text = "";
+
+      for (let position = 0; position < length; position++) {
+        text += alphabet[Math.floor(random() * alphabet.length)];
+      }
+
+      const expected = createHash("sha256").update(text).digest("hex");
+
+      if (
+        portableSha256Hex(text) !== expected ||
+        sha256Hex(text) !== expected
+      ) {
+        throw new Error(`SHA-256 differs for ${JSON.stringify(text)}`);
+      }
+
+      compared += 1;
+    }
+  }
+
+  for (const size of [4095, 4096, 65_537]) {
+    const text = "s".repeat(size);
+
+    expect(portableSha256Hex(text)).toBe(
+      createHash("sha256").update(text).digest("hex"),
+    );
+  }
+
+  expect(compared).toBe(603);
+});
+
 test("automatic indexes are named after the SQL column", () => {
   const model = schema({
     users: { id: int.auto },
@@ -273,7 +349,8 @@ test("automatic indexes are named after the SQL column", () => {
       .indexes!.map((entry) => entry.sqlName);
 
   expect(indexes("posts")).toEqual(["posts_Label_idx", "posts_OwnerRef_idx"]);
-  expect(indexes("links")).toEqual(["links_Right_idx"]);
+  // A junction's second key is indexed with the first, and named after both.
+  expect(indexes("links")).toEqual(["links_Right_left_id_idx"]);
 });
 
 test("enum types can be named and shared; mismatched labels are rejected", () => {

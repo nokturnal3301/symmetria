@@ -79,8 +79,8 @@ console.log(query.toSQL());
 ```
 
 Run `bun preview.ts` or `node preview.ts` with Node.js 24.11 or later. Select
-`$1` below to see which value the driver sends to PostgreSQL. The generated
-alias `__symmetria_path_0` refers to the author’s row in `users`.
+`$1` below to see which value the driver sends to PostgreSQL. The join is named
+after the relation: the alias `author` refers to the author’s row in `users`.
 
 ```sql
 {{sql}}

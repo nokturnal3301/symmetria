@@ -17,6 +17,7 @@ import {
   type Predicate,
 } from "./nodes";
 import type {
+  BooleanColumn,
   Decimal,
   Literal,
   StoredOf,
@@ -51,19 +52,36 @@ import { windowExpression, type WindowExpression } from "./windows";
  * `q: string | undefined` and an empty string adds no filter.
  */
 export type SkippedPredicate = undefined | null | false | "" | 0 | 0n;
-export type OptionalPredicate = Predicate | SkippedPredicate;
+/**
+ * What stands where a condition is expected: a predicate, or a boolean
+ * column or expression, which holds where it is true (`where: archived` is
+ * `archived.is(true)`; NULL is left out, also under `not()`).
+ *
+ * @example
+ * db.posts({ where: ({ author }) => author.active }); // => "active" = $1
+ */
+export type Condition = Predicate | BooleanColumn;
+export type OptionalPredicate = Condition | SkippedPredicate;
 
-/** Falsy entries are skipped; anything else must be a predicate. */
+/** Falsy entries are skipped; anything else must be a condition. */
 export const presentPredicates = (
   conditions: readonly unknown[],
 ): readonly PredicateDescription[] =>
   freeze(
     conditions
       .filter((condition) => !!condition)
-      .map((condition) => readPredicate(condition as Predicate)),
+      .map((condition) => readPredicate(condition as Condition)),
   );
 
-/** AND of the given predicates; falsy entries (`undefined`, `null`, `false`, `""`, `0`, `0n`) are skipped. Empty is TRUE. */
+/**
+ * AND of the given predicates; falsy entries (`undefined`, `null`, `false`, `""`, `0`, `0n`) are skipped. Empty is TRUE.
+ *
+ * A list in `where` is already AND; `and()` groups conditions inside
+ * `or()`. Not `&&`, which is JavaScript's and not SQL's.
+ *
+ * @example
+ * db.posts({ where: ({ state, views }, { and }) => and(state.is("published"), views.above(10)) });
+ */
 export const and = (...conditions: OptionalPredicate[]): Predicate =>
   predicate({
     kind: "group",
@@ -71,7 +89,17 @@ export const and = (...conditions: OptionalPredicate[]): Predicate =>
     predicates: presentPredicates(conditions),
   });
 
-/** OR of the given predicates; falsy entries are skipped like in and(). Empty is FALSE. */
+/**
+ * OR of the given predicates; falsy entries are skipped like in and(). Empty is FALSE.
+ *
+ * Not `||`, which is JavaScript's and sends one condition only, and not
+ * `{ OR: [...] }`.
+ *
+ * @example
+ * db.posts({
+ *   where: ({ views, editorId }, { or }) => or(views.atLeast(100), editorId.isNot(null)),
+ * }); // => ("posts"."views" >= $1 OR "posts"."editor_id" IS NOT NULL)
+ */
 export const or = (...conditions: OptionalPredicate[]): Predicate =>
   predicate({
     kind: "group",
@@ -79,23 +107,62 @@ export const or = (...conditions: OptionalPredicate[]): Predicate =>
     predicates: presentPredicates(conditions),
   });
 
-export const when = <Value>(
+/**
+ * A condition made from a value only when the value is given: `null` and
+ * `undefined` skip it, `0` and `""` do not. For optional filters.
+ *
+ * @example
+ * const least: number | undefined = 0;
+ * db.posts({ where: ({ views }, { when }) => [when(least, (n) => views.atLeast(n))] }); // => "views" >= $1
+ */
+export const when = <Value, Result extends Condition = Predicate>(
   value: Value,
-  callback: (value: NonNullable<Value>) => Predicate,
-): Predicate | undefined =>
+  callback: (value: NonNullable<Value>) => Result,
+): Result | undefined =>
   value === null || value === undefined
     ? undefined
     : callback(value as NonNullable<Value>);
 
-export const not = (value: Predicate): Predicate =>
+/**
+ * NOT of a condition; of a boolean column, the rows where it is false (NULL stays out).
+ *
+ * Not `!condition`.
+ *
+ * @example
+ * db.posts({ where: ({ author }, { not }) => not(author.active) });
+ */
+export const not = (value: Condition): Predicate =>
   predicate({ kind: "not", predicate: readPredicate(value) });
 
+/**
+ * `EXISTS (subquery)`: the rows for which a query finds anything. The
+ * query selects a field and usually compares with the outer row. For a
+ * declared relation, `relation.some()` says it shorter.
+ *
+ * @example
+ * db.users({
+ *   where: ({ id: user }, { exists }) =>
+ *     exists(db.posts(({ id }) => ({ id }), { where: ({ authorId }) => authorId.is(user) })),
+ * });
+ */
 export const exists = (query: QueryReference): Predicate =>
   predicate({ kind: "exists", query: readQuery(query), negated: false });
 
+/**
+ * `NOT EXISTS (subquery)`: the rows for which the query finds nothing. For
+ * a declared relation, `relation.none()` says it shorter.
+ */
 export const notExists = (query: QueryReference): Predicate =>
   predicate({ kind: "exists", query: readQuery(query), negated: true });
 
+/**
+ * `COUNT(*)`, or with an expression the rows where it is not NULL; a
+ * number. Beside plain columns it needs `groupBy`. A relation's rows are
+ * counted with `relation.count()`, a query's rows with `query.count()`.
+ *
+ * @example
+ * db.posts(({ state }, { count }) => ({ state, total: count() }), { groupBy: ({ state }) => [state] });
+ */
 export const count = (
   expression?: SelectedColumn,
 ): WindowExpression<number, "count"> =>
@@ -136,6 +203,11 @@ const summed = (expression: SelectedColumn): ValueNode => {
 /**
  * The sum as decimal text: exact for integers, bigints and decimals, and for
  * a `real` or `double precision` the float PostgreSQL's own `sum()` gives.
+ *
+ * @example
+ * db.posts(({ authorId, views }, { sum }) => ({ authorId, views: sum(views) }), {
+ *   groupBy: ({ authorId }) => [authorId],
+ * });
  */
 export const sum = <
   Expression extends SelectedColumn<number | bigint | Decimal | null>,
@@ -153,6 +225,13 @@ export const sum = <
     codec: numericCodec,
   });
 
+/**
+ * The average as decimal text, exact for integers, bigints and decimals;
+ * `null` for no rows.
+ *
+ * @example
+ * const { typical } = await db.posts.aggregate(({ views }, { average }) => ({ typical: average(views) }));
+ */
 export const average = <
   Expression extends SelectedColumn<number | bigint | Decimal | null>,
 >(
@@ -228,7 +307,12 @@ export const minimum = <Expression extends SelectedColumn>(
   TraitsOf<Expression>
 > => ordered(expression, "minimum") as never;
 
-/** The largest value, ignoring NULL (and JSON null); `null` for no rows. */
+/**
+ * The largest value, ignoring NULL (and JSON null); `null` for no rows.
+ *
+ * @example
+ * const { newest } = await db.posts.aggregate(({ createdAt }, { maximum }) => ({ newest: maximum(createdAt) }));
+ */
 export const maximum = <Expression extends SelectedColumn>(
   expression: Expression,
 ): WindowExpression<
@@ -265,7 +349,12 @@ export const notNullPredicate = (
       }
     : { kind: "nullCheck", value: description.node, negated: true };
 
-/** The value, or `fallback` where it is NULL (or JSON null): never null. */
+/**
+ * The value, or `fallback` where it is NULL (or JSON null): never null.
+ *
+ * @example
+ * db.posts(({ title, editor }, { coalesce }) => ({ title, editor: coalesce(editor.name, "nobody") }));
+ */
 export const coalesce = <Expression extends SelectedColumn>(
   expression: Expression,
   fallback:
@@ -332,6 +421,11 @@ export type DateTruncOptions = {
  * `date_trunc(unit, value)`: the start of the value's hour, day, month, …. A
  * `timestamptz` or `timestamp` keeps its type; a `date` becomes the
  * `timestamptz` of that start in the session's time zone, as in PostgreSQL.
+ *
+ * @example
+ * db.posts(({ createdAt }, { dateTrunc, count }) => ({ month: dateTrunc("month", createdAt), n: count() }), {
+ *   groupBy: (_, { selected }) => [selected.month],
+ * });
  */
 export const dateTrunc = <
   Expression extends SelectedColumn<Date | string | null>,

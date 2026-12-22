@@ -10,6 +10,7 @@ import type { MutationBinding } from "../select/prepared";
 import { compilePlan, executeCompiled, executePlan } from "../compile";
 import { duplicateKeyError, duplicateKeyProbe } from "./conflict-keys";
 import { freeze } from "../plan/freeze";
+import { callSite, located } from "../../call-site";
 
 /** PostgreSQL's wire-protocol bind-parameter limit; larger multi-row INSERTs are split into atomic chunks. */
 const PARAMETER_LIMIT = 65535;
@@ -41,6 +42,10 @@ export const createExecution = (
   options: MutationOptions,
 ) => {
   const chunkPlans = new WeakMap<MutationPlan, readonly MutationPlan[]>();
+  // A write is made where the application calls insert(), update() or
+  // delete(): the stack of a failure leads back there. A write the library
+  // makes for a query of its own has no place to record (`null`).
+  const site = callSite() ?? null;
 
   const executeChunked = async (
     state: MutationPlan,
@@ -52,19 +57,26 @@ export const createExecution = (
 
     const run = (plan: MutationPlan, execute: QueryExecutor | undefined) => {
       const result = binding
-        ? executeCompiled(plan, binding.compile(plan), execute)
-        : executePlan(plan, execute);
+        ? executeCompiled(plan, binding.compile(plan), execute, 0, site)
+        : executePlan(plan, execute, site);
       const upsert = plan.conflict?.action === "update" && plan.conflict;
 
       return plan.checks || upsert
         ? result.catch((error: unknown) => {
             // PostgreSQL found two rows with one key ("cannot affect row a
             // second time"): the documented refusal, whatever the spelling.
+            // Both are made here, in a callback of the event loop: their
+            // stacks lead back to the write as a database error's does.
             if (upsert && conflictedTwice(error)) {
-              throw duplicateKeyError(root, upsert.columns, error);
+              throw located(
+                duplicateKeyError(root, upsert.columns, error),
+                site ?? undefined,
+              );
             }
 
-            throw plan.checks ? scopeViolation(error) : error;
+            throw plan.checks
+              ? located(scopeViolation(error), site ?? undefined)
+              : error;
           })
         : result;
     };

@@ -29,6 +29,7 @@ import {
   self,
 } from "../../../packages/runtime/src";
 import {
+  afterLockWait,
   bun,
   postgres,
   searchPathURL,
@@ -99,6 +100,17 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
       .snapshot()
       .at(-1)!
       .queries.map((query) => query.sql.split("\n")[0]!);
+  };
+
+  /** What a write fails with, whether it is refused when made or when run. */
+  const failure = async (write: () => PromiseLike<unknown>) => {
+    try {
+      await write();
+    } catch (error) {
+      return error as Error;
+    }
+
+    throw new Error("the write was not refused");
   };
 
   beforeAll(async () => {
@@ -538,7 +550,7 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
   });
 
   test("sibling children are one multi-row INSERT, in input order", async () => {
-    const insert = (table: string) => `INSERT INTO "${table}" AS "${table}"`;
+    const insert = (table: string) => `INSERT INTO "${table}"`;
     let created: unknown;
 
     // A parent with three children: two statements, not four.
@@ -575,8 +587,9 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
       { id: 3, slug: "b", authorId: 1 },
     ]);
 
-    // A child with relations of its own is written alone, between the runs
-    // of plain siblings around it, so identities still follow the input.
+    // A child with relations of its own shares the INSERT of its siblings,
+    // and the second root the INSERT of the first: one statement per table,
+    // each with its rows in the order given, so identities follow the input.
     const sent = await statements(() =>
       profiled.users.insert([
         {
@@ -600,19 +613,15 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
       ]),
     );
     expect(sent.filter((sql) => sql.startsWith("INSERT"))).toEqual([
+      // bob and cy
       insert("users"),
-      // d and e
+      // d, e, f, g and h
       insert("posts"),
-      // f, its two tags and both junction rows
-      insert("posts"),
-      insert("tags"),
+      // the two tags of f, then both junction rows
       insert("tags"),
       `INSERT INTO "post_tags" AS "postTags"`,
-      // g and h
-      insert("posts"),
-      insert("users"),
     ]);
-    expect(sent).toHaveLength(8);
+    expect(sent).toHaveLength(4);
     expect(
       await database.posts((posts) => ({ id: posts.id, slug: posts.slug }), {
         where: (posts) => posts.authorId.is(2),
@@ -831,7 +840,7 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
   });
 
   test("rows that only connect are read and written together", async () => {
-    const insert = (table: string) => `INSERT INTO "${table}" AS "${table}"`;
+    const insert = (table: string) => `INSERT INTO "${table}"`;
 
     await database.users.insert(
       Array.from({ length: 20 }, (_, position) => ({
@@ -950,6 +959,599 @@ describe.skipIf(!databaseUrl)("atomic nested inserts on PostgreSQL", () => {
         ])
         .returning("authorId"),
     ).toEqual([{ authorId: 1 }, { authorId: 2 }]);
+  });
+
+  test("many rows with rows of their own are one INSERT per table", async () => {
+    const insert = (table: string) => `INSERT INTO "${table}"`;
+
+    await database.tags.insert([
+      { label: "a" },
+      { label: "b" },
+      { label: "c" },
+    ]);
+
+    // Twenty users, each with a post that links two tags: the tags are read
+    // once, and each table is written once, not once per user.
+    let created: { id: number; email: string }[] = [];
+    const sent = await statements(async () => {
+      created = await profiled.users
+        .insert(
+          Array.from({ length: 20 }, (_, position) => ({
+            email: `u${position}`,
+            name: `U${position}`,
+            posts: {
+              create: [
+                {
+                  slug: `p${position}`,
+                  title: "P",
+                  tags: {
+                    connect: [
+                      { label: "a" },
+                      { label: position % 2 ? "b" : "c" },
+                    ],
+                  },
+                },
+              ],
+            },
+          })),
+        )
+        .returning("id", "email");
+    });
+
+    expect(sent.map((sql) => sql.split(" AS ")[0])).toEqual([
+      'SELECT "tags"."id"',
+      'INSERT INTO "users"',
+      'INSERT INTO "posts"',
+      'INSERT INTO "post_tags"',
+    ]);
+    // Identities and results follow the input.
+    expect(created).toEqual(
+      Array.from({ length: 20 }, (_, position) => ({
+        id: position + 1,
+        email: `u${position}`,
+      })),
+    );
+    expect(
+      await database.posts(
+        (post) => ({ id: post.id, slug: post.slug, authorId: post.authorId }),
+        { orderBy: (post) => post.id.ascending },
+      ),
+    ).toEqual(
+      Array.from({ length: 20 }, (_, position) => ({
+        id: position + 1,
+        slug: `p${position}`,
+        authorId: position + 1,
+      })),
+    );
+    expect(
+      await database.postTags(
+        (link) => ({ postId: link.postId, tagId: link.tagId }),
+        { orderBy: (link) => [link.postId.ascending, link.tagId.ascending] },
+      ),
+    ).toEqual(
+      Array.from({ length: 20 }, (_, position) => [
+        { postId: position + 1, tagId: 1 },
+        { postId: position + 1, tagId: position % 2 ? 2 : 3 },
+      ]).flat(),
+    );
+
+    // One key that every row connects is read once, however many name it;
+    // so is a row a connectOrCreate has found or made.
+    const shared = await statements(() =>
+      profiled.posts.insert(
+        Array.from({ length: 10 }, (_, position) => ({
+          slug: `shared${position}`,
+          title: "S",
+          author: { connect: 1 },
+          tags: {
+            connectOrCreate: [{ label: "a" }, { label: "made once" }],
+            create: [{ label: `own${position}` }],
+          },
+        })),
+      ),
+    );
+
+    expect(shared.filter((sql) => sql.startsWith("SELECT"))).toHaveLength(3);
+    expect(
+      shared.filter((sql) => sql.startsWith('SELECT "users"')),
+    ).toHaveLength(1);
+    // "a" is there; "made once" is looked for and then written, once.
+    expect(
+      shared.filter((sql) => sql.startsWith('SELECT "tags"')),
+    ).toHaveLength(2);
+    // The first post is written before the tag it may create, the other
+    // nine together; the tags of their own and all the links likewise.
+    expect(
+      shared.filter((sql) => sql.startsWith(insert("posts"))),
+    ).toHaveLength(2);
+    expect(shared.filter((sql) => sql.startsWith(insert("tags")))).toHaveLength(
+      2,
+    );
+    expect(
+      shared.filter((sql) => sql.startsWith('INSERT INTO "post_tags"')),
+    ).toHaveLength(1);
+    expect(shared).toHaveLength(8);
+    expect(await database.tags({ where: { label: "made once" } }).count()).toBe(
+      1,
+    );
+    expect(
+      await database
+        .postTags({ where: (link) => link.post.slug.like("shared%") })
+        .count(),
+    ).toBe(30);
+    // The links of each post keep the order given: found, made, created.
+    expect(
+      await database.posts.get({ slug: "shared3" }, (post) => ({
+        tags: post.tags((tag) => ({ label: tag.label }), {
+          orderBy: (tag) => tag.id.ascending,
+        }),
+      })),
+    ).toEqual({
+      tags: [{ label: "a" }, { label: "made once" }, { label: "own3" }],
+    });
+  });
+
+  test("rows that wait for one INSERT are written before anything that may meet them", async () => {
+    await database.users.insert({ email: "taken", name: "Taken" });
+
+    // The first row's failure is reported, as when it was written by
+    // itself: a later row that fails before any statement is sent (a tag
+    // that is not there, an operation that does not exist) comes second.
+    const posts = (label: string) => ({
+      create: [{ slug: label, title: "T", tags: { connect: [{ label }] } }],
+    });
+
+    for (const second of [
+      posts("no such tag"),
+      { create: [] },
+      { link: [] } as never,
+    ]) {
+      await expect(
+        database.users
+          .insert([
+            { email: "taken", name: "Again", posts: { create: [] } },
+            { email: "next", name: "Next", posts: second },
+          ])
+          .execute(),
+      ).rejects.toMatchObject({ name: "UniqueViolation", columns: ["email"] });
+    }
+
+    // Without the first failure, the second is what the insert reports.
+    await expect(
+      database.users
+        .insert([
+          { email: "free", name: "Free", posts: { create: [] } },
+          { email: "next", name: "Next", posts: posts("no such tag") },
+        ])
+        .execute(),
+    ).rejects.toMatchObject({ name: "NotFoundError", table: "tags" });
+    expect(await database.users.count()).toBe(1);
+    expect(await database.posts.count()).toBe(0);
+
+    // A row a later one connects is in the table by then: the post of the
+    // first user is found by its slug for the second user's post to copy
+    // nothing but the tag link from, and a tag made by one row is connected
+    // by the next.
+    await database.users.insert([
+      {
+        email: "first",
+        name: "First",
+        posts: {
+          create: [
+            { slug: "one", title: "1", tags: { create: [{ label: "new" }] } },
+          ],
+        },
+      },
+      {
+        email: "second",
+        name: "Second",
+        posts: {
+          create: [
+            { slug: "two", title: "2", tags: { connect: [{ label: "new" }] } },
+          ],
+        },
+      },
+    ]);
+    expect(
+      await database.postTags(
+        (link) => ({ post: link.post.slug, tag: link.tag.label }),
+        { orderBy: (link) => link.postId.ascending },
+      ),
+    ).toEqual([
+      { post: "one", tag: "new" },
+      { post: "two", tag: "new" },
+    ]);
+
+    // A trigger that drops a row leaves the rows returned one short of the
+    // rows sent: nothing could tell which parent each child belongs to.
+    await run(
+      `CREATE FUNCTION skip_post() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.slug = 'skip' THEN RETURN NULL; END IF; RETURN NEW; END $$`,
+    );
+    await run(
+      "CREATE TRIGGER skip_post BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION skip_post()",
+    );
+
+    try {
+      const before = await database.users.count();
+
+      await expect(
+        database.users
+          .insert({
+            email: "skipped",
+            name: "Skipped",
+            posts: {
+              create: [
+                {
+                  slug: "keep",
+                  title: "K",
+                  tags: { create: [{ label: "k" }] },
+                },
+                {
+                  slug: "skip",
+                  title: "S",
+                  tags: { create: [{ label: "s" }] },
+                },
+              ],
+            },
+          })
+          .execute(),
+      ).rejects.toThrow(
+        'symmetria: the INSERT of 2 rows into "posts" returned 1',
+      );
+      expect(await database.users.count()).toBe(before);
+    } finally {
+      await run("DROP TRIGGER skip_post ON posts");
+      await run("DROP FUNCTION skip_post()");
+    }
+  });
+
+  test("the first failure is the one a nested insert reports, whatever rows still wait", async () => {
+    await database.users.insert({ email: "ada", name: "Ada" });
+
+    const stored = async () => [
+      await database.users.count(),
+      await database.posts.count(),
+      await database.tags.count(),
+    ];
+    const tagged = (slug: string, more: object = {}) => ({
+      slug,
+      title: "T",
+      ...more,
+      tags: { create: [{ label: slug }], connectOrCreate: [{ label: "b" }] },
+    });
+
+    // A column the table has not, in a row with rows of its own and a
+    // connectOrCreate after it, which writes what waits: the insert says
+    // what a plain insert of that row says, and sends nothing for the row.
+    const column = await failure(() =>
+      database.posts.insert({
+        slug: "s",
+        title: "T",
+        authorId: 1,
+        nope: 1,
+      } as never),
+    );
+
+    expect(column.message).toContain('"posts.nope"');
+
+    for (const rows of [
+      [{ email: "eve", name: "Eve", posts: [tagged("s", { nope: 1 })] }],
+      // In the second root's row, after rows that are written.
+      [
+        { email: "eve", name: "Eve", posts: [tagged("s")] },
+        { email: "kim", name: "Kim", posts: [tagged("k", { nope: 1 })] },
+      ],
+    ]) {
+      const nested = await failure(() =>
+        database.users.insert(
+          rows.map(({ posts, ...user }) => ({
+            ...user,
+            posts: { create: posts as never },
+          })),
+        ),
+      );
+
+      expect([nested.constructor, nested.message]).toEqual([
+        column.constructor,
+        column.message,
+      ]);
+      expect(await stored()).toEqual([1, 0, 0]);
+    }
+
+    // returning() of the roots is read when their INSERT is built, here by
+    // the second root's connectOrCreate: the rows that wait after it (posts,
+    // tags, links) are not written with keys of rows that never were.
+    const selected = await failure(() =>
+      database.users
+        .insert({ email: "x", name: "X" })
+        .returning("nope" as never),
+    );
+    const bulk = await failure(() =>
+      database.users
+        .insert([
+          { email: "eve", name: "Eve", posts: { create: [tagged("s")] } },
+          { email: "kim", name: "Kim", posts: { create: [tagged("k")] } },
+        ])
+        .returning("nope" as never),
+    );
+
+    expect(selected.message).toContain('"users.nope"');
+    expect([bulk.constructor, bulk.message]).toEqual([
+      selected.constructor,
+      selected.message,
+    ]);
+    expect(await stored()).toEqual([1, 0, 0]);
+
+    // A trigger skips a row that others depend on, and a later row runs a
+    // connectOrCreate: the INSERT that came back short is what is reported,
+    // and it is the last statement sent.
+    await run(
+      `CREATE FUNCTION skip_post() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.slug = 'skip' THEN RETURN NULL; END IF; RETURN NEW; END $$`,
+    );
+    await run(
+      "CREATE TRIGGER skip_post BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION skip_post()",
+    );
+
+    try {
+      let skipped: Error | undefined;
+      const sent = await statements(async () => {
+        skipped = await failure(() =>
+          profiled.users.insert([
+            {
+              email: "eve",
+              name: "Eve",
+              posts: {
+                create: [
+                  {
+                    slug: "skip",
+                    title: "S",
+                    tags: { create: [{ label: "s" }] },
+                  },
+                ],
+              },
+            },
+            { email: "kim", name: "Kim", posts: { create: [tagged("k")] } },
+          ]),
+        );
+      });
+
+      expect(skipped!.message).toStartWith(
+        'symmetria: the INSERT of 2 rows into "posts" returned 1, so the rows that depend on them cannot be matched',
+      );
+      expect(sent.filter((line) => line.startsWith("INSERT"))).toEqual([
+        'INSERT INTO "users"',
+        'INSERT INTO "posts"',
+      ]);
+      expect(await stored()).toEqual([1, 0, 0]);
+    } finally {
+      await run("DROP TRIGGER skip_post ON posts");
+      await run("DROP FUNCTION skip_post()");
+    }
+  });
+
+  test("a row that a trigger skips fails a nested insert only when something needs it", async () => {
+    const author = (email: string) => ({ create: { email, name: email } });
+    const slugs = async () =>
+      (
+        await database.posts(({ slug }) => ({ slug }), {
+          orderBy: ({ id }) => id.ascending,
+        })
+      ).map((post) => post.slug);
+
+    await run(
+      `CREATE FUNCTION skip_post() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.slug = 'skip' THEN RETURN NULL; END IF; RETURN NEW; END $$`,
+    );
+    await run(
+      "CREATE TRIGGER skip_post BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION skip_post()",
+    );
+
+    try {
+      // Roots that nothing needs: no returning(), no row that stores their
+      // key. The skipped one is left out, as after a plain insert, and the
+      // count is the root rows PostgreSQL says it wrote.
+      expect(
+        await database.posts.insert([
+          { slug: "skip", title: "S", author: author("a") },
+          { slug: "kept", title: "K", author: author("b") },
+        ]),
+      ).toEqual({ affectedRows: 1 });
+      expect(
+        await database.posts.insert([
+          { slug: "skip", title: "S", authorId: 1 },
+          { slug: "plain", title: "P", authorId: 1 },
+        ]),
+      ).toEqual({ affectedRows: 1 });
+      // So is a child that nothing needs.
+      expect(
+        await database.users.insert({
+          email: "c",
+          name: "C",
+          posts: {
+            create: [
+              { slug: "one", title: "1" },
+              { slug: "skip", title: "2" },
+            ],
+          },
+        }),
+      ).toEqual({ affectedRows: 1 });
+      // A root that shares its INSERT with another row of its table, the
+      // post of the author it creates: the missing row is taken for the
+      // root, so the count is never more than the roots stored.
+      expect(
+        await database.posts.insert({
+          slug: "skip",
+          title: "S",
+          author: {
+            create: {
+              email: "d",
+              name: "D",
+              posts: { create: [{ slug: "theirs", title: "T" }] },
+            },
+          },
+        }),
+      ).toEqual({ affectedRows: 0 });
+      expect(await slugs()).toEqual(["kept", "plain", "one", "theirs"]);
+      expect(await database.users.count()).toBe(4);
+
+      // returning() asks for the rows: the one that came back cannot be
+      // told from the one that did not.
+      await expect(
+        database.posts
+          .insert([
+            { slug: "skip", title: "S", author: author("e") },
+            { slug: "asked", title: "A", author: author("f") },
+          ])
+          .returning("id")
+          .execute(),
+      ).rejects.toThrow(
+        'symmetria: the INSERT of 2 rows into "posts" returned 1, so the rows that depend on them cannot be matched',
+      );
+      // A row that another row links to.
+      await expect(
+        database.users
+          .insert({
+            email: "g",
+            name: "G",
+            posts: {
+              create: [
+                {
+                  slug: "skip",
+                  title: "S",
+                  tags: { create: [{ label: "t" }] },
+                },
+              ],
+            },
+          })
+          .execute(),
+      ).rejects.toThrow(
+        'symmetria: the INSERT of 1 row into "posts" returned 0, so the rows that depend on it cannot be matched',
+      );
+      // A row connectOrCreate would create, for its parent to take: the
+      // same words.
+      await expect(
+        database.users
+          .insert({
+            email: "h",
+            name: "H",
+            posts: { connectOrCreate: [{ slug: "skip", title: "S" }] },
+          })
+          .execute(),
+      ).rejects.toThrow(
+        'symmetria: the INSERT of 1 row into "posts" returned 0, so the rows that depend on it cannot be matched; a trigger or rule that skips or adds rows cannot be combined with a nested insert',
+      );
+      // What failed stored nothing.
+      expect(await slugs()).toEqual(["kept", "plain", "one", "theirs"]);
+      expect(await database.users.count()).toBe(4);
+      expect(await database.tags.count()).toBe(0);
+    } finally {
+      await run("DROP TRIGGER skip_post ON posts");
+      await run("DROP FUNCTION skip_post()");
+    }
+
+    // With every row written, the count is the roots given, whether they
+    // are read back (the second has a link to write) or not.
+    expect(
+      await database.posts.insert([
+        { slug: "first", title: "F", author: author("i") },
+        { slug: "second", title: "S", author: author("j") },
+      ]),
+    ).toEqual({ affectedRows: 2 });
+    await database.tags.insert({ label: "twice" });
+    // A link that exists already is skipped: the same tag named twice is
+    // linked once.
+    expect(
+      await database.posts.insert([
+        { slug: "third", title: "T", author: author("k") },
+        {
+          slug: "linked",
+          title: "L",
+          author: author("l"),
+          tags: { connect: [1, { label: "twice" }] },
+        },
+      ]),
+    ).toEqual({ affectedRows: 2 });
+    expect(await database.postTags.count()).toBe(1);
+  });
+
+  test("connectOrCreate refuses a field that is no column, whether or not the row is there", async () => {
+    await database.users.insert({ email: "ada", name: "Ada" });
+    await database.tags.insert({ label: "known" });
+
+    const plain = await failure(() =>
+      database.tags.insert({ label: "x", nope: 1 } as never),
+    );
+
+    expect(plain.message).toContain('"tags.nope"');
+
+    // The row that is there used to be linked with the field ignored, and
+    // only the one that had to be written was refused. Both are refused
+    // before the lookup, in the words of a plain insert.
+    for (const label of ["known", "new"]) {
+      let refused: Error | undefined;
+      const sent = await statements(async () => {
+        refused = await failure(() =>
+          profiled.posts.insert({
+            slug: label,
+            title: "T",
+            authorId: 1,
+            tags: { connectOrCreate: [{ label, nope: 1 } as never] },
+          }),
+        );
+      });
+
+      expect([refused!.constructor, refused!.message]).toEqual([
+        plain.constructor,
+        plain.message,
+      ]);
+      expect(sent.filter((line) => line.includes('"tags"'))).toEqual([]);
+    }
+
+    // Among several, each is checked when its turn comes, in key order:
+    // the tag written before it goes with the rest of the insert.
+    await expect(
+      database.posts
+        .insert({
+          slug: "s",
+          title: "T",
+          authorId: 1,
+          tags: {
+            connectOrCreate: [{ label: "z", nope: 1 } as never, { label: "a" }],
+          },
+        })
+        .execute(),
+    ).rejects.toThrow(plain.message);
+    expect([await database.posts.count(), await database.tags.count()]).toEqual(
+      [0, 1],
+    );
+  });
+
+  test("connectOrCreate inserts a missing row without a lock on a row it meets", async () => {
+    await database.users.insert({ email: "ada", name: "Ada" });
+    await database.tags.insert({ label: "known" });
+    await statements(() =>
+      profiled.posts.insert({
+        slug: "s",
+        title: "T",
+        authorId: 1,
+        tags: { connectOrCreate: [{ label: "known" }, { label: "new" }] },
+      }),
+    );
+
+    // One lookup for the row that is there; a lookup and an INSERT for the
+    // one that is not. DO NOTHING: were the key written in between, the row
+    // is read, and never locked as DO UPDATE locks it.
+    expect(
+      profiler
+        .snapshot()
+        .at(-1)!
+        .queries.map((query) => query.sql.replaceAll("\n", " "))
+        .filter((sql) => sql.includes('"tags"'))
+        .map((sql) => sql.replace(/ RETURNING .*| AS "id".*/, "")),
+    ).toEqual([
+      'SELECT "tags"."id"',
+      'SELECT "tags"."id"',
+      'INSERT INTO "tags" ("label") VALUES ($1) ON CONFLICT ("label") DO NOTHING',
+    ]);
   });
 });
 
@@ -1071,6 +1673,53 @@ describe.skipIf(!databaseUrl)("nested insert keys on PostgreSQL", () => {
 
   afterAll(async () => {
     await isolated?.close();
+  });
+
+  test("rows of one table that reference each other keep the order given", async () => {
+    const nodes = table({
+      id: int,
+      name: text,
+      parent: maybe(self.children),
+      children: many,
+    });
+    const tree = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ nodes }),
+      prefix: "symmetria_nested_tree",
+    });
+
+    try {
+      // A root, its child, and a second root that names that child as its
+      // parent by key: each waits for the row it references.
+      await tree.database.nodes.insert([
+        {
+          id: 1,
+          name: "root",
+          children: { create: [{ id: 10, name: "leaf" }] },
+        },
+        { id: 2, name: "under the leaf", parentId: 10 },
+        {
+          id: 3,
+          name: "beside",
+          parentId: 1,
+          children: { create: [{ id: 30, name: "last" }] },
+        },
+      ]);
+      expect(
+        await tree.database.nodes(
+          (node) => ({ id: node.id, parentId: node.parentId }),
+          { orderBy: (node) => node.id.ascending },
+        ),
+      ).toEqual([
+        { id: 1, parentId: null },
+        { id: 2, parentId: 10 },
+        { id: 3, parentId: 1 },
+        { id: 10, parentId: 1 },
+        { id: 30, parentId: 3 },
+      ]);
+    } finally {
+      await tree.close();
+    }
   });
 
   test("foreign keys store the key as PostgreSQL has it, to the microsecond", async () => {
@@ -1517,6 +2166,409 @@ describe.skipIf(!databaseUrl)("nested insert keys on PostgreSQL", () => {
           result.status === "rejected" ? [String(result.reason)] : [],
         ),
       ).toEqual([]);
+    }
+  });
+
+  test("concurrent inserts that create and link the same new rows do not deadlock", async () => {
+    // Enough connections for an insert to meet a label that another one
+    // wrote after it looked, and to link it while a third waits for a label
+    // of its own: with a lock on the label met, they waited in a circle.
+    const crowd = await testDatabase({
+      url: databaseUrl!,
+      schema: keyed,
+      prefix: "symmetria_nested_crowd",
+      max: 16,
+    });
+    let seed = 42;
+    const shuffled = <Value>(values: readonly Value[]): Value[] =>
+      values
+        .map((value) => {
+          seed = (seed * 1664525 + 1013904223) % 4294967296;
+
+          return [seed, value] as const;
+        })
+        .sort((left, right) => left[0] - right[0])
+        .map(([, value]) => value);
+
+    try {
+      for (let round = 0; round < 8; round += 1) {
+        const labels = Array.from(
+          { length: 12 },
+          (_, key) => `${round}-${key}`,
+        );
+        const results = await Promise.allSettled(
+          Array.from({ length: 40 }, (_, caller) =>
+            crowd.database.notes.insert({
+              body: `${round}-${caller}`,
+              labels: {
+                connectOrCreate: shuffled(labels)
+                  .slice(0, 5)
+                  .map((label) => ({ label })),
+              },
+            }),
+          ),
+        );
+
+        expect(
+          results.flatMap((result) =>
+            result.status === "rejected" ? [String(result.reason)] : [],
+          ),
+        ).toEqual([]);
+      }
+
+      const stored = await crowd.driver.execute({
+        sql: "SELECT (SELECT count(*) FROM notes)::int AS notes, (SELECT count(*) FROM notes_labels)::int AS links, (SELECT count(*) - count(DISTINCT label) FROM labels)::int AS twice",
+        parameters: [],
+      });
+
+      expect(Array.isArray(stored) ? stored : stored.rows).toEqual([
+        { notes: 320, links: 1600, twice: 0 },
+      ]);
+    } finally {
+      await crowd.close();
+    }
+  });
+
+  test("connectOrCreate reads a row another transaction wrote in the meantime, and does not lock it", async () => {
+    // The other transaction has written the label and not committed: the
+    // insert looks, finds nothing, and its own INSERT waits for the commit.
+    const linked = await afterLockWait(
+      isolated.driver,
+      "INSERT INTO labels (label) VALUES ('raced')",
+      () =>
+        database.$transaction(async (transaction) => {
+          const note = await transaction.notes
+            .insert({
+              body: "n",
+              labels: { connectOrCreate: [{ label: "raced" }] },
+            })
+            .returning("id");
+
+          // This insert is still open. Another one that links the label
+          // gets the lock its foreign-key check takes without waiting.
+          await rows(
+            "SELECT 1 FROM labels WHERE label = 'raced' FOR KEY SHARE NOWAIT",
+          );
+
+          return note.id;
+        }),
+    );
+
+    expect(
+      await rows(
+        "SELECT (SELECT count(*) FROM labels)::int AS labels, (SELECT count(*) FROM notes_labels)::int AS links",
+      ),
+    ).toEqual([{ labels: 1, links: 1 }]);
+    expect(await database.notes.count()).toBe(1);
+    expect(linked).toBe(1);
+  });
+
+  test("a row that is gone when it is moved fails the insert, as a row that was never there does", async () => {
+    await rows("INSERT INTO accounts (name) VALUES ('old')");
+    await rows("INSERT INTO profiles (account_id, handle) VALUES (1, 'eve')");
+
+    // Another transaction has deleted the profile and not committed. The
+    // insert still reads it, writes the account and waits at the UPDATE that
+    // moves the profile. Once the delete is committed, that UPDATE changes
+    // no row: the relation is not connected, and the insert says so.
+    await expect(
+      afterLockWait(
+        isolated.driver,
+        "DELETE FROM profiles WHERE handle = 'eve'",
+        () =>
+          database.accounts
+            .insert({ name: "new", profile: { connect: { handle: "eve" } } })
+            .execute(),
+      ),
+    ).rejects.toMatchObject({
+      name: "NotFoundError",
+      table: "profiles",
+      message: 'symmetria: connect on "profiles" expected one existing row',
+    });
+    expect(await rows("SELECT name FROM accounts")).toEqual([{ name: "old" }]);
+
+    // One of several rows, each moved by an UPDATE of its own: every one of
+    // them has to move, and the ones moved before it go back with the rest.
+    await rows("INSERT INTO codes (code) VALUES ('a'), ('b'), ('c')");
+    await expect(
+      afterLockWait(isolated.driver, "DELETE FROM codes WHERE code = 'b'", () =>
+        database.notes
+          .insert({ body: "n", codes: { connect: [1, 2, 3] } })
+          .execute(),
+      ),
+    ).rejects.toMatchObject({ name: "NotFoundError", table: "codes" });
+    expect(await rows("SELECT code, note_id FROM codes ORDER BY id")).toEqual([
+      { code: "a", note_id: null },
+      { code: "c", note_id: null },
+    ]);
+    expect(await database.notes.count()).toBe(0);
+  });
+
+  test("a moved row that already holds the parent's key counts as moved", async () => {
+    const profiler = createProfiler();
+    const profiled = createDatabase({
+      schema: keyed,
+      driver: profiler.driver(isolated.driver),
+    });
+    /** The first word of every statement an insert sends. */
+    const sent = async (name: string, handle: string) => {
+      await profiler.trace(name, () =>
+        profiled.accounts.insert({
+          name,
+          profile: { connectOrCreate: { handle } },
+        }),
+      );
+
+      return profiler
+        .snapshot()
+        .at(-1)!
+        .queries.map((query) => query.sql.split(" ")[0]);
+    };
+
+    // The profile connectOrCreate has just written carries the new account's
+    // key, and the UPDATE that moves it sets the value it holds. PostgreSQL
+    // counts that row, on either driver: nothing is read after the UPDATE.
+    expect(await sent("a", "ann")).toEqual([
+      "INSERT",
+      "SELECT",
+      "INSERT",
+      "UPDATE",
+    ]);
+
+    // A trigger that skips an UPDATE which changes nothing reports no row.
+    // The profile is then read with the account's key, found, and the insert
+    // goes on: it is connected.
+    await rows(
+      "CREATE TRIGGER quiet BEFORE UPDATE ON profiles FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+    );
+
+    try {
+      expect(await sent("b", "bob")).toEqual([
+        "INSERT",
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "SELECT",
+      ]);
+    } finally {
+      await rows("DROP TRIGGER quiet ON profiles");
+    }
+
+    expect(
+      await rows(
+        "SELECT a.name, p.handle FROM profiles p JOIN accounts a ON a.id = p.account_id ORDER BY p.id",
+      ),
+    ).toEqual([
+      { name: "a", handle: "ann" },
+      { name: "b", handle: "bob" },
+    ]);
+
+    // A row whose primary key holds the key written, named twice. The first
+    // entry moves it; the UPDATE for the second finds no row under the key
+    // it was read by. The row is read with the parent's key, and is there.
+    const owners = table({ id: int.auto, name: text, badges: many });
+    const badges = table({
+      owner: one(owners.badges),
+      kind: text,
+    }).primaryKey((badge) => [badge.ownerId, badge.kind]);
+    const medals = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ owners, badges }),
+      prefix: "symmetria_nested_medals",
+    });
+
+    try {
+      await medals.database.owners.insert({ name: "old" });
+      await medals.database.badges.insert({ ownerId: 1, kind: "gold" });
+
+      const owner = await medals.database.owners
+        .insert({
+          name: "new",
+          badges: {
+            connect: [
+              { ownerId: 1, kind: "gold" },
+              { ownerId: 1, kind: "gold" },
+            ],
+          },
+        })
+        .returning("id");
+
+      expect(
+        await medals.database.badges(({ ownerId, kind }) => ({
+          ownerId,
+          kind,
+        })),
+      ).toEqual([{ ownerId: owner.id, kind: "gold" }]);
+    } finally {
+      await medals.close();
+    }
+  });
+
+  test("a row a connect has moved is read again, not remembered under the key it had", async () => {
+    const seed = async () => {
+      await rows("TRUNCATE accounts, profiles RESTART IDENTITY CASCADE");
+      await rows("INSERT INTO accounts (name) VALUES ('first'), ('second')");
+      await rows(
+        "INSERT INTO profiles (account_id, handle) VALUES (1, 'eve'), (2, 'ann')",
+      );
+    };
+    const owners = () =>
+      rows("SELECT account_id, handle FROM profiles ORDER BY id");
+    const unmoved = [
+      { account_id: 1, handle: "eve" },
+      { account_id: 2, handle: "ann" },
+    ];
+
+    // Two new accounts name the profile of account 1 by its owner. The
+    // first takes it: no profile has that owner when the second looks.
+    await seed();
+    await expect(
+      database.accounts
+        .insert([
+          { name: "a", profile: { connect: { accountId: 1 } } },
+          { name: "b", profile: { connect: { accountId: 1 } } },
+        ])
+        .execute(),
+    ).rejects.toMatchObject({ name: "NotFoundError", table: "profiles" });
+    expect(await owners()).toEqual(unmoved);
+    expect(await database.accounts.count()).toBe(2);
+
+    // Nor when the profiles were read together before the first write,
+    // as two keys of one column are.
+    await expect(
+      database.accounts
+        .insert([
+          { name: "a", profile: { connect: { accountId: 1 } } },
+          { name: "b", profile: { connect: { accountId: 2 } } },
+          { name: "c", profile: { connect: { accountId: 1 } } },
+        ])
+        .execute(),
+    ).rejects.toMatchObject({ name: "NotFoundError", table: "profiles" });
+    expect(await owners()).toEqual(unmoved);
+
+    // By a key it still has, the moved row is found and moves again.
+    const takers = await database.accounts
+      .insert([
+        { name: "a", profile: { connect: { accountId: 1 } } },
+        { name: "b", profile: { connect: { handle: "eve" } } },
+      ])
+      .returning("id");
+
+    expect(await owners()).toEqual([
+      { account_id: takers[1]!.id, handle: "eve" },
+      { account_id: 2, handle: "ann" },
+    ]);
+  });
+
+  test("a row moved through one relation is found through another by the keys it has now", async () => {
+    const rooms = table({
+      id: int.auto,
+      name: text,
+      guests: many,
+      seats: many,
+    });
+    const guests = table({
+      id: int.auto,
+      name: text,
+      room: maybe(rooms.guests),
+      seat: one,
+    });
+    const seats = table({
+      id: int.auto,
+      holder: one(guests.seat),
+      room: maybe(rooms.seats),
+    });
+    const model = schema({ rooms, guests, seats });
+    const hall = await testDatabase({
+      url: databaseUrl!,
+      schema: model,
+      prefix: "symmetria_nested_hall",
+    });
+    const seated = async () => {
+      const result = await hall.driver.execute({
+        sql: "SELECT id, holder_id, room_id FROM seats ORDER BY id",
+        parameters: [],
+      });
+
+      return Array.isArray(result) ? result : result.rows;
+    };
+
+    try {
+      await hall.database.guests.insert({ name: "old" });
+      await hall.database.seats.insert({ holderId: 1 });
+
+      // A new guest takes the seat of guest 1, found by its holder. The
+      // room then connects "the seat of guest 1": there is none any more.
+      await expect(
+        hall.database.rooms
+          .insert({
+            name: "hall",
+            guests: {
+              create: [{ name: "new", seat: { connect: { holderId: 1 } } }],
+            },
+            seats: { connect: [{ holderId: 1 }] },
+          })
+          .execute(),
+      ).rejects.toMatchObject({ name: "NotFoundError", table: "seats" });
+      expect(await seated()).toEqual([{ id: 1, holder_id: 1, room_id: null }]);
+
+      // With connectOrCreate, guest 1 gets a new seat in the room; the seat
+      // that was read as guest 1's is the new guest's, and stays out of it.
+      const room = await hall.database.rooms
+        .insert({
+          name: "hall",
+          guests: {
+            create: [{ name: "new", seat: { connect: { holderId: 1 } } }],
+          },
+          seats: { connectOrCreate: [{ holderId: 1 }] },
+        })
+        .returning("id");
+      const [guest] = await hall.database.guests(({ id }) => ({ id }), {
+        where: { name: "new" },
+      });
+
+      expect(await seated()).toEqual([
+        { id: 1, holder_id: guest!.id, room_id: null },
+        { id: expect.any(Number), holder_id: 1, room_id: room.id },
+      ]);
+
+      // By its primary key, which neither move changes, the seat is still
+      // the row that was read: one lookup serves both relations.
+      const profiler = createProfiler();
+      const profiled = createDatabase({
+        schema: model,
+        driver: profiler.driver(hall.driver),
+      });
+
+      await profiler.trace("moved twice", () =>
+        profiled.rooms.insert({
+          name: "annex",
+          seats: { connect: [1] },
+          guests: { create: [{ name: "third", seat: { connect: 1 } }] },
+        }),
+      );
+      expect(
+        profiler
+          .snapshot()
+          .at(-1)!
+          .queries.filter((query) => query.sql.startsWith("SELECT")),
+      ).toHaveLength(1);
+
+      const [third] = await hall.database.guests(
+        ({ id, roomId }) => ({
+          id,
+          roomId,
+        }),
+        { where: { name: "third" } },
+      );
+
+      expect((await seated())[0]).toEqual({
+        id: 1,
+        holder_id: third!.id,
+        room_id: third!.roomId,
+      });
+    } finally {
+      await hall.close();
     }
   });
 

@@ -5,14 +5,34 @@ import { normalizeResult, quoteIdentifier } from "symmetria/internal";
 import type { QueryExecutor, SchemaSnapshot } from "symmetria";
 import { embeddingTrigger, indexSQL } from "./ddl";
 import { readCatalog, readExtensions } from "./catalog";
-import { readIndexDetails } from "../introspection/catalog";
+import {
+  readIndexDetails,
+  type IndexDetailRow,
+} from "../introspection/catalog";
+import { servedBy, servingText, type Serving } from "./index-cover";
+import {
+  readRowSecurity,
+  rowSecurityFinding,
+  rowSecurityFound,
+} from "./row-security";
 import { constraintDrift } from "./drift-constraints";
 import { enclosed, expressionsMatch } from "./drift-expressions";
 import {
   migrationSnapshot,
+  objectName,
   parseMigrationSnapshot,
   type MigrationSnapshot,
 } from "./snapshot";
+import {
+  definitionAccepted,
+  definitionText,
+  generationAccepted,
+  rowSecurityEntry,
+  unmanagedEntry,
+  unmanagedObjects,
+  type UnmanagedMatch,
+  type UnmanagedObject,
+} from "./unmanaged";
 
 export type DriftKind =
   | "missing-table"
@@ -36,13 +56,16 @@ export type DriftKind =
   | "index-mismatch"
   | "extra-index"
   | "missing-embedding-trigger"
-  | "missing-extension";
+  | "missing-extension"
+  | "row-security";
 export type DriftFinding = {
   readonly kind: DriftKind;
   readonly table: string;
   readonly column?: string;
   readonly expected?: string;
   readonly actual?: string;
+  /** What the difference is and what to do about it, where the kind alone does not say. */
+  readonly note?: string;
 };
 export type DriftOptions = {
   readonly execute: QueryExecutor;
@@ -57,6 +80,33 @@ export type DriftOptions = {
    * `spatial_ref_sys` or another service's tables. Declared tables are always compared.
    */
   readonly ignoreTables?: readonly string[];
+  /**
+   * Objects the schema cannot declare and the database keeps on purpose (see
+   * UnmanagedObject): a generated column's expression, an undeclared
+   * constraint or index of that exact name, row-level security the project
+   * vouches for (with `rowsVisible`). They are no findings.
+   */
+  readonly unmanaged?: readonly UnmanagedObject[];
+  /**
+   * SQL names of the tables the application's schema declares with
+   * `rowSecurity: false` (what `declaredVisible(schema)` returns): each one
+   * that has row-level security enabled in the database is a finding of its
+   * own kind, `row-security`, unless `unmanaged` holds
+   * `{ table, rowSecurity: true }` for it. Left out, row-level security is
+   * not looked at, and such an entry is listed as stale.
+   */
+  readonly rowsVisible?: readonly string[];
+};
+
+/** What a comparison found: the differences, and what each `unmanaged` entry stands for. */
+export type DriftReport = {
+  readonly findings: DriftFinding[];
+  /**
+   * The `unmanaged` entries in the order given, each with what it accepts or
+   * as stale. An entry whose object no longer reads as the entry says is
+   * left out here: a finding reports it.
+   */
+  readonly unmanaged: UnmanagedMatch[];
 };
 
 /** The text without parentheses around all of it: `((a))` is `a`. */
@@ -233,12 +283,82 @@ export const undeclaredTables = (
   );
 
 /**
+ * What the schema has for the lookups of an index it does not declare, when
+ * the index is a plain btree over columns: an index a reference got by
+ * itself next to a declared index that leads with the same column, or a
+ * junction's index on its second key alone, both of which earlier releases
+ * created and the schema no longer declares.
+ */
+const servedIndex = (
+  table: MigrationSnapshot["tables"][number],
+  live: IndexDetailRow,
+): { columns: string[]; serving: Serving } | undefined => {
+  if (
+    live.nulls_not_distinct ||
+    live.opclasses.some((opclass) => opclass !== null) ||
+    live.collations.some((collation) => collation !== null)
+  ) {
+    return undefined;
+  }
+
+  // pg_get_indexdef() quotes a name only where it must.
+  const columns = live.keys.map((key) =>
+    table.columns.find(
+      (column) =>
+        key.trim() === column.name ||
+        key.trim() === quoteIdentifier(column.name),
+    ),
+  );
+
+  if (!columns.every((column) => column !== undefined)) {
+    return undefined;
+  }
+
+  const serving = servedBy(
+    {
+      name: live.index_name,
+      sqlName: live.index_name,
+      unique: live.is_unique,
+      method: live.method as never,
+      keys: columns.map((column, position) => {
+        const bits = live.options[position] ?? 0;
+        const descending = !!(bits & 1);
+        const nullsFirst = !!(bits & 2);
+
+        return `${quoteIdentifier(column.name)}${descending ? " DESC" : ""}${nullsFirst !== descending ? ` NULLS ${nullsFirst ? "FIRST" : "LAST"}` : ""}`;
+      }),
+      include: live.included,
+      ...(live.predicate === null ? {} : { where: live.predicate }),
+    },
+    table,
+  );
+
+  return serving
+    ? { columns: columns.map((column) => column.name), serving }
+    : undefined;
+};
+
+/**
  * Detect manual changes: tables, columns, types, nullability and declared indexes
  * are compared between the live catalog and the expected snapshot.
  */
 export const detectDrift = async (
   options: DriftOptions,
-): Promise<DriftFinding[]> => {
+): Promise<DriftFinding[]> => (await inspectDrift(options)).findings;
+
+/**
+ * detectDrift() with what the `unmanaged` entries stand for: each object an
+ * entry accepts is left out of the findings and listed with what the database
+ * holds, and an entry that accepts nothing is listed as stale.
+ */
+export const inspectDrift = async (
+  options: DriftOptions,
+): Promise<DriftReport> => {
+  const unmanaged = unmanagedObjects(options.unmanaged);
+  /** What each entry stands for, once something in the database needed it. */
+  const found = new Map<UnmanagedObject, string>();
+  /** Entries whose object reads otherwise than they say: reported as findings. */
+  const refused = new Set<UnmanagedObject>();
   const expected =
     "version" in options.snapshot
       ? parseMigrationSnapshot(options.snapshot)
@@ -436,19 +556,48 @@ export const detectDrift = async (
             options,
           )))
       ) {
-        findings.push({
-          kind: "default-mismatch",
-          table: table.name,
-          column: column.name,
-          ...(expected === undefined
-            ? {}
-            : {
-                expected: stored(column.generated !== undefined, expected),
-              }),
-          ...(details.default === null
-            ? {}
-            : { actual: stored(details.generated, details.default) }),
-        });
+        // An unmanaged generated column: the schema declares a plain column
+        // without a default, and the database computes it. Only that is
+        // accepted; with an expression in the entry, only that expression.
+        const entry =
+          details.generated &&
+          details.default !== null &&
+          column.generated === undefined &&
+          expected === undefined
+            ? unmanagedEntry(unmanaged, "column", table.name, column.name)
+            : undefined;
+
+        if (
+          entry &&
+          (await generationAccepted(
+            entry,
+            details.default!,
+            table.name,
+            options,
+          ))
+        ) {
+          found.set(entry, stored(true, details.default!));
+        } else {
+          if (entry) {
+            refused.add(entry);
+          }
+
+          findings.push({
+            kind: "default-mismatch",
+            table: table.name,
+            column: column.name,
+            ...(entry?.generated !== undefined
+              ? { expected: stored(true, entry.generated) }
+              : expected === undefined
+                ? {}
+                : {
+                    expected: stored(column.generated !== undefined, expected),
+                  }),
+            ...(details.default === null
+              ? {}
+              : { actual: stored(details.generated, details.default) }),
+          });
+        }
       }
     }
 
@@ -475,9 +624,38 @@ export const detectDrift = async (
       });
     }
 
-    findings.push(
-      ...(await constraintDrift(table, catalog.constraints, options)),
-    );
+    for (const finding of await constraintDrift(
+      table,
+      catalog.constraints,
+      options,
+    )) {
+      // An unmanaged constraint: one the schema does not declare, under the
+      // exact name the entry gives, and reading as the entry says.
+      const entry =
+        finding.kind === "extra-constraint" && finding.actual !== undefined
+          ? unmanagedEntry(unmanaged, "constraint", table.name, finding.actual)
+          : undefined;
+      const live = entry
+        ? catalog.constraints.find(
+            (row) =>
+              row.table_name === table.name && row.name === entry.constraint,
+          )
+        : undefined;
+
+      if (!entry || !live) {
+        findings.push(finding);
+      } else if (definitionAccepted(entry, live.definition)) {
+        found.set(entry, definitionText(live.definition));
+      } else {
+        refused.add(entry);
+        findings.push({
+          kind: "constraint-mismatch",
+          table: table.name,
+          expected: `${entry.constraint} ${definitionText(entry.definition!)}`,
+          actual: live.definition,
+        });
+      }
+    }
 
     for (const definition of table.indexes) {
       const live = liveIndexes.find(
@@ -547,8 +725,62 @@ export const detectDrift = async (
             index.constraint,
         );
 
-      if (!declared) {
-        findings.push({ kind: "extra-index", table: table.name, actual: name });
+      if (declared) {
+        continue;
+      }
+
+      // An unmanaged index: undeclared, under the exact name the entry
+      // gives, and reading as the entry says.
+      const entry = unmanagedEntry(unmanaged, "index", table.name, name);
+      const definition = entry
+        ? liveIndexes.find((row) => row.index_name === name)!.definition
+        : undefined;
+
+      if (!entry || definition === undefined) {
+        const served = servedIndex(
+          table,
+          liveIndexes.find((row) => row.index_name === name)!,
+        );
+        const own =
+          served?.columns.length === 1 &&
+          name === objectName(table.name, served.columns[0]!, "idx");
+        const missing = served
+          ? findings.find(
+              (finding) =>
+                finding.kind === "missing-index" &&
+                finding.table === table.name &&
+                finding.expected === served.serving.name,
+            )
+          : undefined;
+
+        // The index the schema declares in its place is the one missing.
+        if (served && missing) {
+          findings[findings.indexOf(missing)] = {
+            ...missing,
+            note: `the database has index "${name}", on ${listedColumns(served.columns)} alone, where the schema declares this one; build this one, then drop that one.`,
+          };
+        }
+
+        findings.push({
+          kind: "extra-index",
+          table: table.name,
+          actual: name,
+          ...(served
+            ? {
+                note: `the schema declares no index on ${listedColumns(served.columns)} alone: lookups by ${served.columns.length === 1 ? "it" : "them"} use ${servingText(served.serving)}, which starts with the same ${served.columns.length === 1 ? "column" : "columns"}${own ? "; earlier releases of symmetria created this index as well" : ""}. Drop it (DROP INDEX ${quoteIdentifier(name)}), or keep it by declaring it: .indexes() on the table, or the indexes option of schema().`,
+              }
+            : {}),
+        });
+      } else if (definitionAccepted(entry, definition)) {
+        found.set(entry, definitionText(definition));
+      } else {
+        refused.add(entry);
+        findings.push({
+          kind: "index-mismatch",
+          table: table.name,
+          expected: definitionText(entry.definition!),
+          actual: definition,
+        });
       }
     }
   }
@@ -630,8 +862,46 @@ export const detectDrift = async (
     }
   }
 
-  return findings;
+  // What the application declares of the database rather than what the
+  // snapshot holds: reported whatever else differs, unless an entry vouches
+  // for the table, which is then listed with what the database has.
+  if (options.rowsVisible?.length) {
+    for (const state of await readRowSecurity({
+      execute: options.execute,
+      tables: options.rowsVisible,
+      ...(options.schemaName === undefined
+        ? {}
+        : { schemaName: options.schemaName }),
+    })) {
+      const entry = rowSecurityEntry(unmanaged, state.table);
+
+      if (entry) {
+        found.set(entry, rowSecurityFound(state));
+      } else {
+        findings.push(rowSecurityFinding(state));
+      }
+    }
+  }
+
+  return {
+    findings,
+    unmanaged: unmanaged
+      .filter((entry) => !refused.has(entry))
+      .map(
+        (entry): UnmanagedMatch =>
+          found.has(entry)
+            ? { ...entry, found: found.get(entry)! }
+            : { ...entry, stale: true },
+      ),
+  };
 };
+
+/** `"a"`, `"a" and "b"`, `"a", "b" and "c"`. */
+const listedColumns = (names: readonly string[]): string =>
+  names
+    .map((name) => `"${name}"`)
+    .join(", ")
+    .replace(/, ([^,]*)$/, " and $1");
 
 /** `WITH (m = 16)` versus pg_class.reloptions `["m=16"]`, compared as normalized name=value sets. */
 const sameStorage = (
@@ -657,6 +927,27 @@ const sameStorage = (
   return JSON.stringify(expected) === JSON.stringify(actual);
 };
 
+/**
+ * What to do about differences that may be objects the schema cannot declare
+ * (a generated column where a plain one is declared, an undeclared
+ * constraint or index): `pull` knows which they are and lists them. Undefined
+ * when no finding is of that kind.
+ */
+export const unmanagedHint = (
+  findings: readonly DriftFinding[],
+): string | undefined =>
+  findings.some(
+    (finding) =>
+      finding.kind === "extra-constraint" ||
+      // One with a note is an index the schema can declare, and says how.
+      (finding.kind === "extra-index" && finding.note === undefined) ||
+      (finding.kind === "default-mismatch" &&
+        finding.expected === undefined &&
+        !!finding.actual?.startsWith("GENERATED ALWAYS AS (")),
+  )
+    ? "If the database holds objects the schema cannot declare (a generated column, a composite foreign key, an exclusion constraint, an index it cannot name), `symmetria pull` lists them in the module's `unmanaged` export; with that list in the config (`unmanaged`), drift, adopt and repair leave them as the database has them."
+    : undefined;
+
 export const formatDriftFindings = (
   findings: readonly DriftFinding[],
 ): string =>
@@ -669,7 +960,7 @@ export const formatDriftFindings = (
               ? ` (expected ${finding.expected ?? "nothing"}, found ${finding.actual ?? "nothing"})`
               : "";
 
-          return `${finding.kind.padEnd(21)} ${target}${details}`;
+          return `${finding.kind.padEnd(21)} ${target}${details}${finding.note ? `\n  ${finding.note}` : ""}`;
         })
         .join("\n")
     : "No schema drift detected.";

@@ -18,6 +18,7 @@ import {
   schema,
   smallint,
   table,
+  junction,
   index,
   int,
   interval,
@@ -50,6 +51,7 @@ import {
   loadMigrationState,
   migrator,
   pullSchema as pullWholeDatabase,
+  verifyMigrations,
   type PullWarning,
 } from "../../../packages/kit/src";
 import { migrationDirectory } from "../../support/directories";
@@ -76,6 +78,12 @@ const pullSchema = async (options: Parameters<typeof pullWholeDatabase>[0]) => {
 
 const url = process.env.SYMMETRIA_TEST_DATABASE_URL;
 const runtime = resolve("packages/runtime/src/index.ts");
+
+/** What a warning says of an object `pull` lists as unmanaged. */
+const UNMANAGED_NOTE =
+  "it stays in the database as it is and is listed in the module's `unmanaged` export, which the migration config takes; migrations do not create it";
+const UNMANAGED_LISTED =
+  "it is listed in the module's `unmanaged` export, which the migration config takes, so drift and adopt leave it as it is";
 
 const sandbox = async (
   callback: (context: {
@@ -402,8 +410,10 @@ describe.skipIf(!url)("pull", () => {
       // A check stored as `(expr) = true` is declared without the comparison,
       // and as a predicate rather than SQL text.
       expect(result.source).toContain("score: users.score.above(-100),");
+      // No `.noIndex`: "legacy_posts_by_editor" leads with the column, so the
+      // schema gives the reference no index of its own either.
       expect(result.source).toContain(
-        'editor: maybe(users.inverse("postsByEditor")).noIndex.setNull,',
+        'editor: maybe(users.inverse("postsByEditor")).setNull,',
       );
       expect(result.source).toContain(
         'reviewer: maybe(users.inverse("postsByReviewer")).noIndex.onDelete.noAction,',
@@ -468,7 +478,7 @@ describe.skipIf(!url)("pull", () => {
       ).toEqual([
         "extra-constraint audit audit_code_note_key",
         "extra-column loose.id",
-        "missing-index post_tags post_tags_tag_id_idx",
+        "missing-index post_tags post_tags_tag_id_post_id_idx",
         "missing-constraint posts posts_body_long_check",
         "extra-constraint posts body_long",
         "extra-index posts Posts_Odd_Name",
@@ -512,6 +522,22 @@ describe.skipIf(!url)("pull", () => {
       expect(remaining.map((finding) => String(finding.kind))).toEqual([
         "extra-index", // "Posts_Odd_Name" cannot be named by the schema
       ]);
+      // It is what the module lists as unmanaged: with the list, no drift.
+      expect(reloaded.unmanaged).toEqual([
+        {
+          table: "posts",
+          index: "Posts_Odd_Name",
+          definition:
+            'CREATE INDEX "Posts_Odd_Name" ON posts USING btree (body)',
+        },
+      ]);
+      expect(
+        await detectDrift({
+          execute: driver.execute,
+          snapshot: reloaded.appSchema.$snapshot(),
+          unmanaged: reloaded.unmanaged,
+        }),
+      ).toEqual([]);
       expect(
         repulled.warnings.map((warning) => String(warning.code)).sort(),
       ).toEqual(["index"]);
@@ -849,9 +875,21 @@ describe.skipIf(!url)("pull", () => {
         expect(message("row-security", "people")).toContain(
           'row-level security enabled with policy "people_read"',
         );
+        // A table that hides rows is where rowSecurity: false would be wrong.
+        expect(message("row-security", "people")).toContain(
+          "Do not pass rowSecurity: false to schema() unless the application always connects as a role the policies do not apply to",
+        );
         expect(message("row-security", "staff")).toContain(
           'has policy "staff_all" but row-level security is not enabled',
         );
+        expect(message("row-security", "staff")).not.toContain("rowSecurity");
+        // The warning says how the config vouches for the table; pull does
+        // not write that entry: it cannot know the application's role.
+        expect(message("row-security", "people")).toContain(
+          'drift reports the table until the migration config vouches for it: unmanaged: [{ table: "people", rowSecurity: true }]',
+        );
+        expect(JSON.stringify(result.unmanaged)).not.toContain("rowSecurity");
+        expect(result.source).not.toContain("rowSecurity");
         expect(message("inheritance", "staff")).toContain(
           '"staff" inherits from "people"',
         );
@@ -1015,6 +1053,46 @@ describe.skipIf(!url)("pull", () => {
           warnings: [],
         },
       );
+
+      // Without a file name pull writes src/database/schema.ts, and only
+      // where no file stands: --force replaces a file that is named, never
+      // this one, which may be the schema the application is written against.
+      const byDefault = join(directory, "src", "database", "schema.ts");
+      const fourth = await cli(directory, "pull", "--database-url", address);
+      expect(fourth.exitCode, fourth.stderr).toBe(0);
+      expect(await readFile(byDefault, "utf8")).toContain("one(users)");
+
+      const own = "// The application's own schema module.\n";
+      await writeFile(byDefault, own);
+
+      for (const flags of [[], ["--force"]]) {
+        const kept = await cli(
+          directory,
+          "pull",
+          "--database-url",
+          address,
+          ...flags,
+        );
+        expect(kept.exitCode).toBe(1);
+        expect(kept.stderr).toContain(
+          'symmetria: src/database/schema.ts exists, and pull without a file name never replaces a file, with --force or without. To replace it, name it: "symmetria pull src/database/schema.ts --force".',
+        );
+        expect(await readFile(byDefault, "utf8")).toBe(own);
+      }
+
+      // Named, the same file is refused without --force and replaced with it.
+      const named = [
+        "pull",
+        "src/database/schema.ts",
+        "--database-url",
+        address,
+      ];
+      expect((await cli(directory, ...named)).stderr).toContain(
+        "exists; use --force to overwrite it",
+      );
+      expect(await readFile(byDefault, "utf8")).toBe(own);
+      expect((await cli(directory, ...named, "--force")).exitCode).toBe(0);
+      expect(await readFile(byDefault, "utf8")).toContain("one(users)");
     }));
 });
 
@@ -1524,7 +1602,7 @@ describe.skipIf(!url)("pull round trip", () => {
         ],
         [
           "foreign-key",
-          'foreign key "places_srid_fkey" is kept as a plain column: the referenced table "spatial_ref_sys" is ignored (ignoreTables)',
+          `foreign key "places_srid_fkey" is kept as a plain column: the referenced table "spatial_ref_sys" is ignored (ignoreTables); ${UNMANAGED_NOTE}`,
         ],
       ]);
 
@@ -1635,6 +1713,199 @@ describe.skipIf(!url)("pull round trip", () => {
 
     return { pulled, tables, snapshot: appSchema.$snapshot() };
   };
+
+  test("a reference a declared index leads with and a junction's index on both keys pull back as declared", () =>
+    sandbox(async (context) => {
+      const users = table({ id: int.auto, email: text.unique, posts: many });
+      const labels = table({ id: int.auto, name: text, posts: many });
+      const declared = schema({
+        users,
+        labels,
+        posts: table({
+          id: int.auto,
+          author: one(users.posts),
+          title: text,
+          published: bool.default(false),
+          labels: many(labels.posts),
+        }).indexes(({ authorId, published, id }) => ({
+          latest: index(authorId, published, id.descending),
+        })),
+        // A partial index that leads with a junction's second key does not
+        // serve every lookup by it: the junction keeps its own index.
+        watchers: ({ users, labels }) =>
+          junction({
+            user: users.onDelete.cascade,
+            label: labels.onDelete.cascade,
+          }).indexes((watchers) => ({
+            early: index(watchers.labelId).where(watchers.userId.below(100)),
+          })),
+        // A unique second key has its constraint's index, and no other.
+        teams: { id: int.auto },
+        owners: ({ teams, labels }) =>
+          junction({
+            label: labels.onDelete.cascade,
+            team: teams.unique.onDelete.cascade,
+          }),
+      });
+      const { pulled, tables } = await roundTrip(context, declared, "indexes");
+
+      expect(pulled.warnings).toEqual([]);
+      // No `.noIndex` and no index of its own: the declared one serves it.
+      expect(pulled.source).toContain("author: one(users),");
+      expect(pulled.source).toContain(
+        "latest: index(posts.authorId, posts.published, posts.id.descending),",
+      );
+      // The junction's index is the one the schema gives it.
+      expect(pulled.source).not.toContain("labelsId");
+      expect(
+        tables.tables
+          .flatMap((entry: { indexes?: { sqlName: string }[] }) =>
+            (entry.indexes ?? []).map((definition) => definition.sqlName),
+          )
+          .sort(),
+      ).toEqual([
+        "posts_labels_labels_id_posts_id_idx",
+        "posts_latest_idx",
+        "watchers_early_idx",
+        "watchers_label_id_user_id_idx",
+      ]);
+      expect(pulled.source).toContain(
+        "early: index(watchers.labelId).where(watchers.userId.below(100)),",
+      );
+      expect(pulled.source).not.toContain("labelIdUserId");
+      expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
+      expect(
+        await detectDrift({
+          execute: context.driver.execute,
+          snapshot: tables,
+          schemaName: context.namespace,
+        }),
+      ).toEqual([]);
+    }));
+
+  test("a database with the reference and junction indexes of an earlier release pulls to a schema that declares them: no drift, no migration", () =>
+    sandbox(async ({ driver, directory, namespace, run }) => {
+      // As releases before the index rules built it: an index of its own for
+      // a reference that "posts_latest_idx" leads with, and a junction index
+      // on the second key alone.
+      for (const statement of [
+        `CREATE TABLE users (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text NOT NULL)`,
+        `CREATE TABLE labels (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL)`,
+        `CREATE TABLE posts (
+          id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+          author_id integer NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+          title text NOT NULL,
+          published boolean NOT NULL DEFAULT false
+        )`,
+        `CREATE INDEX posts_author_id_idx ON posts (author_id)`,
+        `CREATE INDEX posts_latest_idx ON posts (author_id, published, id DESC)`,
+        `CREATE TABLE posts_labels (
+          posts_id integer NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+          labels_id integer NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+          PRIMARY KEY (posts_id, labels_id)
+        )`,
+        `CREATE INDEX posts_labels_labels_id_idx ON posts_labels (labels_id)`,
+      ]) {
+        await run(statement);
+      }
+
+      const pulled = await pullSchema({
+        execute: driver.execute,
+        module: runtime,
+      });
+      const path = join(directory, "earlier.ts");
+
+      await writeFile(path, pulled.source);
+
+      const { appSchema } = await import(pathToFileURL(path).href);
+      const { extensions: _extensions, ...tables } = appSchema.$snapshot();
+      const indexes = () =>
+        run(
+          `SELECT indexname FROM pg_indexes WHERE schemaname = '${namespace}' AND indexname NOT LIKE '%_pkey' ORDER BY indexname`,
+        ).then((result) =>
+          normalizeResult(result as never).rows.map((row) => row.indexname),
+        );
+
+      expect(pulled.warnings).toEqual([]);
+      expect(pulled.source).toContain("author: one(users),");
+      expect(pulled.source).toContain(
+        'authorId: index(posts.authorId), // pull: declared because "posts_latest_idx" starts with the same column: without this line that index alone serves lookups by it',
+      );
+      expect(pulled.source).toContain(
+        'labelsId: index(postsLabels.labelsId), // pull: the one-column index of an earlier release: without this line the junction gets "posts_labels_labels_id_posts_id_idx" on both keys',
+      );
+      // The schema declares exactly the indexes the database has.
+      expect(
+        tables.tables
+          .flatMap((entry: { indexes?: { sqlName: string }[] }) =>
+            (entry.indexes ?? []).map((definition) => definition.sqlName),
+          )
+          .sort(),
+      ).toEqual(await indexes());
+      expect(
+        await detectDrift({
+          execute: driver.execute,
+          snapshot: tables,
+          schemaName: namespace,
+        }),
+      ).toEqual([]);
+
+      // Recorded as the baseline, the next generate has nothing to write.
+      await generateMigration({
+        directory,
+        name: "baseline",
+        snapshot: tables,
+      });
+      expect(
+        await migrator({
+          driver,
+          directory,
+          metadataSchema: namespace,
+        }).adopt(),
+      ).toHaveLength(1);
+      expect(
+        await generateMigration({ directory, name: "again", snapshot: tables }),
+      ).toBeNull();
+
+      // Without the two declared lines the schema is today's, and the
+      // migration replaces the indexes.
+      const source = pulled.source
+        .split("\n")
+        .filter((line) => !line.includes("// pull: "))
+        .join("\n");
+      const trimmed = join(directory, "current.ts");
+
+      await writeFile(trimmed, source);
+
+      // Extensions are the database's, as above.
+      const { extensions: _installed, ...current } = (
+        await import(pathToFileURL(trimmed).href)
+      ).appSchema.$snapshot();
+      const upgrade = (await generateMigration({
+        directory,
+        name: "indexes",
+        snapshot: current,
+      }))!;
+
+      expect(
+        upgrade.up
+          .split("\n")
+          .filter((line: string) => /^(?:CREATE|DROP) /.test(line)),
+      ).toEqual([
+        'DROP INDEX "posts_author_id_idx";',
+        'CREATE INDEX "posts_labels_labels_id_posts_id_idx" ON "posts_labels" USING btree ("labels_id", "posts_id");',
+        'DROP INDEX "posts_labels_labels_id_idx";',
+      ]);
+      await migrator({
+        driver,
+        directory,
+        metadataSchema: namespace,
+      }).migrate();
+      expect(await indexes()).toEqual([
+        "posts_labels_labels_id_posts_id_idx",
+        "posts_latest_idx",
+      ]);
+    }));
 
   test("a full-text search pulls back as its .search() declaration", () =>
     sandbox(async (context) => {
@@ -2039,10 +2310,10 @@ describe.skipIf(!url)("pull round trip", () => {
       expect(
         pulled.warnings.find((warning) => warning.table === "notes")?.message,
       ).toBe(
-        '"notes.about_words" is a generated column; the schema declares a plain column, so a migration from this module would drop the stored documents and add an empty column that nothing fills',
+        '"notes.about_words" is a generated column, which the schema cannot declare: it is declared as a plain column, and its expression stays in the database as it is, listed in the module\'s `unmanaged` export, which the migration config takes. Migrations do not create the expression: a database built from them gets a plain column that nothing fills (no stored documents), unless a migration with custom SQL adds it. The database computes the column, so never write it',
       );
       expect(pulled.source).toContain(
-        "aboutWords: tsvector.nullable, // pull: generated column; the expression is not declared: a migration from this module would rebuild the column empty",
+        "aboutWords: tsvector.nullable, // pull: generated column: the database computes it, so never write it; its expression is not declared and is listed in `unmanaged`",
       );
     }));
 
@@ -2226,6 +2497,215 @@ describe.skipIf(!url)("pull round trip", () => {
       ).toEqual([]);
     }));
 
+  test(
+    "a database with a generated column, a composite foreign key, an exclusion constraint and an index the schema cannot name is adopted through the pulled `unmanaged` list",
+    () =>
+      sandbox(async ({ driver, directory, namespace, run }) => {
+        for (const statement of [
+          `CREATE TABLE items (order_id bigint NOT NULL, line_no smallint NOT NULL, PRIMARY KEY (order_id, line_no))`,
+          `CREATE TABLE events (
+          id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+          order_id bigint NOT NULL,
+          line_no smallint NOT NULL,
+          title text NOT NULL,
+          shout text GENERATED ALWAYS AS (upper(title)) STORED,
+          search tsvector GENERATED ALWAYS AS (to_tsvector('english', title)) STORED,
+          FOREIGN KEY (order_id, line_no) REFERENCES items (order_id, line_no) ON DELETE CASCADE,
+          CONSTRAINT events_title_excl EXCLUDE (title WITH =)
+        )`,
+          `CREATE INDEX events_search_idx ON events USING gin (search)`,
+          `CREATE INDEX "Events Odd" ON events (title)`,
+          `COMMENT ON TABLE events IS 'What happened to a line'`,
+          `COMMENT ON COLUMN events.title IS 'Shown to the customer'`,
+          `INSERT INTO items VALUES (1, 1)`,
+          `INSERT INTO events (order_id, line_no, title) VALUES (1, 1, 'Shipped')`,
+        ]) {
+          await run(statement);
+        }
+
+        const pulled = await pullSchema({
+          execute: driver.execute,
+          module: runtime,
+        });
+        const unmanaged = [
+          {
+            table: "events",
+            constraint: "events_order_id_line_no_fkey",
+            definition:
+              "FOREIGN KEY (order_id, line_no) REFERENCES items(order_id, line_no) ON DELETE CASCADE",
+          },
+          { table: "events", column: "shout", generated: "upper(title)" },
+          {
+            table: "events",
+            column: "search",
+            generated: "to_tsvector('english'::regconfig, title)",
+          },
+          {
+            table: "events",
+            constraint: "events_title_excl",
+            definition: "EXCLUDE USING btree (title WITH =)",
+          },
+          {
+            table: "events",
+            index: "Events Odd",
+            definition:
+              'CREATE INDEX "Events Odd" ON events USING btree (title)',
+          },
+        ];
+
+        expect(pulled.unmanaged).toEqual(unmanaged);
+        expect(
+          pulled.warnings.map((warning) => [
+            warning.code,
+            warning.unmanaged === undefined ? "" : "unmanaged",
+          ]),
+        ).toEqual([
+          ["foreign-key", "unmanaged"],
+          ["generated-column", "unmanaged"],
+          ["generated-column", "unmanaged"],
+          ["exclusion", "unmanaged"],
+          ["index", "unmanaged"],
+          ["comment", ""],
+        ]);
+        expect(pulled.warnings.at(-1)!.message).toBe(
+          '2 comments (1 on a table, 1 on a column) are not carried over: the schema has no place for COMMENT ON text, so the generated module does not hold them and a database built from this schema lacks them; the database keeps its comments ("events", "events.title")',
+        );
+
+        const path = join(directory, "schema.ts");
+        await writeFile(path, pulled.source);
+        const loaded = await import(pathToFileURL(path).href);
+        const snapshot = loaded.appSchema.$snapshot();
+
+        // The module exports the list, and the list is what drift reports.
+        expect(loaded.unmanaged).toEqual(unmanaged);
+        expect(
+          (await detectDrift({ execute: driver.execute, snapshot })).map(
+            (finding) =>
+              [finding.kind, finding.column ?? finding.actual].join(" "),
+          ),
+        ).toEqual([
+          "default-mismatch shout",
+          "default-mismatch search",
+          "extra-constraint events_order_id_line_no_fkey",
+          "extra-constraint events_title_excl",
+          "extra-index Events Odd",
+        ]);
+        expect(
+          await detectDrift({
+            execute: driver.execute,
+            snapshot,
+            unmanaged: loaded.unmanaged,
+          }),
+        ).toEqual([]);
+
+        // Adoption: refused without the list, as before; recorded with it.
+        const initial = (await generateMigration({
+          directory,
+          name: "initial",
+          snapshot,
+        }))!;
+        const runner = (options: { unmanaged?: typeof unmanaged } = {}) =>
+          migrator({
+            driver,
+            directory,
+            metadataSchema: namespace,
+            verificationDatabaseUrl: url!,
+            ...options,
+          });
+
+        await expect(runner().adopt()).rejects.toThrow(
+          /schema does not match the adoption\/recovery target\ndefault-mismatch/,
+        );
+        expect(await runner({ unmanaged }).adopt()).toEqual([initial.id]);
+        expect((await runner().status()).map((entry) => entry.status)).toEqual([
+          "applied",
+        ]);
+
+        // The migrations do not create the objects: a later migration that
+        // adds them with custom SQL verifies with the list, where the latest
+        // snapshot alone would call its generated column a difference.
+        const custom = (await generateMigration({
+          directory,
+          name: "shout",
+          empty: true,
+        }))!;
+
+        await writeFile(
+          join(directory, custom.id, "up.sql"),
+          "ALTER TABLE events DROP COLUMN shout;\nALTER TABLE events ADD COLUMN shout text GENERATED ALWAYS AS (upper(title)) STORED;\n",
+        );
+        await writeFile(
+          join(directory, custom.id, "down.sql"),
+          "ALTER TABLE events DROP COLUMN shout;\nALTER TABLE events ADD COLUMN shout text;\n",
+        );
+        await expect(
+          verifyMigrations({
+            directory,
+            url: url!,
+            schemaName: namespace,
+            metadataSchema: namespace,
+          }),
+        ).rejects.toThrow(
+          'default-mismatch      "events"."shout" (expected nothing, found GENERATED ALWAYS AS (upper(title)) STORED)',
+        );
+        expect(
+          await verifyMigrations({
+            directory,
+            url: url!,
+            schemaName: namespace,
+            metadataSchema: namespace,
+            unmanaged,
+          }),
+        ).toMatchObject({ verified: true });
+
+        // An older boundary (the database is one schema change behind) is
+        // checked against a replay of the migrations, which builds none of
+        // these objects: the list covers that too, and the rows are untouched
+        // throughout.
+        await generateMigration({
+          directory,
+          name: "note",
+          snapshot: {
+            ...snapshot,
+            tables: snapshot.tables.map(
+              (entry: { sqlName: string; columns: object[] }) =>
+                entry.sqlName === "items"
+                  ? {
+                      ...entry,
+                      columns: [
+                        ...entry.columns,
+                        {
+                          name: "note",
+                          sqlName: "note",
+                          sqlType: "text",
+                          notNull: false,
+                          unique: false,
+                          primaryKey: false,
+                        },
+                      ],
+                    }
+                  : entry,
+            ),
+          },
+        });
+        await expect(runner().adopt({ to: initial.id })).rejects.toThrow(
+          /database catalog does not match the verified migration boundary\n {2}unexpected /,
+        );
+        expect(await runner({ unmanaged }).adopt({ to: initial.id })).toEqual([
+          initial.id,
+        ]);
+        expect(
+          normalizeResult(
+            await driver.execute({
+              sql: "SELECT title, shout FROM events",
+              parameters: [],
+            }),
+          ).rows,
+        ).toEqual([{ title: "Shipped", shout: "SHIPPED" }]);
+      }),
+    30000,
+  );
+
   test("two foreign keys on one column: one is declared, the other is listed with its definition", () =>
     sandbox(async ({ driver, directory, run }) => {
       for (const statement of [
@@ -2261,12 +2741,12 @@ describe.skipIf(!url)("pull round trip", () => {
         [
           "foreign-key",
           "memberships_person_fk",
-          'foreign key "memberships_person_fk" is not declared: "memberships.owner_id" has more than one foreign key and the schema declares one per column, here "memberships_account_fk" (the first by name); migrations neither create nor drop "memberships_person_fk", and a database built from this schema lacks it (FOREIGN KEY (owner_id) REFERENCES people(id))',
+          `foreign key "memberships_person_fk" is not declared: "memberships.owner_id" has more than one foreign key and the schema declares one per column, here "memberships_account_fk" (the first by name); migrations neither create nor drop "memberships_person_fk", and a database built from this schema lacks it (FOREIGN KEY (owner_id) REFERENCES people(id)); ${UNMANAGED_LISTED}`,
         ],
         [
           "foreign-key",
           "fk_notes_account",
-          'foreign key "fk_notes_account" is not declared: "notes.account_id" has more than one foreign key and the schema declares one per column, here "notes_account_id_fkey" (the one with the name the schema gives the key); migrations neither create nor drop "fk_notes_account", and a database built from this schema lacks it (FOREIGN KEY (account_id) REFERENCES accounts(id))',
+          `foreign key "fk_notes_account" is not declared: "notes.account_id" has more than one foreign key and the schema declares one per column, here "notes_account_id_fkey" (the one with the name the schema gives the key); migrations neither create nor drop "fk_notes_account", and a database built from this schema lacks it (FOREIGN KEY (account_id) REFERENCES accounts(id)); ${UNMANAGED_LISTED}`,
         ],
         [
           "constraint-name",
@@ -2593,7 +3073,7 @@ describe.skipIf(!url)("pull round trip", () => {
           ],
           [
             "unique-constraint",
-            'multi-column unique constraint "docs_a_b_key" (a, b) is DEFERRABLE INITIALLY DEFERRED, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the transaction: a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared',
+            `multi-column unique constraint "docs_a_b_key" (a, b) is DEFERRABLE INITIALLY DEFERRED, which the schema cannot declare. It is declared as a unique index of the same name, and an index refuses a duplicate at once, where this constraint waits for the end of the transaction: a database built from this schema fails writes that hold a duplicate only for a moment, such as two rows swapping their values. The constraint itself stays undeclared; ${UNMANAGED_LISTED}`,
           ],
           [
             "index",

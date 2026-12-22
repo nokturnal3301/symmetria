@@ -234,7 +234,7 @@ test("lint says a stored document is computed again exactly when the migration d
 
   expect(retyped.up).toContain('ALTER TABLE "notes" DROP COLUMN "about_words"');
   expect(messages(retyped)).toEqual([
-    'Column "title" changes type from varchar(100) to text.',
+    'Column "title" widens from varchar(100) to text: every value fits, and PostgreSQL changes the declaration in place, without rewriting the table.',
     REWRITE,
   ]);
   // The same declaration again reports nothing; another expression is

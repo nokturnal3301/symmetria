@@ -82,7 +82,7 @@ export const advise = async (
         ? queries
             .map(
               (q) =>
-                `SELECT #${q.id}: ${q.databaseMs.toFixed(2)} ms across ${q.calls} calls; slowest ${q.slowestMs.toFixed(2)} ms.\n${render(q.candidates)}`,
+                `SELECT #${q.id}: ${q.databaseMs.toFixed(2)} ms across ${q.calls} ${q.calls === 1 ? "call" : "calls"}; slowest ${q.slowestMs.toFixed(2)} ms.\n${render(q.candidates)}`,
             )
             .join("\n\n")
         : "No completed SELECT queries retained.",

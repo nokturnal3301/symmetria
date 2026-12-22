@@ -17,6 +17,7 @@ import {
   type RuntimeCodec,
 } from "../codecs";
 import { throwDataErrors } from "../codecs/deferred";
+import { objectForScalar } from "../expressions/idioms";
 import type { BoundValue } from "../write/safety/values";
 import {
   compileTemplate,
@@ -129,7 +130,16 @@ export type Preparable<Result, Kind extends PreparedKind = "select"> = {
   readonly [PREPARED_KIND]?: Kind;
 };
 
-/** Construct a query once; only encoded parameter values change between executions. */
+/**
+ * A query or a write built and compiled once, with named parameters: the
+ * first argument declares each parameter with a column builder, and the
+ * callback uses them where values go. Call the result with the values.
+ *
+ * @example
+ * const byAuthor = prepare({ author: int }, (p) => db.posts({ where: { authorId: p.author } }));
+ * const posts = await byAuthor({ author: 1 });
+ * const first = await byAuthor.first({ author: 1 }); // also one(), maybeOne(), count(), exists()
+ */
 export const prepare = <
   const Definitions extends Record<string, Column>,
   Result,
@@ -225,6 +235,21 @@ const encodeParameter = (node: PlaceholderNode, value: unknown) => {
       `symmetria: parameter "${node.name}" must be a nonnegative safe integer`,
     );
   }
+  // `{ … }` or `[ … ]` for a parameter of a scalar type: a driver would
+  // send its JSON text or "[object Object]".
+  if (typeof value === "object" && value !== null) {
+    const refused = objectForScalar(
+      value,
+      node.sqlType,
+      node.codec,
+      `parameter "${node.name}"`,
+    );
+
+    if (refused) {
+      throw refused;
+    }
+  }
+
   return encodeValue(
     node.cap === undefined ? value : Math.min(value as number, node.cap),
     node.codec,

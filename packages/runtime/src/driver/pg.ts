@@ -25,7 +25,12 @@ import {
  * Callback options receive node-postgres objects.
  */
 export type PostgresOptions = {
+  /** The connection URL: `postgres://user:password@host:5432/database`. */
   readonly url?: string | undefined;
+  /**
+   * A profiler made with `createProfiler()`, which then records this pool's
+   * queries.
+   */
   readonly profiler?: QueryProfiler | undefined;
   /**
    * Send reads and writes as named prepared statements, which PostgreSQL
@@ -33,6 +38,7 @@ export type PostgresOptions = {
    * a connection pooler in transaction mode needs its own support for them.
    */
   readonly prepare?: boolean | undefined;
+  /** node-postgres's own name for `url`. */
   readonly connectionString?: string | undefined;
   readonly host?: string | undefined;
   readonly port?: number | undefined;
@@ -43,15 +49,23 @@ export type PostgresOptions = {
   readonly ssl?: boolean | object | undefined;
   readonly sslnegotiation?: "postgres" | "direct" | undefined;
   readonly enableChannelBinding?: boolean | undefined;
+  /** The most connections the pool opens. */
   readonly max?: number | undefined;
   readonly min?: number | undefined;
   readonly idleTimeoutMillis?: number | null | undefined;
+  /**
+   * How long a query may wait for a connection before it fails, in
+   * milliseconds.
+   */
   readonly connectionTimeoutMillis?: number | undefined;
   readonly maxUses?: number | undefined;
   readonly maxLifetimeSeconds?: number | undefined;
   readonly allowExitOnIdle?: boolean | undefined;
   readonly keepAlive?: boolean | undefined;
   readonly keepAliveInitialDelayMillis?: number | undefined;
+  /**
+   * PostgreSQL ends a statement that runs longer than this, in milliseconds.
+   */
   readonly statement_timeout?: false | number | undefined;
   readonly query_timeout?: number | undefined;
   readonly lock_timeout?: number | undefined;
@@ -131,6 +145,52 @@ const parsers: NonNullable<PoolConfig["types"]> = {
 /** Statements worth preparing: one SELECT or write, not DDL, cursors or transaction control. */
 const PREPARABLE = /^(?:SELECT|INSERT|UPDATE|DELETE|WITH)\b/;
 const PREPARED_LIMIT = 500;
+/**
+ * How many given-up names the pool lists for the connections that have not
+ * closed them yet. A connection further behind than the list is long
+ * compares the names it has prepared with the ones in use instead.
+ */
+const RETIRED_WINDOW = 1024;
+
+/**
+ * The part of a node-postgres client that closes a prepared statement: its
+ * connection writes the protocol's Close message, and `parsedStatements` is
+ * where node-postgres keeps the names the server has parsed. Neither is
+ * documented, so both are looked for (see `wireOf`).
+ */
+type Wire = {
+  readonly close: (message: { type: "S"; name: string }) => void;
+  readonly parsedStatements: Record<string, unknown>;
+};
+
+/** What the adapter knows about one connection's prepared statements. */
+type Session = {
+  readonly wire: Wire | undefined;
+  /** How many of the pool's given-up names this connection has dealt with. */
+  retired: number;
+};
+
+const wireOf = (client: object): Wire | undefined => {
+  const wire = (client as { connection?: Partial<Wire> | null }).connection;
+
+  return typeof wire?.close === "function" &&
+    typeof wire.parsedStatements === "object" &&
+    wire.parsedStatements !== null
+    ? (wire as Wire)
+    : undefined;
+};
+
+/**
+ * Whether a text sent without values can be a named statement. Without
+ * values node-postgres uses the simple protocol, which also takes several
+ * commands in one text, where a prepared statement takes one; and a text
+ * that reads a parameter it was given no value for is refused there by the
+ * statement's own error, not by a protocol error on the bind. A text is
+ * surely neither when it holds no `;` and no `$1`, wherever they stand (a
+ * quoted one only keeps its statement unnamed).
+ */
+const nameableWithoutValues = (sql: string): boolean =>
+  !sql.includes(";") && !/\$\d/.test(sql);
 
 /**
  * A parameter node-postgres sends as JSON text: an object that is not bytes,
@@ -166,6 +226,16 @@ const withJsonText = (values: unknown[]): unknown[] =>
 const brokenConnection = (error: unknown): boolean =>
   isConnectionError(error) || unanswered(error);
 
+/**
+ * A PostgreSQL connection pool on node-postgres, for Node.js and Bun; the
+ * application installs the `pg` package. Takes a URL or the pool's options.
+ * Pass it to `createDatabase()`; `db.$close()` closes it.
+ *
+ * @example
+ * import { postgres } from "symmetria/pg";
+ * const driver = postgres({ url: process.env.DATABASE_URL!, max: 10 });
+ * const db = createDatabase({ schema: appSchema, driver });
+ */
 export const postgres = (
   connection: string | PostgresOptions,
 ): PostgresDriver => {
@@ -197,24 +267,170 @@ export const postgres = (
   let cancellation: Pool | undefined;
 
   // One name per statement text, shared by the pool's connections; each
-  // connection prepares a name the first time it runs it. Texts beyond the
-  // limit (IN lists and literal LIMITs of every length) stay unnamed, so a
-  // connection never holds more than that many prepared statements.
-  const statementNames = new Map<string, string>();
+  // connection prepares a name the first time it runs it. At most
+  // PREPARED_LIMIT texts have a name at a time, so a connection holds no
+  // more prepared statements than that. When they are all taken, a text
+  // new to the pool is sent unnamed and remembered (`candidates`); when it
+  // comes again it takes the name of a text that has not run since the
+  // texts were last gone through (`used`), oldest first. So one-off texts
+  // (IN lists and literal LIMITs of every length, OFFSET pages) cost what
+  // an unnamed statement costs, and a statement that runs again and again
+  // is prepared from its second run, whatever came before it.
+  const statementNames = new Map<string, { name: string; used: boolean }>();
+  const candidates = new Set<string>();
   let statementOrdinal = 0;
+  // The names given up, oldest first, for each connection to close where it
+  // prepared them; `retiredBefore` counts those no longer listed.
+  const retired: string[] = [];
+  let retiredBefore = 0;
+  // Whether every client so far can close a statement (see `Wire`). A pool
+  // of clients that cannot gives no name up: texts beyond the limit are
+  // sent unnamed there, as they were before names were given up at all.
+  let closes = true;
+  const sessions = new WeakMap<object, Session>();
+
+  const retire = (name: string) => {
+    retired.push(name);
+
+    if (retired.length > 2 * RETIRED_WINDOW) {
+      retired.splice(0, RETIRED_WINDOW);
+      retiredBefore += RETIRED_WINDOW;
+    }
+  };
+
+  /** Gives up the name of the oldest text that has not run since it was last passed over. */
+  const makeRoom = () => {
+    // A Map lists its entries oldest first, and one set again while it is
+    // gone through comes up last: a text that ran is kept for another round.
+    for (const [sql, entry] of statementNames) {
+      statementNames.delete(sql);
+
+      if (!entry.used) {
+        retire(entry.name);
+
+        return;
+      }
+
+      entry.used = false;
+      statementNames.set(sql, entry);
+    }
+  };
+
+  /** Whether a text that found every name taken has been sent before; remembers it if not. */
+  const seenBefore = (sql: string): boolean => {
+    if (candidates.delete(sql)) {
+      return true;
+    }
+
+    if (candidates.size >= PREPARED_LIMIT) {
+      // A Set lists its values oldest first.
+      for (const oldest of candidates) {
+        candidates.delete(oldest);
+        break;
+      }
+    }
+
+    candidates.add(sql);
+
+    return false;
+  };
+
   const statementName = (sql: string): string | undefined => {
     if (!prepare || !PREPARABLE.test(sql)) {
       return undefined;
     }
 
-    let name = statementNames.get(sql);
+    const known = statementNames.get(sql);
 
-    if (!name && statementNames.size < PREPARED_LIMIT) {
-      name = `symmetria_${statementOrdinal++}`;
-      statementNames.set(sql, name);
+    if (known) {
+      known.used = true;
+
+      return known.name;
     }
 
+    if (statementNames.size >= PREPARED_LIMIT) {
+      if (!closes || !seenBefore(sql)) {
+        return undefined;
+      }
+
+      makeRoom();
+    }
+
+    const name = `symmetria_${statementOrdinal++}`;
+
+    statementNames.set(sql, { name, used: false });
+
     return name;
+  };
+
+  const sessionOf = (client: object): Session => {
+    let session = sessions.get(client);
+
+    if (!session) {
+      const wire = wireOf(client);
+
+      closes &&= wire !== undefined;
+      // A new connection has prepared nothing: the names given up so far
+      // are not its concern.
+      session = { wire, retired: retiredBefore + retired.length };
+      sessions.set(client, session);
+    }
+
+    return session;
+  };
+
+  /**
+   * Closes on one connection the statements whose names the pool has given
+   * up since the connection last did so. The protocol's Close message is
+   * written ahead of the statement about to be sent and is answered with
+   * it: no round trip of its own, and unlike `DEALLOCATE` it is taken
+   * inside a failed transaction too. A connection's statements are sent
+   * one at a time (the pool gives a connection to one statement, and
+   * `serial.ts` orders those of a transaction or session), so none that
+   * uses a name is still held back by node-postgres when the name is closed.
+   */
+  const closeRetired = (session: Session) => {
+    const total = retiredBefore + retired.length;
+
+    if (session.retired === total) {
+      return;
+    }
+
+    const { wire } = session;
+
+    if (wire) {
+      const { parsedStatements } = wire;
+      const close = (name: string) => {
+        if (name in parsedStatements) {
+          wire.close({ type: "S", name });
+          delete parsedStatements[name];
+        }
+      };
+
+      if (session.retired >= retiredBefore) {
+        for (
+          let index = session.retired - retiredBefore;
+          index < retired.length;
+          index += 1
+        ) {
+          close(retired[index]!);
+        }
+      } else {
+        const current = new Set<string>();
+
+        for (const entry of statementNames.values()) {
+          current.add(entry.name);
+        }
+
+        for (const name of Object.keys(parsedStatements)) {
+          if (name.startsWith("symmetria_") && !current.has(name)) {
+            close(name);
+          }
+        }
+      }
+    }
+
+    session.retired = total;
   };
   // A column a statement reads changed its type since the connection
   // prepared it. node-postgres would keep sending the stale name on that
@@ -236,8 +452,10 @@ export const postgres = (
       return false;
     }
 
-    if (statementNames.get(sql) === name) {
+    if (statementNames.get(sql)?.name === name) {
       statementNames.delete(sql);
+      // The other connections that prepared the old name close it too.
+      retire(name);
     }
 
     return true;
@@ -292,6 +510,9 @@ export const postgres = (
       }
     };
 
+    // Only a pool that prepares statements keeps track of them.
+    const session = prepare ? sessionOf(client) : undefined;
+
     /** Sends a statement, named or not; see `unsynced`. */
     const send = (
       statement: string | { name: string; text: string; values: unknown[] },
@@ -313,10 +534,12 @@ export const postgres = (
         }
 
         const values = postgresParameters(query.parameters, true);
-        // Without values node-postgres uses the simple protocol, which also
-        // takes several commands in one text; a prepared statement takes one.
+        // A statement without values is named too when it is surely one
+        // command; any other goes by the simple protocol as before.
         const name =
-          values.length && !unsynced ? statementName(query.sql) : undefined;
+          !unsynced && (values.length || nameableWithoutValues(query.sql))
+            ? statementName(query.sql)
+            : undefined;
 
         if (!name) {
           const answer = await send(query.sql, values);
@@ -328,6 +551,10 @@ export const postgres = (
 
         const bound = withJsonText(values);
 
+        if (session) {
+          closeRetired(session);
+        }
+
         try {
           return result(await send({ name, text: query.sql, values: bound }));
         } catch (error) {
@@ -337,7 +564,8 @@ export const postgres = (
 
           // Inside a transaction the error has aborted it: the server
           // refuses this too (25P02), the error stands, and the old statement
-          // is freed with the connection.
+          // is closed ahead of the connection's next named statement (see
+          // `closeRetired`), or with the connection.
           const aborted = await send(`DEALLOCATE "${name}"`).then(
             () => false,
             (refusal: unknown) => sqlState(refusal) === "25P02",

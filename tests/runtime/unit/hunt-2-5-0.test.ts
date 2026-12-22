@@ -124,7 +124,7 @@ test("a row lock names the tables it can reach when a path adds a LEFT JOIN", ()
         { forShare: { skipLocked: true } },
       )
       .toSQL().sql,
-  ).toEndWith('FOR SHARE OF "posts", "__symmetria_path_0" SKIP LOCKED');
+  ).toEndWith('FOR SHARE OF "posts", "author" SKIP LOCKED');
   // Without an outer join, and with tables named by the caller, nothing changes.
   expect(
     database
@@ -152,7 +152,7 @@ test("under $scope() a required path keeps the row whose target the scope hides"
   expect(
     tenant.comments((comment) => ({ author: comment.author.name })).toSQL().sql,
   ).toContain(
-    'LEFT JOIN "users" AS "__symmetria_path_0" ON ("comments"."author_id" = "__symmetria_path_0"."id" AND "__symmetria_path_0"."tenant_id" = $1)',
+    'LEFT JOIN "users" AS "author" ON ("comments"."author_id" = "author"."id" AND "author"."tenant_id" = $1)',
   );
   // every(): a comment whose author is hidden fails the condition instead of
   // leaving the count.
@@ -163,7 +163,7 @@ test("under $scope() a required path keeps the row whose target the scope hides"
           post.comments.every((comment) => comment.author.name.is("Ada")),
       })
       .toSQL().sql,
-  ).toContain('LEFT JOIN "users" AS "__symmetria_path_1_0"');
+  ).toContain('LEFT JOIN "users" AS "author"');
   // The smart join() follows the same rule; an unscoped target stays INNER.
   expect(
     tenant
@@ -190,7 +190,7 @@ test("a scope bounds a write without choosing its rows", () => {
     'update() on "users" has no where()',
   );
   expect(tenant.users.delete().all().toSQL().sql).toBe(
-    'DELETE FROM "users" AS "users"\nWHERE "users"."tenant_id" = $1',
+    'DELETE FROM "users"\nWHERE "users"."tenant_id" = $1',
   );
   // A key or a filter chooses rows, as before.
   expect(tenant.users.byId(3).delete().toSQL().sql).toContain(

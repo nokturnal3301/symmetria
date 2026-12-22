@@ -78,7 +78,7 @@ describe.skipIf(!databaseUrl)("slot relations on PostgreSQL", () => {
       expect.arrayContaining([
         "posts_tags",
         "posts_tags_pkey",
-        "posts_tags_tags_id_idx",
+        "posts_tags_tags_id_posts_id_idx",
         "posts_author_id_idx",
         "posts_editor_id_idx",
         "comments_parent_id_idx",

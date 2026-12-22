@@ -16,7 +16,12 @@ import { execFile } from "node:child_process";
 import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { SchemaSnapshot } from "symmetria";
-import { diffSchemas, type MigrationDiffOptions } from "./diff";
+import {
+  diffSchemas,
+  renameMaps,
+  type MigrationDiffOptions,
+  type RenameHints,
+} from "./diff";
 import {
   canonicalJSON,
   checksum,
@@ -30,6 +35,7 @@ import {
 } from "./snapshot";
 import { formatMigrationSQL, splitMigrationSQL } from "./sql";
 import { lintMigration } from "./lint";
+import { withoutReviewedNotes } from "./sql-lint";
 import {
   fileIdentity,
   generationLockName,
@@ -162,6 +168,18 @@ export const checksumMatches = (
   ) === recorded;
 
 const sqlChecksum = (up: string): string => checksum(lineFeeds(up));
+
+/**
+ * Whether up.sql differs from what generate wrote (the checksum recorded in
+ * the manifest) in more than `-- symmetria: reviewed:` notes. A note is a
+ * comment written into a generated migration on purpose, and it changes no
+ * SQL: squash and discard do not take it for SQL that would be lost. This
+ * is about files only; the checksum of an applied migration covers every
+ * character, notes included.
+ */
+const editedAfterGeneration = (generated: string, up: string): boolean =>
+  generated !== sqlChecksum(up) &&
+  generated !== sqlChecksum(withoutReviewedNotes(up));
 
 const parseMetadata = (directory: string, name: string, text: string) => {
   try {
@@ -697,7 +715,7 @@ export const squashMigrations = async (
         manifest.generated === undefined
           ? // Journals from before the recorded checksum: only empty migrations are known to be hand-written.
             empty && splitMigrationSQL(migration.up).length > 0
-          : manifest.generated !== sqlChecksum(migration.up);
+          : editedAfterGeneration(manifest.generated, migration.up);
 
       return edited
         ? [
@@ -778,6 +796,149 @@ export const embeddingRecordNote = (columns: readonly string[]): string =>
     `records the embedding model and source columns of ${columns.join(", ")} in the snapshot, so that a later change of them is noticed and clears the stored embeddings; it changes nothing in the database`,
   );
 
+/**
+ * What to pass when a table or column that a diff drops was in fact renamed:
+ * the `--rename` flags and the `--diff` file for every dropped table an added
+ * one has the columns of, and every dropped column an added one of the same
+ * table has the type and nullability of. With several such for one drop the
+ * first is written out and the others are named. Without any, the format of
+ * both. Empty when the diff drops no table or column.
+ */
+export const renameHint = (
+  before: MigrationSnapshot,
+  after: MigrationSnapshot,
+  given: RenameHints = {},
+): string => {
+  const renames = renameMaps(given);
+  const shape = (table: MigrationSnapshot["tables"][number]) =>
+    canonicalJSON(
+      table.columns.map((column) => [
+        column.name,
+        column.sqlType,
+        column.notNull,
+      ]),
+    );
+  const tableTargets = new Set(renames.tables.values());
+  const flags: string[] = [];
+  const tables: [string, string][] = [];
+  const columns: [string, string, string][] = [];
+  let dropped = false;
+
+  for (const table of before.tables) {
+    if (
+      renames.tables.has(table.name) ||
+      after.tables.some((next) => next.name === table.name)
+    ) {
+      continue;
+    }
+
+    dropped = true;
+
+    const candidates = after.tables.filter(
+      (next) =>
+        !tableTargets.has(next.name) &&
+        !before.tables.some((previous) => previous.name === next.name) &&
+        shape(next) === shape(table),
+    );
+
+    if (candidates.length) {
+      tables.push([table.name, candidates[0]!.name]);
+      flags.push(
+        `--rename ${table.name}=${candidates[0]!.name}${
+          candidates.length > 1
+            ? `   (or =${candidates
+                .slice(1)
+                .map((candidate) => candidate.name)
+                .join(", =")})`
+            : ""
+        }`,
+      );
+    }
+  }
+
+  for (const table of before.tables) {
+    const next = after.tables.find(
+      (candidate) =>
+        candidate.name === (renames.tables.get(table.name) ?? table.name),
+    );
+
+    if (!next) {
+      continue;
+    }
+
+    const hints = renames.columns.get(next.name);
+    const columnTargets = new Set(hints?.values() ?? []);
+
+    for (const column of table.columns) {
+      if (
+        hints?.has(column.name) ||
+        next.columns.some((candidate) => candidate.name === column.name) ||
+        // A generated column holds nothing of its own.
+        column.generated !== undefined
+      ) {
+        continue;
+      }
+
+      dropped = true;
+
+      const candidates = next.columns.filter(
+        (candidate) =>
+          !columnTargets.has(candidate.name) &&
+          !table.columns.some((previous) => previous.name === candidate.name) &&
+          candidate.sqlType === column.sqlType &&
+          candidate.notNull === column.notNull,
+      );
+
+      if (candidates.length) {
+        columns.push([next.name, column.name, candidates[0]!.name]);
+        flags.push(
+          `--rename ${next.name}.${column.name}=${candidates[0]!.name}${
+            candidates.length > 1
+              ? `   (or =${candidates
+                  .slice(1)
+                  .map((candidate) => candidate.name)
+                  .join(", =")})`
+              : ""
+          }`,
+        );
+      }
+    }
+  }
+
+  if (!dropped) {
+    return "";
+  }
+
+  if (!flags.length) {
+    return 'If a table or column was renamed, say so and its data is kept: --rename <table>.<old>=<new> for a column (the table by its new name), --rename <old>=<new> for a table, or a --diff file such as {"renames": {"tables": {"old": "new"}, "columns": {"table": {"old": "new"}}}}';
+  }
+
+  // Own properties whatever the names are: a column may be called `__proto__`.
+  const byTable = new Map<string, [string, string][]>();
+
+  for (const [table, from, to] of columns) {
+    byTable.set(table, [...(byTable.get(table) ?? []), [from, to]]);
+  }
+
+  const file = JSON.stringify({
+    renames: {
+      ...(tables.length ? { tables: Object.fromEntries(tables) } : {}),
+      ...(byTable.size
+        ? {
+            columns: Object.fromEntries(
+              [...byTable].map(([table, entries]) => [
+                table,
+                Object.fromEntries(entries),
+              ]),
+            ),
+          }
+        : {}),
+    },
+  });
+
+  return `If this is a rename, say so and the data is kept:\n${flags.map((flag) => `  ${commentText(flag)}`).join("\n")}\nor the same in a --diff file:\n  ${file}`;
+};
+
 /** SQL files are editable before application; applied checksums include both directions. */
 export const generateMigration = async (
   options: GenerateMigrationOptions,
@@ -821,13 +982,15 @@ export const generateMigration = async (
         );
 
     if (destructive.length) {
+      const hint = renameHint(before, after, options.renames);
+
       throw new Error(
         `symmetria: destructive migration requires explicit rename hints or allowDestructive (--allow-destructive):\n${destructive
           .map(
             (finding) =>
               `  - ${finding.table}${finding.column ? `.${finding.column}` : ""}: ${finding.message}`,
           )
-          .join("\n")}`,
+          .join("\n")}${hint ? `\n${hint}` : ""}`,
       );
     }
 
@@ -1066,7 +1229,7 @@ export const discardMigration = async (
     if (
       !options.allowEdited &&
       latest.manifest.generated !== undefined &&
-      latest.manifest.generated !== sqlChecksum(latest.up)
+      editedAfterGeneration(latest.manifest.generated, latest.up)
     ) {
       throw new Error(
         `symmetria: ${latest.id}/up.sql was edited after it was generated; discard would lose the edits, so it needs --force (allowEdited)`,

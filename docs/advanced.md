@@ -166,8 +166,9 @@ DATABASE_URL=postgres://user:password@localhost/testdb \
 
 The isolated `jobs` schema contains a unique event key, typed JSON payload,
 state, attempt count and lease token/deadline. Indexes support the ready-job and
-expired-lease filters. PostgreSQL's clock supplies availability and lease
-comparisons, avoiding clock skew between worker machines.
+expired-lease filters. PostgreSQL's clock,
+[`now()`](reference.md#current-time-and-intervals), supplies availability and
+lease comparisons, avoiding clock skew between worker machines.
 
 ### Claim transaction
 
@@ -187,10 +188,10 @@ const candidates = await transaction.jobs(
   }),
   {
     where: (job) => [
-      job.availableAt.atMost(now),
+      job.availableAt.atMost(now()),
       or(
         job.state.is.queued,
-        and(job.state.is.running, job.leaseUntil.atMost(now)),
+        and(job.state.is.running, job.leaseUntil.atMost(now())),
       ),
     ],
     orderBy: (job) => [job.availableAt.ascending, job.id.ascending],

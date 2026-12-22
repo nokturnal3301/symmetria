@@ -306,6 +306,26 @@ export const readDomains = (options: CatalogOptions) =>
     ORDER BY format_type(type.oid, NULL) COLLATE "C"`,
   );
 
+/** A `COMMENT ON TABLE` (no column) or `COMMENT ON COLUMN` of a table of the schema. */
+export type CommentRow = { table_name: string; column_name: string | null };
+
+/** Which tables and columns carry a comment; the schema has no place for the text. */
+export const readComments = (options: CatalogOptions) =>
+  query<CommentRow>(
+    options,
+    `SELECT relation.relname AS table_name, attribute.attname AS column_name
+    FROM pg_description description
+    JOIN pg_class relation ON relation.oid = description.objoid
+    JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+    LEFT JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
+      AND attribute.attnum = description.objsubid AND description.objsubid > 0
+      AND NOT attribute.attisdropped
+    WHERE ${filter} AND description.classoid = 'pg_class'::regclass
+      AND relation.relkind IN ('r', 'p')
+      AND (description.objsubid = 0 OR attribute.attnum IS NOT NULL)
+    ORDER BY relation.relname COLLATE "C", description.objsubid`,
+  );
+
 export type PullCatalog = Awaited<ReturnType<typeof readCatalog>> & {
   schemaName: string;
   /** Tables of the schema left out through `ignoreTables`. */
@@ -319,6 +339,8 @@ export type PullCatalog = Awaited<ReturnType<typeof readCatalog>> & {
   otherSchemas: OtherSchemaRow[];
   /** Domain types and their base types; absent in catalogs built by hand. */
   domains?: DomainRow[];
+  /** Tables and columns with a COMMENT ON; absent in catalogs built by hand. */
+  comments?: CommentRow[];
 };
 
 /**
@@ -343,6 +365,7 @@ export const readPullCatalog = async (
   const sequences = await readSequences(options);
   const otherSchemas = await readOtherSchemas(options);
   const domains = await readDomains(options);
+  const comments = await readComments(options);
   const ignoreTables = new Set(options.ignoreTables ?? []);
 
   const kept = <Row extends { table_name?: string | null; name?: string }>(
@@ -387,5 +410,6 @@ export const readPullCatalog = async (
     sequences,
     otherSchemas,
     domains,
+    comments: kept(comments),
   };
 };

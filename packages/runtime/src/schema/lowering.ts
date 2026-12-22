@@ -33,9 +33,14 @@ import {
   type RuntimeCodec,
   type SchemaCodecs,
 } from "../query/codecs";
-import { quoteIdentifier } from "../query/compile";
-import { applyIndexes, index, type IndexDefinition } from "./indexes";
+import {
+  applyIndexes,
+  index,
+  lookupIndexed,
+  type IndexDefinition,
+} from "./indexes";
 import { applyChecks } from "./checks";
+import { objectForScalar } from "../query/expressions/idioms";
 import { LINK, createLink, isLink } from "./links";
 import type { SchemaDefinitions } from "./graph";
 
@@ -552,6 +557,15 @@ const checkedDefault = (
     );
   }
 
+  // So does a column of any other scalar type: `int.default({})`.
+  if (typeof value === "object" && value !== null) {
+    const refused = objectForScalar(value, column.sqlType, own, "the column");
+
+    if (refused) {
+      throw new Error(refused.message.replace(/^symmetria: /, ""));
+    }
+  }
+
   // A Date in a list of dates is its day in UTC on every machine, as a date
   // column's own default is; a write would take the day of this machine. A
   // customType() with a codec of its own, also over a `base`, gets the value
@@ -655,8 +669,12 @@ export const applyDeclarations = (
 };
 
 /**
- * Junctions are traversed from both sides: unless a declared index already
- * leads with it, the second key column (not covered by the PK) gets its own index.
+ * Junctions are traversed from both sides. The primary key serves reads from
+ * the first key; the second key gets an index on itself and the first (see
+ * applyIndexes), unless lookups by it already have an index by the rule every
+ * reference follows (lookupIndexed): it is unique, or a declared btree index
+ * over every row leads with it. A partial index, an expression, another
+ * method or a named operator class does not stand for it.
  */
 export const indexJunctionSecondKeys = (
   snapshot: SchemaSnapshot,
@@ -669,14 +687,7 @@ export const indexJunctionSecondKeys = (
       continue;
     }
 
-    const leading = quoteIdentifier(column.sqlName);
-
-    if (
-      !table.indexes?.some(
-        ({ keys: [first] }) =>
-          first === leading || first?.startsWith(`${leading} `),
-      )
-    ) {
+    if (!lookupIndexed(table, column)) {
       applyIndexes(
         snapshot,
         codecs,

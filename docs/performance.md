@@ -54,6 +54,13 @@ For the top five groups it asks PostgreSQL for an estimated plan of the slowest
 retained call. The report shows query IDs, times and possible indexes; it omits
 parameter values.
 
+A read of a whole table with relation aggregates (`tasks.count()`,
+`tasks.sum.points`) groups the related table once, which reads every related row
+the role can see. If row-level security policies hide most of the parent rows
+from that role, declare the schema with
+[`rowSecurity: true`](reference.md#tables-without-row-level-security): the
+aggregates are then computed for the rows the read returns.
+
 The small example may produce no suggestions. For a comparison with repeated
 queries, run the [live profiler demo](../examples/README.md#live-profiler-demo).
 Compare the single nested read with the six calls used to fetch users and their
@@ -111,3 +118,52 @@ verifies the same 60 posts came back and drops the schema.
 ```sh
 DATABASE_URL=postgres://user:password@localhost/testdb bun examples/advanced/index-advice.ts
 ```
+
+## What the library itself costs
+
+The steps above look for time PostgreSQL spends. Symmetria's own share is small
+and worth knowing when a request runs many short queries or a process starts
+often.
+
+| Work                                | Bun     | Node.js |
+| ----------------------------------- | ------- | ------- |
+| Import `symmetria` in a new process | 10.5 ms | 16.4 ms |
+| A transaction with one lookup       | 5.3 µs  | 8.4 µs  |
+| A transaction with three statements | 18.5 µs | 32.5 µs |
+| `$scope()` followed by one list     | 10.6 µs | 17.1 µs |
+| `$batch()` of two reads             | 15.6 µs | 17.8 µs |
+
+A microsecond (µs) is a thousandth of a millisecond: a transaction with one
+lookup costs the library about five thousandths of a millisecond on top of what
+PostgreSQL and the network take.
+
+**How these were measured.** The times count the library alone: the driver was
+replaced by one that answers at once, so no database or network time is in them.
+Each figure in the table is the middle value of 13 rounds of 3,000 operations on
+an Apple M3 Pro, and the import time the middle value of 21 fresh processes
+importing the built package.
+
+Compared with 4.2.2, measured the same way:
+
+- **Import.** 14.7 ms became 10.5 ms under Bun and 24.3 ms became 16.4 ms under
+  Node.js. `node:http` is loaded when the profiler's server starts and
+  `node:crypto` when a hash is first needed, not when the package is imported.
+- **Transactions, scopes and batches.** A `$transaction()`, a `$scope()` and a
+  `$batch()` each hand their callback a database of its own. Building it took
+  most of the library's time in a short transaction: 17.9 µs for a transaction
+  with one lookup under Bun, now 5.3 µs. Each of the four rows above costs the
+  library between half and three quarters less than before.
+- **Timestamps.** Reading one `timestamptz` or `timestamp` value took 267
+  billionths of a second under Bun and now takes 69. A nested result with many
+  timestamps decodes in about a third of the time (68.8 µs became 24.5 µs in the
+  test).
+- **Lookups.** `db.users.byId(id).first()` builds its statement once per table,
+  as `find()` and `get()` do: under Bun 3.65 µs became 1.73 µs.
+
+**Prepared statements on node-postgres.** With
+`postgres({ url, prepare: true })` the `pg` adapter names its statements, so
+PostgreSQL parses each text once per connection. A statement without values,
+such as a list without filters or an unfiltered `count()`, is now named as well.
+The option stays off by default because a connection pooler in transaction mode
+must support named statements; see
+[prepared statements on pg](reference.md#prepared-statements-on-pg).

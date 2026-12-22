@@ -22,6 +22,8 @@ import {
   type Infer,
   type InferInsert,
   type InferShape,
+  type InferSource,
+  type InferOptions,
   type Decimal,
 } from "../../../packages/runtime/src";
 import { vector } from "../../../packages/runtime/src/entries/vector";
@@ -384,6 +386,33 @@ const model = schema({
     ],
   });
   type Listed = Expect<AreEqual<InferShape<typeof listed>, { id: number }>>;
+  // InferSource names what a query callback receives, InferOptions the
+  // options of a query, so helpers need no Parameters<...> of the table.
+  type Account = InferSource<typeof ledger.accounts>;
+  type AccountOptions = InferOptions<typeof ledger.accounts>;
+  type SameSource = Expect<
+    AreEqual<Account, Parameters<Parameters<typeof ledger.accounts>[0]>[0]>
+  >;
+  const isRich = (account: Account) => account.balance.above(1000n);
+  const summary = (account: Account) => ({
+    owner: account.owner,
+    rich: account.balance,
+  });
+  const firstPage: AccountOptions = {
+    where: (account) => isRich(account),
+    orderBy: { id: "desc" },
+    limit: 20,
+  };
+  const paged = ledger.accounts((account) => summary(account), firstPage);
+  type Paged = Expect<
+    AreEqual<Awaited<typeof paged>, { owner: string; rich: bigint }[]>
+  >;
+  // @ts-expect-error not an option
+  const mistyped: AccountOptions = { limt: 20 };
+  // @ts-expect-error not a column of the table
+  const unknownColumn: AccountOptions = { where: { ownr: "ada" } };
+  void mistyped;
+  void unknownColumn;
   const streamed = listed.stream({ size: 10 });
   type Streamed = Expect<
     AreEqual<typeof streamed, AsyncIterable<{ id: number }>>

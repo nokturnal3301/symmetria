@@ -1,19 +1,27 @@
 import { expect, test } from "bun:test";
 import {
   junction,
+  link,
   schema,
   table,
+  one,
+  maybe,
+  many,
+  self,
   index,
+  operatorClass,
   int,
   text,
   uuid,
   bool,
+  bigint,
   jsonb,
   customType,
   timestamptz,
   sql,
   createIndexesSQL,
   type QueryColumn,
+  type TableSnapshot,
 } from "../../../packages/runtime/src";
 import { diffSchemas, emptySnapshot } from "../../../packages/kit/src";
 
@@ -312,4 +320,452 @@ test("standalone tables also retain their local indexes and codecs", () => {
   expect(createIndexesSQL(schema({ users, posts }).$snapshot())[0]?.sql).toBe(
     'CREATE INDEX "posts_by_author_idx" ON "posts" USING btree ("author_id") WHERE "author_id" = E\'HELLO\'',
   );
+});
+
+/** `name (keys)` of every index of a table, in snapshot order. */
+const indexesOf = (
+  model: { $snapshot: () => { tables: readonly TableSnapshot[] } },
+  table: string,
+): string[] =>
+  (
+    model.$snapshot().tables.find((entry) => entry.name === table)!.indexes ??
+    []
+  ).map(
+    (entry) =>
+      `${entry.sqlName} ${entry.method === "btree" ? "" : `${entry.method} `}(${entry.keys.join(", ")})${entry.where === undefined ? "" : ` WHERE ${entry.where}`}`,
+  );
+
+test("a reference gets no index of its own when a declared index leads with its column", () => {
+  const users = table({ id: int.auto, email: text.unique, posts: many });
+  const columns = {
+    id: int.auto,
+    author: one(users.posts),
+    title: text,
+    published: bool.default(false),
+    views: bigint.default(0n),
+  };
+
+  // Without a declared index the reference is indexed by itself, as before.
+  expect(indexesOf(schema({ users, posts: table(columns) }), "posts")).toEqual([
+    'posts_author_id_idx ("author_id")',
+  ]);
+  // The README example: the declared index serves every lookup by author.
+  expect(
+    indexesOf(
+      schema({
+        users,
+        posts: table(columns).indexes(({ authorId, published, id }) => ({
+          latest: index(authorId, published, id.descending),
+        })),
+      }),
+      "posts",
+    ),
+  ).toEqual(['posts_latest_idx ("author_id", "published", "id" DESC)']);
+
+  // Either direction of the leading key, INCLUDE and UNIQUE serve them too.
+  for (const declared of [
+    (posts: any) => index(posts.authorId.descending, posts.id),
+    (posts: any) => index(posts.authorId.ascending.nullsFirst),
+    (posts: any) => index(posts.authorId).include(posts.title),
+    (posts: any) => index(posts.authorId, posts.title).unique,
+    (posts: any) => index(posts.authorId).with({ fillfactor: 80 }),
+  ]) {
+    expect(
+      indexesOf(
+        schema({
+          users,
+          posts: table(columns).indexes((posts) => ({ own: declared(posts) })),
+        }),
+        "posts",
+      ).map((entry) => entry.split(" ")[0]),
+    ).toEqual(["posts_own_idx"]);
+  }
+
+  // An index of the schema options counts as one declared on the table.
+  expect(
+    indexesOf(
+      schema(
+        { users, posts: table(columns) },
+        {
+          indexes: ({ posts }) => ({
+            posts_by_author: index(posts.authorId, posts.views),
+          }),
+        },
+      ),
+      "posts",
+    ),
+  ).toEqual(['posts_by_author ("author_id", "views")']);
+});
+
+test("an index that does not serve every lookup by the reference leaves its own index in place", () => {
+  const users = table({ id: uuid.v7, posts: many });
+  const columns = {
+    id: int.auto,
+    author: one(users.posts),
+    title: text,
+    deleted: bool.default(false),
+  };
+  const kept = (declared: (posts: any) => any) =>
+    indexesOf(
+      schema({
+        users,
+        posts: table(columns).indexes((posts) => ({ own: declared(posts) })),
+      }),
+      "posts",
+    );
+  const own = 'posts_author_id_idx ("author_id")';
+
+  // Partial: it holds only some rows.
+  expect(
+    kept((posts) =>
+      index(posts.authorId, posts.title).where(posts.deleted.is(false)),
+    ),
+  ).toEqual([
+    own,
+    'posts_own_idx ("author_id", "title") WHERE "deleted" = FALSE',
+  ]);
+  // An expression over the column, a cast or a collation among them.
+  expect(
+    kept((posts) => index(sql<string>`(${posts.authorId}::text)`, posts.title)),
+  ).toEqual([own, 'posts_own_idx ((("author_id"::text)), "title")']);
+  expect(
+    kept((posts) => index(sql<string>`${posts.title} COLLATE "C"`)),
+  ).toEqual([own, 'posts_own_idx (("title" COLLATE "C"))']);
+  // A named operator class, even the type's default one.
+  expect(
+    kept((posts) => index(operatorClass(posts.authorId, "uuid_ops"))),
+  ).toEqual([own, 'posts_own_idx ("author_id")']);
+  // Another method.
+  expect(kept((posts) => index(posts.authorId).using("hash"))).toEqual([
+    own,
+    'posts_own_idx hash ("author_id")',
+  ]);
+  // The column further down the key list.
+  expect(kept((posts) => index(posts.title, posts.authorId))).toEqual([
+    own,
+    'posts_own_idx ("title", "author_id")',
+  ]);
+});
+
+test("a declared index on the reference alone is kept, also under the automatic name", () => {
+  const users = table({ id: int.auto, posts: many });
+  const columns = { id: int.auto, author: one(users.posts), title: text };
+  const both = schema({
+    users,
+    posts: table(columns).indexes(({ authorId, title }) => ({
+      // The way to keep the one-column index next to a wider one.
+      authorId: index(authorId),
+      byTitle: index(authorId, title),
+    })),
+  });
+
+  expect(indexesOf(both, "posts")).toEqual([
+    'posts_author_id_idx ("author_id")',
+    'posts_by_title_idx ("author_id", "title")',
+  ]);
+  // Declared alone it takes the place, and the name, of the automatic one.
+  expect(
+    indexesOf(
+      schema({
+        users,
+        posts: table(columns).indexes(({ authorId }) => ({
+          authorId: index(authorId),
+        })),
+      }),
+      "posts",
+    ),
+  ).toEqual(['posts_author_id_idx ("author_id")']);
+  // .noIndex with a declared index is what it was.
+  expect(
+    indexesOf(
+      schema({
+        users,
+        posts: table({
+          ...columns,
+          author: one(users.posts).noIndex,
+        }).indexes(({ authorId }) => ({ authorId: index(authorId) })),
+      }),
+      "posts",
+    ),
+  ).toEqual(['posts_author_id_idx ("author_id")']);
+  // A name is still taken once: an index that does not replace the automatic
+  // one cannot have its name, and two declared indexes cannot share one.
+  expect(() =>
+    schema({
+      users,
+      posts: table(columns).indexes(({ title }) => ({
+        authorId: index(title),
+      })),
+    }),
+  ).toThrow('symmetria: duplicate SQL index name "posts_author_id_idx"');
+  expect(() =>
+    schema({
+      users,
+      posts: table(columns).indexes(({ authorId, title }) => ({
+        authorId: index(authorId, title),
+        author_id: index(authorId),
+      })),
+    }),
+  ).toThrow('symmetria: duplicate SQL index name "posts_author_id_idx"');
+  expect(() =>
+    schema(
+      { users, posts: table(columns) },
+      {
+        indexes: ({ users }) => ({ posts_author_id_idx: index(users.id) }),
+      },
+    ),
+  ).toThrow('symmetria: duplicate SQL index name "posts_author_id_idx"');
+});
+
+test("primary keys, unique references, self references and column indexes follow the same rule", () => {
+  const orgs = table({ id: int.auto, items: many, settings: one });
+  const model = schema({
+    orgs,
+    // A composite primary key that starts with the reference serves its lookups.
+    items: table({
+      org: one(orgs.items),
+      sku: text,
+      label: text.index,
+    }).primaryKey((items) => [items.orgId, items.sku]),
+    // One that only contains it does not.
+    stock: ({ orgs }) =>
+      table({ sku: text, org: orgs.index, amount: int }).primaryKey((stock) => [
+        stock.sku,
+        stock.orgId,
+      ]),
+    // A unique reference has its constraint's index, as before.
+    settings: table({ id: int.auto, org: one(orgs.settings).unique }),
+    // A self reference is a reference like any other.
+    nodes: table({
+      id: int.auto,
+      parent: maybe(self.children),
+      children: many,
+      title: text,
+    }).indexes(({ parentId, title }) => ({ tree: index(parentId, title) })),
+    // A column declared with .index keeps the index it asks for.
+    notes: table({ id: int.auto, topic: text.index, body: text }).indexes(
+      ({ topic, body }) => ({ byTopic: index(topic, body) }),
+    ),
+  });
+
+  expect(indexesOf(model, "items")).toEqual(['items_label_idx ("label")']);
+  expect(indexesOf(model, "stock")).toEqual(['stock_org_id_idx ("org_id")']);
+  expect(indexesOf(model, "settings")).toEqual([]);
+  expect(indexesOf(model, "nodes")).toEqual([
+    'nodes_tree_idx ("parent_id", "title")',
+  ]);
+  expect(indexesOf(model, "notes")).toEqual([
+    'notes_topic_idx ("topic")',
+    'notes_by_topic_idx ("topic", "body")',
+  ]);
+});
+
+test("the rule reads SQL names: preserve casing, named tables and named columns", () => {
+  const preserved = schema(
+    {
+      users: table({ id: int.auto }).named("app_users"),
+      posts: ({ users }) =>
+        table({
+          id: int.auto,
+          author: one(users),
+          editor: one(users.column("EditedBy").inverse("edited")),
+          reviewer: one(users.inverse("reviewed")),
+          createdAt: timestamptz.now,
+        })
+          .named("Posts")
+          .indexes(({ authorId, editorId, createdAt }) => ({
+            byAuthor: index(authorId, createdAt.descending),
+            byEditor: index(editorId),
+          })),
+    },
+    { casing: "preserve" },
+  );
+
+  expect(indexesOf(preserved, "posts")).toEqual([
+    'Posts_reviewerId_idx ("reviewerId")',
+    'Posts_byAuthor_idx ("authorId", "createdAt" DESC)',
+    'Posts_byEditor_idx ("EditedBy")',
+  ]);
+});
+
+test("a junction's second key is indexed together with the first", () => {
+  const labels = table({ id: int.auto, name: text, tasks: many });
+  const tasks = table({ id: int.auto, labels: many(labels.tasks) });
+  const orgs = table({ id: int.auto, members: many });
+  const people = table({
+    id: int.auto,
+    orgs: many,
+    followers: many,
+    following: many,
+  });
+  const model = schema({
+    labels,
+    tasks,
+    orgs,
+    people,
+    // Extra columns stay out of the index.
+    memberships: link(orgs.members, people.orgs, {
+      joinedAt: timestamptz.now,
+    }),
+    // Both keys point at one table.
+    follows: link(people.followers, people.following),
+  });
+
+  expect(indexesOf(model, "tasksLabels")).toEqual([
+    'tasks_labels_labels_id_tasks_id_idx ("labels_id", "tasks_id")',
+  ]);
+  expect(indexesOf(model, "memberships")).toEqual([
+    'memberships_members_id_orgs_id_idx ("members_id", "orgs_id")',
+  ]);
+  expect(indexesOf(model, "follows")).toEqual([
+    'follows_followers_id_following_id_idx ("followers_id", "following_id")',
+  ]);
+  expect(
+    model
+      .$createIndexes()
+      .toSQL()
+      .map((query) => query.sql),
+  ).toContain(
+    'CREATE INDEX "tasks_labels_labels_id_tasks_id_idx" ON "tasks_labels" USING btree ("labels_id", "tasks_id")',
+  );
+
+  // A junction that many() declares has no table to hang .indexes() on: the
+  // one-column index of an earlier release is kept through the schema's
+  // own indexes, under its name.
+  expect(
+    indexesOf(
+      schema(
+        { labels, tasks },
+        {
+          indexes: ({ tasksLabels }) => ({
+            tasks_labels_labels_id_idx: index(tasksLabels.labelsId),
+          }),
+        },
+      ),
+      "tasksLabels",
+    ),
+  ).toEqual(['tasks_labels_labels_id_idx ("labels_id")']);
+
+  const declared = (
+    indexes: (link: any) => Record<string, ReturnType<typeof index>>,
+    casing?: "preserve",
+  ) =>
+    indexesOf(
+      schema(
+        {
+          posts: { id: int.auto },
+          tags: { id: int.auto },
+          postTags: ({ posts, tags }) =>
+            junction({
+              post: posts,
+              tag: tags.column("Tag"),
+              addedAt: timestamptz.now,
+            })
+              .named("PostTags")
+              .indexes(indexes),
+        },
+        casing ? { casing } : {},
+      ),
+      "postTags",
+    );
+
+  // Named after both SQL column names, under either casing.
+  expect(declared(() => ({}))).toEqual([
+    'PostTags_Tag_post_id_idx ("Tag", "post_id")',
+  ]);
+  expect(declared(() => ({}), "preserve")).toEqual([
+    'PostTags_Tag_postId_idx ("Tag", "postId")',
+  ]);
+  // A declared index that leads with the second key stands for it, as
+  // before: the one-column index an earlier release created can be kept so.
+  expect(declared((link) => ({ tagId: index(link.tagId) }))).toEqual([
+    'PostTags_tag_id_idx ("Tag")',
+  ]);
+  // An index on another column changes nothing.
+  expect(declared((link) => ({ recent: index(link.addedAt) }))).toEqual([
+    'PostTags_recent_idx ("added_at")',
+    'PostTags_Tag_post_id_idx ("Tag", "post_id")',
+  ]);
+});
+
+test("only an index that serves every lookup by a junction's second key stands for its own index", () => {
+  const indexes = (
+    declared: (link: any) => any,
+    second: (tags: any) => any = (tags) => tags,
+  ) =>
+    indexesOf(
+      schema({
+        posts: { id: int.auto },
+        tags: { id: int.auto },
+        postTags: ({ posts, tags }) =>
+          junction({
+            post: posts,
+            tag: second(tags),
+            addedAt: timestamptz.now,
+          }).indexes((link) => ({ own: declared(link) })),
+      }),
+      "postTags",
+    );
+  const reverse = 'post_tags_tag_id_post_id_idx ("tag_id", "post_id")';
+
+  // The rule every reference follows: a btree over every row that leads
+  // with the column itself, in either direction, unique or not.
+  expect(indexes((link) => index(link.tagId.descending))).toEqual([
+    'post_tags_own_idx ("tag_id" DESC)',
+  ]);
+  expect(indexes((link) => index(link.tagId, link.addedAt).unique)).toEqual([
+    'post_tags_own_idx ("tag_id", "added_at")',
+  ]);
+  // A partial index, an expression, another method and a named operator
+  // class do not serve every lookup, so the junction keeps its own index.
+  expect(
+    indexes((link) => index(link.tagId).where(link.postId.above(5))),
+  ).toEqual(['post_tags_own_idx ("tag_id") WHERE "post_id" > 5', reverse]);
+  expect(indexes((link) => index(sql<number>`(${link.tagId} + 1)`))).toEqual([
+    'post_tags_own_idx ((("tag_id" + 1)))',
+    reverse,
+  ]);
+  expect(indexes((link) => index(link.tagId).using("hash"))).toEqual([
+    'post_tags_own_idx hash ("tag_id")',
+    reverse,
+  ]);
+  expect(
+    indexes((link) => index(operatorClass(link.tagId, "int4_ops"))),
+  ).toEqual(['post_tags_own_idx ("tag_id")', reverse]);
+  // A unique second key has its constraint's index, like a unique reference.
+  expect(
+    indexes(
+      (link) => index(link.addedAt),
+      (tags) => tags.unique,
+    ),
+  ).toEqual(['post_tags_own_idx ("added_at")']);
+  // And with .index on the second key the answer is the same.
+  expect(
+    indexes(
+      (link) => index(link.tagId).using("hash"),
+      (tags) => tags.index,
+    ),
+  ).toEqual([reverse, 'post_tags_own_idx hash ("tag_id")']);
+  expect(
+    indexes(
+      (link) => index(link.tagId, link.addedAt),
+      (tags) => tags.index,
+    ),
+  ).toEqual(['post_tags_own_idx ("tag_id", "added_at")']);
+});
+
+test("derived names of junction indexes over 63 bytes end in a hash", () => {
+  const long = "a".repeat(28);
+  const model = schema({
+    left: { id: int.auto },
+    right: { id: int.auto },
+    [long]: ({ left, right }: any) =>
+      junction({ [`${long}Left`]: left, [`${long}Right`]: right }),
+  } as never) as { $snapshot: () => any };
+  const [only] = model.$snapshot().tables.find((entry: any) => entry.junction)
+    .indexes as { sqlName: string; keys: string[] }[];
+
+  expect(Buffer.byteLength(only!.sqlName)).toBeLessThanOrEqual(63);
+  expect(only!.sqlName).toMatch(/^a{28}_a{21}_[0-9a-f]{12}$/);
+  expect(only!.keys).toHaveLength(2);
 });

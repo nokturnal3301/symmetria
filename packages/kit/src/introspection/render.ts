@@ -613,6 +613,47 @@ const tableSource = (
   ];
 };
 
+/** The export a pulled module lists its unmanaged objects under; `init` wires it into the config. */
+export const UNMANAGED_EXPORT = "unmanaged";
+
+/**
+ * The module's list of what the database keeps and the schema cannot
+ * declare, for the config's `unmanaged`. Plain data: the module needs no
+ * import for it.
+ */
+const unmanagedSource = (
+  unmanaged: PulledSchema["unmanaged"],
+  schemaExport: string,
+): string => {
+  // A schema exported under the list's own name keeps it; the list moves.
+  const name =
+    schemaExport === UNMANAGED_EXPORT
+      ? `${UNMANAGED_EXPORT}Objects`
+      : UNMANAGED_EXPORT;
+  const entries = unmanaged.map(
+    (entry) =>
+      `  { ${Object.entries(entry)
+        .map(
+          ([key, value]) =>
+            `${key}: ${typeof value === "string" ? quoteString(value) : String(value)}`,
+        )
+        .join(", ")} },`,
+  );
+
+  return [
+    "/**",
+    " * What the database holds on these tables that the schema cannot declare.",
+    ` * Pass the list to the migration config, \`defineMigrationConfig({ schema: ${schemaExport}, unmanaged${name === UNMANAGED_EXPORT ? "" : `: ${name}`} })\`,`,
+    " * and drift, adopt and repair leave these objects as the database has them.",
+    " * Migrations do not create them: a database built from the migrations lacks",
+    " * them unless a migration with custom SQL (generate --empty) adds them.",
+    " */",
+    `export const ${name} = [`,
+    ...entries,
+    "];",
+  ].join("\n");
+};
+
 const importLine = (names: readonly string[], module: string): string => {
   const single = `import { ${names.join(", ")} } from ${quoteString(module)};`;
 
@@ -712,6 +753,9 @@ export const renderSchema = (
     optionLines.length
       ? `export const ${exportName} = schema(\n  {\n${tables.map((line) => (line ? `  ${line}` : line)).join("\n")}\n  },\n  {\n${optionLines.join("\n")}\n  },\n);`
       : `export const ${exportName} = schema({\n${tables.join("\n")}\n});`,
+    ...(model.unmanaged.length
+      ? [unmanagedSource(model.unmanaged, exportName)]
+      : []),
   ];
 
   return `${sections.join("\n\n")}\n`;

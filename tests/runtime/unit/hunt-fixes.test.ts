@@ -330,7 +330,7 @@ test("an IVFFlat index reads on past its lists, and its rows are sorted again", 
     [
       'SELECT "id"',
       `FROM (SELECT "places"."id" AS "id", ("places"."at" <-> (SELECT $2::text::vector)) AS "__symmetria_order_0", "places"."id" AS "__symmetria_order_1"`,
-      'FROM "places" AS "places"',
+      'FROM "places"',
       sql.split("\n")[3],
       'ORDER BY ("places"."at" <-> (SELECT $2::text::vector)) ASC, "places"."id" ASC',
       'LIMIT 5) AS "__symmetria_nearest"',

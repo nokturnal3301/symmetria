@@ -1,7 +1,10 @@
-import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
-/** Small, portable HTTP listener for the opt-in profiler. */
+/**
+ * Small, portable HTTP listener for the opt-in profiler. `node:http` takes
+ * several milliseconds to load and only this endpoint needs it, so it is
+ * loaded when the endpoint starts, not when the library is imported.
+ */
 export const serveProfiler = async (options: {
   hostname: string;
   port: number;
@@ -12,6 +15,7 @@ export const serveProfiler = async (options: {
     ? `[${options.hostname}]`
     : options.hostname;
 
+  const { createServer } = await import("node:http");
   const server = createServer(async (incoming, outgoing) => {
     try {
       const headers = new Headers();

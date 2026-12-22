@@ -17,6 +17,7 @@ import {
 import {
   TABLE_SOURCE,
   numberedAlias,
+  sourceName,
   type JoinDescription,
   type SelectPlan,
   type TableBinding,
@@ -31,6 +32,14 @@ import {
   validatePredicate,
 } from "./scope";
 import { columnsOnly } from "./suggest";
+import {
+  pauseCollecting,
+  resumeCollecting,
+  startCollecting,
+  stopCollecting,
+  unusedConditions,
+  type BuiltConditions,
+} from "../expressions/core";
 import {
   CONDITION,
   conditionRelations,
@@ -96,7 +105,7 @@ export const columnNode = (
 
   if (!column) {
     throw new Error(
-      `symmetria: unknown join column "${binding.alias}.${name}"`,
+      `symmetria: unknown join column "${sourceName(binding)}.${name}"`,
     );
   }
 
@@ -127,7 +136,11 @@ const firstMatch = (
     );
   }
 
-  const candidate = registry.bindingFor(target.table.name, target.alias);
+  const candidate = registry.bindingFor(
+    target.table.name,
+    target.alias,
+    target.readable,
+  );
   const key = (column: ColumnSnapshot) =>
     freeze({
       outputName: column.name,
@@ -190,7 +203,11 @@ const firstMatchOwner = (
     );
   }
 
-  const candidate = registry.bindingFor(owner.table.name, owner.alias);
+  const candidate = registry.bindingFor(
+    owner.table.name,
+    owner.alias,
+    owner.readable,
+  );
   const compared = (
     column: ColumnSnapshot,
     operator: "<" | "=",
@@ -270,6 +287,8 @@ export const joinRelation = (
   relationName: string,
   alias: string,
   outerAliases: readonly string[] = [],
+  /** What a statement calls the target when `alias` is a reserved name. */
+  readable?: string,
 ): SelectPlan => {
   if (
     state.joins.some((join) => join.binding.alias === alias) ||
@@ -290,11 +309,11 @@ export const joinRelation = (
 
   if (!relation) {
     throw new Error(
-      `symmetria: unknown relation "${source.alias}.${relationName}"`,
+      `symmetria: unknown relation "${sourceName(source)}.${relationName}"`,
     );
   }
 
-  const target = registry.bindingFor(relation.target, alias);
+  const target = registry.bindingFor(relation.target, alias, readable);
   const joins = [...state.joins];
 
   const equals = (left: ValueNode, right: ValueNode): PredicateDescription =>
@@ -364,11 +383,21 @@ export const joinRelation = (
           scope[binding.alias]!,
           "relations() predicates",
         );
-      const declared = declaredConditions(
-        conditionRelations.get(declaring.table) ?? [],
-        strict(declaring),
-        declaring.table.name,
-      );
+      // The declaration runs wherever the relation is first read, which
+      // may be inside a filter callback: what it builds is its own.
+      const collecting = pauseCollecting();
+      let declared: ReturnType<typeof declaredConditions>;
+
+      try {
+        declared = declaredConditions(
+          conditionRelations.get(declaring.table) ?? [],
+          strict(declaring),
+          declaring.table.name,
+        );
+      } finally {
+        resumeCollecting(collecting);
+      }
+
       const entry = declared[name];
 
       if (!entry) {
@@ -377,9 +406,25 @@ export const joinRelation = (
         );
       }
 
-      const condition = readPredicate(
-        entry[CONDITION].predicate(strict(other)),
-      );
+      const outer = startCollecting();
+      let built: BuiltConditions;
+      let result: Predicate;
+
+      try {
+        result = entry[CONDITION].predicate(strict(other));
+      } finally {
+        built = stopCollecting(outer);
+      }
+
+      const callback = `relation "${declaring.table.name}.${name}"`;
+
+      if (!result) {
+        unusedConditions(built, callback, result, entry[CONDITION].predicate);
+      }
+
+      const condition = readPredicate(result);
+
+      unusedConditions(built, callback, result, entry[CONDITION].predicate);
 
       try {
         validatePredicate(condition, {
@@ -449,9 +494,11 @@ export const joinRelation = (
       junctionNumber += 1;
     }
 
+    // A statement calls the junction by its table's own name where it can.
     const junction = registry.bindingFor(
       relation.junction,
       `__symmetria_junction_${junctionNumber}`,
+      registry.tablesByName.get(relation.junction)?.sqlName,
     );
     const sourceForeignKey = columnNode(junction, relation.sourceForeignKey);
     const targetForeignKey = columnNode(junction, relation.targetForeignKey);
@@ -528,6 +575,8 @@ export const joinFilteredPath = (
   context: QueryContext,
   query: SelectPlan,
   alias: string,
+  /** What a statement calls the path; none when the caller chose `alias`. */
+  readable?: string,
 ): SelectPlan => {
   const state = context.plan;
   if (
@@ -537,7 +586,7 @@ export const joinFilteredPath = (
     throw new Error(`symmetria: duplicate query alias "${alias}"`);
   }
 
-  const binding = freeze({ ...query.root, alias });
+  const binding = freeze({ ...query.root, alias, readable });
   const on = pathPredicates(
     query.joins.length ? query.predicates.slice(0, 1) : query.predicates,
     query.root,
@@ -853,12 +902,28 @@ export const localJoin = (
         kind,
         input,
         condition
-          ? (scope) =>
-              predicate({
-                kind: "group",
-                operator: "AND",
-                predicates: readShapePredicates(condition(scope[alias]!)),
-              })
+          ? (scope) => {
+              const outer = startCollecting();
+              let built: BuiltConditions;
+              let result: ShapePredicate;
+
+              try {
+                result = condition(scope[alias]!);
+              } finally {
+                built = stopCollecting(outer);
+              }
+
+              const predicates = readShapePredicates(result);
+
+              unusedConditions(
+                built,
+                "the ON callback of a join",
+                result,
+                condition,
+              );
+
+              return predicate({ kind: "group", operator: "AND", predicates });
+            }
           : undefined,
         context,
         freeze({ ...source, alias }),

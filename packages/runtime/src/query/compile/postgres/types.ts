@@ -16,10 +16,15 @@ export type JsonObjectEntry = {
   readonly key: string;
   readonly value: string;
 };
-/** Nested rows that the plain `json_agg("__symmetria_row")` would not read right. */
+/**
+ * Nested rows that the plain `json_agg("__symmetria_row")` would not read
+ * right, or that are read under another alias (`"row"`).
+ */
 export type JsonRowsShape = {
-  /** The rows' quoted alias, named like none of their fields. */
+  /** The rows' quoted alias; a reserved one is named like none of their fields. */
   readonly alias: string;
+  /** The rows as one value, where the alias alone is not written: `"row".*`. */
+  readonly whole?: string;
   /** Each row built from these fields, when a key's column has another name. */
   readonly fields?: readonly JsonObjectEntry[];
 };
@@ -68,6 +73,8 @@ export type PostgresRenderer = {
     jsonOutput: boolean,
     shape?: JsonRowsShape,
   ) => string;
+  /** One key of a JSON path, as the text the path's `ARRAY[…]` holds. */
+  readonly pathKey: (key: string, context: RenderContext) => string;
   readonly jsonPath: (
     value: string,
     path: readonly (string | number)[],

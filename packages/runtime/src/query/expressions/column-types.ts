@@ -155,6 +155,25 @@ export type TypedOperand<Operand> = Operand extends {
       ? unknown
       : "an operand needs a number, bigint or numeric column"
     : unknown;
+/**
+ * Marks a `date` column or expression, such as `today()`: a calendar date,
+ * read as text (its value type is `string`), which an interval moves.
+ */
+export type DateTraits = { readonly date: true };
+/**
+ * What moves a date or a timestamp: PostgreSQL interval text (`"7 days"`,
+ * `"1 month"`, `"1 day 02:00:00"`), or an interval column, expression or
+ * prepared parameter.
+ */
+export type IntervalOperand = string | SelectedColumn<string | null>;
+/** Whether an interval moves a value: a timestamp (read as a Date) or a date expression. */
+export type Movable<Stored, Traits> = [NonNullable<Stored>] extends [never]
+  ? false
+  : [NonNullable<Stored>] extends [Date]
+    ? true
+    : Traits extends DateTraits
+      ? true
+      : false;
 export type Arithmetic<
   Stored,
   Traits,
@@ -168,7 +187,70 @@ export type Arithmetic<
     ? <const Operand extends ArithmeticOperand>(
         value: Operand & TypedOperand<Operand>,
       ) => ArithmeticColumn<Stored, Traits, Operand, OutputName, Name>
-    : (requires: `${Name}() needs a number, bigint or numeric column`) => never;
+    : Name extends "plus" | "minus"
+      ? Movable<Stored, Traits> extends true
+        ? <const Interval extends IntervalOperand>(
+            interval: Interval,
+          ) => QueryColumn<
+            Stored | NullWhen<OperandOf<Interval>>,
+            OutputName,
+            Traits
+          >
+        : (
+            requires: `${Name}() needs a number, bigint or numeric column`,
+          ) => never
+      : (
+          requires: `${Name}() needs a number, bigint or numeric column`,
+        ) => never;
+
+/**
+ * Whether a stored value is text, which the String methods work on: a string
+ * that is not a set of labels (an enum), a decimal or a tsvector. A uuid, a
+ * date, an interval and an inet are typed `string` like text, so the types
+ * cannot tell them apart; they are refused when the query is built.
+ */
+export type IsText<Stored> =
+  IsAny<Stored> extends false
+    ? [NonNullable<Stored>] extends [never]
+      ? false
+      : [NonNullable<Stored>] extends [string]
+        ? [NonNullable<Stored>] extends [TsVector]
+          ? false
+          : IsDecimalText<NonNullable<Stored>> extends true
+            ? false
+            : {} extends { [Label in NonNullable<Stored> & string]: 1 }
+              ? true
+              : false
+        : false
+    : true;
+/**
+ * Whether a type is `any`, written with the type on the checked side: two
+ * uses of it then compare as one type inside a generic function.
+ */
+type IsAny<Value> = (Value extends never ? true : false) extends false
+  ? false
+  : true;
+/**
+ * What a String method takes where JavaScript takes a string: a string, or a
+ * text column, expression or prepared parameter.
+ */
+export type TextOperand = string | SelectedColumn<string | null>;
+/** `{ ignoreCase: true }` matches letters in either case (ILIKE). */
+export type TextMatchOptions = { readonly ignoreCase?: boolean };
+/** `startsWith()`, `endsWith()` and `includes()` of a text column or expression. */
+export type TextMatch<Stored, Name extends string> =
+  IsText<Stored> extends true
+    ? (text: TextOperand, options?: TextMatchOptions) => Predicate
+    : (requires: `${Name}() needs a text column or expression`) => never;
+/**
+ * A String method that returns the text changed: NULL text stays NULL. It
+ * takes no argument to hold the reason it is refused, so the reason is the
+ * `this` a call of it would need.
+ */
+export type TextChange<Stored, OutputName extends string, Name extends string> =
+  IsText<Stored> extends true
+    ? () => QueryColumn<string | NullWhen<Stored>, OutputName>
+    : (this: `${Name}() needs a text column or expression`) => never;
 
 /** How the query text is parsed: PostgreSQL's web search syntax, plain words, a phrase, or raw tsquery syntax. */
 export type SearchMode = "websearch" | "plain" | "phrase" | "raw";
@@ -454,7 +536,34 @@ export type QueryColumn<
   readonly [COLUMN_TRAITS]: Traits;
 } & ColumnMethods<Value, OutputName, Traits, StoredValue<Value, Traits>>;
 
+declare const BOOLEAN_VALUE: unique symbol;
+/**
+ * A boolean column or expression, which is a condition by itself: `where:
+ * archived` holds where it is true, as `archived.is(true)` does. The mark is
+ * computed from the value rather than read off it, so a `sql` template
+ * without a type does not take `boolean` from the place it stands in: only
+ * `sql<boolean>` is a condition for the compiler.
+ */
+export interface BooleanColumn {
+  readonly [BOOLEAN_VALUE]: true;
+}
+/** Whether a value is boolean (and nothing else, NULL aside). */
+export type IsBoolean<Value> = [NonNullable<Value>] extends [never]
+  ? false
+  : [NonNullable<Value>] extends [boolean]
+    ? true
+    : false;
+
 export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
+  /** In the types only: whether the column is a condition by itself. */
+  readonly [BOOLEAN_VALUE]: IsBoolean<Stored>;
+  /**
+   * A value inside a JSON column, by its keys and array positions, checked
+   * against the column's type; compare or select it like a column.
+   *
+   * @example
+   * db.posts({ where: ({ meta }) => meta.path("theme").is("dark") });
+   */
   readonly path: NonNullable<Stored> extends Vector
     ? never
     : <const Path extends readonly [string | number, ...(string | number)[]]>(
@@ -469,6 +578,13 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
     ? never
     : NonNullable<Stored> extends object
       ? {
+          /**
+           * The JSON with one key set and the others kept; assign it in `update()`.
+           * An array as the first argument is a path: `set(["a", "b"], value)`.
+           *
+           * @example
+           * db.posts.byId(1).update(({ meta }) => ({ meta: meta.set("theme", "dark") }));
+           */
           <const Key extends JsonKey<Stored> & keyof NonNullable<Stored>>(
             key: Key,
             value: JsonSetValue<NonNullable<Stored>[Key]>,
@@ -484,6 +600,12 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
           ): QueryColumn<Value, OutputName, Traits>;
         }
       : never;
+  /**
+   * `column @> value` of an array or a JSON value; text has `includes()`.
+   *
+   * @example
+   * db.posts({ where: ({ meta }) => meta.contains({ theme: "dark" }) });
+   */
   readonly contains: NonNullable<Stored> extends Vector
     ? never
     : NonNullable<Stored> extends object
@@ -493,14 +615,33 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
             | SelectedColumn<Stored>
             | SelectedColumn<Value>,
         ) => Predicate
-      : never;
-  /** `$1 = ANY(column)` for array columns. */
+      : IsText<Stored> extends true
+        ? // An untyped value (`any`) keeps the contains() above.
+          IsAny<Stored> extends false
+          ? (
+              requires: "contains() compares arrays and JSON: to find text inside text write includes()",
+            ) => never
+          : never
+        : never;
+  /**
+   * `$1 = ANY(column)` for array columns.
+   *
+   * @example
+   * const { files } = schema({ files: table({ id: int.auto, labels: text.array }) });
+   * files({ where: ({ labels }) => labels.has("sql") });
+   */
   readonly has: NonNullable<Stored> extends Vector
     ? never
     : NonNullable<Stored> extends readonly (infer Element)[]
       ? (value: Literal<Element> | SelectedColumn<Element | null>) => Predicate
       : never;
-  /** `column && $1`: the arrays share at least one element. */
+  /**
+   * `column && $1`: the arrays share at least one element.
+   *
+   * @example
+   * const { files } = schema({ files: table({ id: int.auto, labels: text.array }) });
+   * files({ where: ({ labels }) => labels.overlaps(["bun", "deno"]) });
+   */
   readonly overlaps: NonNullable<Stored> extends Vector
     ? never
     : NonNullable<Stored> extends readonly unknown[]
@@ -511,7 +652,13 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
             | SelectedColumn<Value>,
         ) => Predicate
       : never;
-  /** `cardinality(column)` of an array column. */
+  /**
+   * `cardinality(column)` of an array column.
+   *
+   * @example
+   * const { files } = schema({ files: table({ id: int.auto, labels: text.array }) });
+   * files({ where: ({ labels }) => labels.length().above(2) });
+   */
   readonly length: NonNullable<Stored> extends Vector
     ? never
     : NonNullable<Stored> extends readonly unknown[]
@@ -522,17 +669,34 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
       : never;
   /** `column <-> query`: Euclidean (L2) distance; pgvector. */
   readonly l2Distance: Distance<Value, "l2Distance">;
-  /** `column <=> query`: cosine distance (0 = same direction, 2 = opposite); pgvector. */
+  /**
+   * `column <=> query`: cosine distance (0 = same direction, 2 = opposite); pgvector.
+   *
+   * @example
+   * import { vector } from "symmetria/vector";
+   * const { notes } = schema({ notes: table({ id: int.auto, embedding: vector(3) }) });
+   * notes({ orderBy: ({ embedding }) => embedding.cosineDistance([0, 1, 0]).ascending, limit: 5 });
+   */
   readonly cosineDistance: Distance<Value, "cosineDistance">;
   /** `column <#> query`: PostgreSQL's NEGATIVE inner product, so smaller is more similar; pgvector. */
   readonly innerProduct: Distance<Value, "innerProduct">;
   /** `column <+> query`: taxicab (L1) distance; pgvector 0.7+. */
   readonly l1Distance: Distance<Value, "l1Distance">;
-  /** Full-text match: `to_tsvector(language, column) @@ websearch_to_tsquery(language, query)`; a tsvector is matched directly. */
+  /**
+   * Full-text match: `to_tsvector(language, column) @@ websearch_to_tsquery(language, query)`; a tsvector is matched directly.
+   *
+   * @example
+   * db.posts({ where: ({ title }) => title.search("typed sql") });
+   */
   readonly search: NonNullable<Stored> extends string
     ? (query: SearchQuery, options?: SearchOptions) => Predicate
     : never;
-  /** `ts_rank(...)` (or `ts_rank_cd`) for ordering full-text matches; NULL text or query ranks NULL. */
+  /**
+   * `ts_rank(...)` (or `ts_rank_cd`) for ordering full-text matches; NULL text or query ranks NULL.
+   *
+   * @example
+   * db.posts({ orderBy: ({ title }) => title.searchRank("typed sql").descending, limit: 10 });
+   */
   readonly searchRank: NonNullable<Stored> extends string
     ? <const Query extends SearchQuery>(
         query: Query,
@@ -543,7 +707,12 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
         FloatTraits
       >
     : never;
-  /** `ts_headline(...)`: the text with matches highlighted; text columns only. */
+  /**
+   * `ts_headline(...)`: the text with matches highlighted; text columns only.
+   *
+   * @example
+   * db.posts(({ title }) => ({ hit: title.searchHeadline("sql") }));
+   */
   readonly searchHeadline: NonNullable<Stored> extends string
     ? NonNullable<Stored> extends TsVector
       ? never
@@ -555,11 +724,27 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
           "searchHeadline"
         >
     : never;
-  /** `is(value)` compiles to `=`, `is(null)` to `IS NULL`; enum members are also properties. */
+  /**
+   * Equal to the value (`=`); `is(null)` is `IS NULL`. An enum's members are
+   * also properties: `state.is.published`. Not `=== value`, not `eq()`.
+   *
+   * @example
+   * db.posts({ where: ({ editorId }) => editorId.is(null) }); // => "editor_id" IS NULL
+   */
   readonly is: Equality<Stored, Value>;
-  /** `isNot(value)` compiles to `<>`, `isNot(null)` to `IS NOT NULL`. */
+  /**
+   * Not equal to the value (`<>`); `isNot(null)` is `IS NOT NULL`.
+   *
+   * @example
+   * db.posts({ where: ({ state }) => state.isNot("draft") }); // => "state" <> $1
+   */
   readonly isNot: Equality<Stored, Value>;
-  /** Exhaustive enum mapping to a SQL CASE; a NULL input produces NULL. */
+  /**
+   * Exhaustive enum mapping to a SQL CASE; a NULL input produces NULL.
+   *
+   * @example
+   * db.posts(({ state }) => ({ label: state.match({ draft: "Draft", published: "Live" }) }));
+   */
   readonly match: NonNullable<Stored> extends string
     ? string extends NonNullable<Stored>
       ? never
@@ -573,50 +758,214 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
           MatchTraits<Branches[keyof Branches]>
         >
     : never;
+  /**
+   * The column or expression under another output name, where a list of
+   * columns is taken. In an object projection the key is the name.
+   *
+   * @example
+   * db.users.insert({ email: "ada@x.io", name: "Ada" }).returning((row) => [row.id.as("key")]);
+   */
   readonly as: <const AliasName extends string>(
     name: AliasName,
   ) => QueryColumn<Value, AliasName, Traits>;
+  /**
+   * Greater than the value (`>`). A comparison is a method: not
+   * `{ gt: 10 }`, not `gt(views, 10)`, not `views > 10`.
+   *
+   * @example
+   * db.posts({ where: ({ views }) => views.above(10) }); // => "views" > $1
+   */
   readonly above: (value: Comparable<Stored, Value>) => Predicate;
+  /**
+   * Greater than or equal to the value (`>=`). Not `{ gte: 10 }`.
+   *
+   * @example
+   * db.posts({ where: ({ views }) => views.atLeast(10) }); // => "views" >= $1
+   */
   readonly atLeast: (value: Comparable<Stored, Value>) => Predicate;
+  /**
+   * Less than the value (`<`). Not `{ lt: 10 }`, not `views < 10`.
+   *
+   * @example
+   * db.posts({ where: ({ views }) => views.below(10) }); // => "views" < $1
+   */
   readonly below: (value: Comparable<Stored, Value>) => Predicate;
+  /**
+   * Less than or equal to the value (`<=`). Not `{ lte: 10 }`.
+   *
+   * @example
+   * db.posts({ where: ({ views }) => views.atMost(10) }); // => "views" <= $1
+   */
   readonly atMost: (value: Comparable<Stored, Value>) => Predicate;
+  /**
+   * Differs from the value, with NULL counted as a value
+   * (`IS DISTINCT FROM`); `isNot()` never matches a NULL.
+   *
+   * @example
+   * db.posts({ where: ({ editorId }) => editorId.isDistinctFrom(7) }); // => IS DISTINCT FROM $1
+   */
   readonly isDistinctFrom: (
     value: Comparable<Stored, Value> | null,
   ) => Predicate;
-  /** A subquery may select a nullable column; its NULLs never match. */
+  /**
+   * Equal to one of the values (`IN`), or to a row of a query that selects
+   * one column; that query's NULLs never match. Not `{ in: [...] }`.
+   *
+   * @example
+   * db.posts({ where: ({ state }) => state.in(["draft", "published"]) }); // => "state" IN ($1, $2)
+   */
   readonly in: (
     values:
       | readonly Comparable<Stored, Value>[]
       | ScalarQuery<Stored | null>
       | ScalarQuery<Value | null>,
   ) => Predicate;
-  /** As in SQL, `NOT IN` a subquery that returns a NULL matches no row. */
+  /**
+   * Equal to none of the values (`NOT IN`). As in SQL, a query that returns
+   * a NULL matches no row; a `null` in a list is refused.
+   *
+   * @example
+   * db.posts({ where: ({ id }) => id.notIn([1, 2]) }); // => "id" NOT IN ($1, $2)
+   */
   readonly notIn: (
     values:
       | readonly Comparable<Stored, Value>[]
       | ScalarQuery<Stored | null>
       | ScalarQuery<Value | null>,
   ) => Predicate;
+  /**
+   * From `lower` to `upper`, both included (`BETWEEN`).
+   *
+   * @example
+   * db.posts({ where: ({ views }) => views.between(10, 100) }); // => "views" BETWEEN $1 AND $2
+   */
   readonly between: (
     lower: Comparable<Stored, Value>,
     upper: Comparable<Stored, Value>,
   ) => Predicate;
+  /**
+   * `LIKE` with a pattern of your own (`%` any text, `_` one character),
+   * case-sensitive. For literal text use `startsWith()`, `endsWith()` or
+   * `includes()`, which escape both.
+   *
+   * @example
+   * db.posts({ where: ({ title }) => title.like("Re:%") }); // => "title" LIKE $1
+   */
   readonly like: NonNullable<Stored> extends string
     ? (pattern: string | SelectedColumn<string | null>) => Predicate
     : (requires: "like() needs a text column") => never;
+  /**
+   * `ILIKE`: `like()` that matches letters in either case.
+   *
+   * @example
+   * db.posts({ where: ({ title }) => title.ilike("%sql%") }); // => "title" ILIKE $1
+   */
   readonly ilike: NonNullable<Stored> extends string
     ? (pattern: string | SelectedColumn<string | null>) => Predicate
     : (requires: "ilike() needs a text column") => never;
-  /** `a + b`. A decimal operand makes a decimal, then a float, then a bigint. */
+  /**
+   * The text begins with the argument, read literally (`%` and `_` are
+   * ordinary characters): `title.startsWith("re:")`. Case-sensitive like its
+   * JavaScript namesake; `{ ignoreCase: true }` matches either case.
+   *
+   * @example
+   * db.posts({ where: ({ title }) => title.startsWith("re:") }); // => "title" LIKE $1
+   */
+  readonly startsWith: TextMatch<Stored, "startsWith">;
+  /**
+   * The text ends with the argument, read literally.
+   *
+   * @example
+   * db.posts({ where: ({ title }) => title.endsWith("?") }); // => "title" LIKE $1
+   */
+  readonly endsWith: TextMatch<Stored, "endsWith">;
+  /**
+   * The text holds the argument somewhere, read literally.
+   *
+   * @example
+   * db.posts({ where: ({ title }) => title.includes("sql", { ignoreCase: true }) }); // => "title" ILIKE $1
+   */
+  readonly includes: TextMatch<Stored, "includes">;
+  /**
+   * `lower(text)`, in the database's collation.
+   *
+   * @example
+   * db.users({ where: ({ email }) => email.toLowerCase().is("ada@x.io") }); // => lower("users"."email") = $1
+   */
+  readonly toLowerCase: TextChange<Stored, OutputName, "toLowerCase">;
+  /** `upper(text)`, in the database's collation. */
+  readonly toUpperCase: TextChange<Stored, OutputName, "toUpperCase">;
+  /** `btrim(text)`: without the spaces at both ends (spaces only, not tabs or line breaks). */
+  readonly trim: TextChange<Stored, OutputName, "trim">;
+  /** `ltrim(text)`: without the spaces at the start. */
+  readonly trimStart: TextChange<Stored, OutputName, "trimStart">;
+  /** `rtrim(text)`: without the spaces at the end. */
+  readonly trimEnd: TextChange<Stored, OutputName, "trimEnd">;
+  /**
+   * `text || part || …`: NULL when the text or any part is NULL, as SQL
+   * concatenates; `coalesce(part, "")` keeps the rest.
+   *
+   * @example
+   * db.users(({ name, email }) => ({ label: name.concat(" <", email, ">") }));
+   */
+  readonly concat: IsText<Stored> extends true
+    ? <const Parts extends readonly TextOperand[]>(
+        ...parts: Parts
+      ) => QueryColumn<
+        string | NullWhen<Stored> | NullWhen<OperandOf<Parts[number]>>,
+        OutputName
+      >
+    : (requires: "concat() needs a text column or expression") => never;
+  /**
+   * `replace(text, from, to)`: every occurrence of `from`, both read literally.
+   *
+   * @example
+   * db.posts(({ title }) => ({ slug: title.replaceAll(" ", "-") }));
+   */
+  readonly replaceAll: IsText<Stored> extends true
+    ? <const From extends TextOperand, const To extends TextOperand>(
+        from: From,
+        to: To,
+      ) => QueryColumn<
+        | string
+        | NullWhen<Stored>
+        | NullWhen<OperandOf<From>>
+        | NullWhen<OperandOf<To>>,
+        OutputName
+      >
+    : (requires: "replaceAll() needs a text column or expression") => never;
+  /**
+   * `a + b`. A decimal operand makes a decimal, then a float, then a bigint.
+   * A timestamp moves forward by an interval: `createdAt.plus("7 days")`.
+   *
+   * Not `{ increment: 1 }` and not `views + 1`.
+   *
+   * @example
+   * db.posts.byId(1).update(({ views }) => ({ views: views.plus(1) }));
+   */
   readonly plus: Arithmetic<Stored, Traits, OutputName, "plus">;
-  /** `a - b`, with the same promotion as plus(). */
+  /**
+   * `a - b`, with the same promotion as plus(). A timestamp moves back by an
+   * interval: `now().minus("7 days")`.
+   *
+   * @example
+   * db.posts({ where: ({ createdAt }, { now }) => createdAt.above(now().minus("7 days")) });
+   */
   readonly minus: Arithmetic<Stored, Traits, OutputName, "minus">;
-  /** `a * b`, such as `price.multiply(quantity)` for a decimal line total. */
+  /**
+   * `a * b`, such as `price.multiply(quantity)` for a decimal line total.
+   *
+   * @example
+   * db.posts(({ price }) => ({ gross: price.multiply("1.2") }));
+   */
   readonly multiply: Arithmetic<Stored, Traits, OutputName, "multiply">;
   /**
    * `a / b`, never truncated: integers, bigints and decimals divide as exact
    * decimals (`7 / 2` is `"3.5000000000000000"`), floats as floats. Dividing by
    * zero fails the query.
+   *
+   * @example
+   * db.posts(({ views }) => ({ thousands: views.divide(1000) }));
    */
   readonly divide: Arithmetic<Stored, Traits, OutputName, "divide">;
   /**
@@ -625,7 +974,21 @@ export type ColumnMethods<Value, OutputName extends string, Traits, Stored> = {
    * truncated too. Dividing by zero fails the query.
    */
   readonly quotient: Arithmetic<Stored, Traits, OutputName, "quotient">;
+  /**
+   * Sorts by the expression, smallest first (`ASC`); `.nullsFirst` or
+   * `.nullsLast` after it places the NULLs. Not `asc(column)`.
+   *
+   * @example
+   * db.posts({ orderBy: ({ title }) => title.ascending }); // => ORDER BY "posts"."title" ASC
+   */
   readonly ascending: Ordering;
+  /**
+   * Sorts by the expression, largest first (`DESC`); `.nullsLast` after it
+   * keeps the NULLs at the end. Not `desc(column)`.
+   *
+   * @example
+   * db.posts({ orderBy: ({ price }) => price.descending.nullsLast }); // => "price" DESC NULLS LAST
+   */
   readonly descending: Ordering;
   /** Short for `ascending`. */
   readonly asc: Ordering;

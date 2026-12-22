@@ -1,13 +1,16 @@
 /** Everything a command needs: terminal mode, output, the project configuration and a database driver. */
+import { existsSync, realpathSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
-import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { postgres, type PostgresDriver } from "symmetria/driver";
 import { sqlState, type SchemaSnapshot } from "symmetria";
 import type { MigrationConfig } from "../migrations/config";
 import type { MigratorOptions } from "../migrations/runner";
 import { serverAddress } from "../migrations/verify";
+import { unmanagedObjects } from "../migrations/unmanaged";
+import { declaredVisible } from "../migrations/row-security";
 import {
   credentialsSpilled,
   parseAsDriver,
@@ -118,6 +121,11 @@ export type Project = {
   readonly runnerOptions: Omit<MigratorOptions, "driver" | "signal">;
   /** The declared schema as a snapshot, when the config has one. */
   readonly snapshot: () => SchemaSnapshot | undefined;
+  /**
+   * SQL names of the tables the config's schema declares with
+   * `rowSecurity: false`: the database must not hide their rows.
+   */
+  readonly rowsVisible: () => string[];
 };
 
 /** What a command needs to reach the database. */
@@ -377,6 +385,155 @@ export const databaseDriver = (
   };
 };
 
+/** The directory of the package this file belongs to: the nearest one above it with a package.json. */
+const ownPackage = (): string | undefined => {
+  let directory = dirname(fileURLToPath(import.meta.url));
+
+  while (!existsSync(resolve(directory, "package.json"))) {
+    const parent = dirname(directory);
+
+    if (parent === directory) {
+      return undefined;
+    }
+
+    directory = parent;
+  }
+
+  return directory;
+};
+
+/** A file of a stack frame, or of the line that opens a syntax error: a path or a file: URL, with its line and column. */
+const FRAME =
+  /^\s*(?:at (?:.*? \()?)?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^\n]*?):(\d+)(?::(\d+))?\)?\s*$/;
+
+/** `file:line:column` of what a bundler reports about a module it could not read (Bun's BuildMessage). */
+const reportedPosition = (error: unknown): string | undefined => {
+  const position = (error as { position?: unknown } | null)?.position as
+    | { file?: unknown; line?: unknown; column?: unknown }
+    | null
+    | undefined;
+
+  return position && typeof position.file === "string" && position.file
+    ? `${position.file}${typeof position.line === "number" ? `:${position.line}${typeof position.column === "number" ? `:${position.column}` : ""}` : ""}`
+    : undefined;
+};
+
+/**
+ * Where the config, or a module it imports, failed to load, as
+ * `file:line:column`: the position a syntax error was reported at, or else
+ * the first line of the stack in the project's own code. Lines of the
+ * runtime and of dependencies (`node_modules`, `node:` internals) and of
+ * this command are passed over, and a line in the config's directory comes
+ * before one outside it, so an error thrown inside `table()` or `schema()`
+ * names the declaration that made the call. Undefined when the error names
+ * no such place.
+ */
+export const loadErrorLocation = (
+  error: unknown,
+  configPath: string,
+): string | undefined => {
+  const reported = reportedPosition(error);
+
+  if (reported) {
+    return reported;
+  }
+
+  const stack = (error as { stack?: unknown } | null)?.stack;
+
+  // A module that was not found: the message names the file that imports it.
+  if (
+    typeof stack !== "string" ||
+    (error as { code?: unknown } | null)?.code === "ERR_MODULE_NOT_FOUND"
+  ) {
+    return undefined;
+  }
+
+  const own = ownPackage();
+  const project = dirname(configPath);
+  const roots = [project];
+
+  try {
+    // A stack names real paths; the config may have been reached by a link.
+    roots.push(realpathSync(project));
+  } catch {
+    // The directory was just read from; without it the given path is compared.
+  }
+
+  let outside: string | undefined;
+
+  for (const line of stack.split("\n")) {
+    const frame = FRAME.exec(line);
+
+    if (!frame) {
+      continue;
+    }
+
+    let file = frame[1]!;
+
+    if (file.startsWith("file://")) {
+      try {
+        file = fileURLToPath(file);
+      } catch {
+        continue;
+      }
+    }
+
+    if (
+      /[\\/]node_modules[\\/]/.test(file) ||
+      (own !== undefined && file.startsWith(`${own}${sep}`))
+    ) {
+      continue;
+    }
+
+    const location = `${file}:${frame[2]}${frame[3] ? `:${frame[3]}` : ""}`;
+
+    if (roots.some((root) => file.startsWith(`${root}${sep}`))) {
+      return location;
+    }
+
+    outside ??= location;
+  }
+
+  return outside;
+};
+
+/**
+ * The error of a config that did not load, with the file and line it came
+ * from. An error of the runtime (`symmetria: …`, thrown while a table or the
+ * schema is declared) keeps its message; any other one (a name that is not
+ * imported, a syntax error, a module that is not found) is said to be the
+ * config's, which its own message does not say. Several syntax errors of one
+ * module are listed, each with its place.
+ */
+export const configLoadError = (error: unknown, configPath: string): Error => {
+  const messageOf = (value: unknown): string =>
+    typeof (value as { message?: unknown } | null)?.message === "string"
+      ? (value as { message: string }).message
+      : String(value);
+  const message = messageOf(error);
+  const several = (error as { errors?: unknown } | null)?.errors;
+  const places = Array.isArray(several)
+    ? several.flatMap((entry) => {
+        const place = reportedPosition(entry);
+
+        return place ? [`  at ${place}: ${messageOf(entry)}`] : [];
+      })
+    : [];
+  const location = loadErrorLocation(error, configPath);
+  const where = places.length
+    ? `\n${places.join("\n")}`
+    : location
+      ? `\n  at ${location}`
+      : "";
+
+  return new Error(
+    message.startsWith("symmetria: ")
+      ? `${message}${where}${where ? ` (loading the config ${configPath})` : ""}`
+      : `symmetria: cannot load the config ${configPath}: ${message}${where}`,
+    { cause: error },
+  );
+};
+
 export const loadProject = async (context: CliContext): Promise<Project> => {
   const { values } = context;
   const configPath = resolve(values.config ?? "symmetria.config.ts");
@@ -400,9 +557,10 @@ export const loadProject = async (context: CliContext): Promise<Project> => {
 
   if (present) {
     registerExtensionHooks();
-    const module = await context.progress(
-      "Loading schema",
-      () => import(pathToFileURL(configPath).href),
+    const module = await context.progress("Loading schema", () =>
+      import(pathToFileURL(configPath).href).catch((error: unknown) => {
+        throw configLoadError(error, configPath);
+      }),
     );
 
     const exported: unknown = module.default;
@@ -521,6 +679,14 @@ export const loadProject = async (context: CliContext): Promise<Project> => {
       ...(verificationDatabaseUrl ? { verificationDatabaseUrl } : {}),
       ...(connectTimeoutMs ? { connectionTimeoutMs: connectTimeoutMs } : {}),
       ignoreTables,
+      ...(config.unmanaged === undefined || config.unmanaged === null
+        ? {}
+        : {
+            unmanaged: unmanagedObjects(
+              config.unmanaged,
+              "unmanaged in the config",
+            ),
+          }),
       ...timeouts,
       ...(config.onEvent ? { onEvent: config.onEvent } : {}),
     },
@@ -552,6 +718,7 @@ export const loadProject = async (context: CliContext): Promise<Project> => {
 
       return source as SchemaSnapshot;
     },
+    rowsVisible: () => declaredVisible(config.schema),
   };
 };
 

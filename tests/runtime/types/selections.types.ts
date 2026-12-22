@@ -10,6 +10,7 @@ import {
   customType,
   sql,
   prepare,
+  type Decimal,
 } from "../../../packages/runtime/src";
 
 type Equal<Actual, Expected> = [Actual] extends [Expected]
@@ -115,9 +116,131 @@ const database = schema({ users, posts });
       // @ts-expect-error related selection checks target column names
       posts: users.posts((posts) => ({ missing: posts.missing })),
     }));
-    // @ts-expect-error relations themselves are not scalar column names
-    database.posts((posts) => ({ author: posts.author }));
   }
+}
+
+// A relation returned by its name is the related row: an object or null for a
+// to-one relation, a list for a to-many one, as its own-columns shape is.
+{
+  type User = {
+    id: number;
+    name: string;
+    nickname: string | null;
+    upperName: string;
+  };
+  type Post = {
+    id: number;
+    authorId: number;
+    title: string;
+    createdAt: Date;
+    views: bigint;
+  };
+  const named = database.posts((post) => ({
+    title: post.title,
+    author: post.author,
+  }));
+  type Named = Assert<
+    Equal<Awaited<typeof named>, { title: string; author: User | null }[]>
+  >;
+  const explicit = database.posts((post) => ({
+    title: post.title,
+    author: post.author((_, { row }) => row),
+  }));
+  type Explicit = Assert<
+    Equal<Awaited<typeof named>, Awaited<typeof explicit>>
+  >;
+  const lists = database.users(({ name, posts }) => ({
+    name,
+    posts,
+    recent: posts({ where: ({ id }) => id.above(1), limit: 2 }),
+    nested: posts(({ title, author }) => ({ title, author })),
+    group: { posts },
+  }));
+  type Lists = Assert<
+    Equal<
+      Awaited<typeof lists>,
+      {
+        name: string;
+        posts: Post[];
+        recent: Post[];
+        nested: { title: string; author: User | null }[];
+        group: { posts: Post[] };
+      }[]
+    >
+  >;
+  const card = database.posts.shape(({ title, author }, { row }) => ({
+    ...row,
+    title,
+    author,
+  }));
+  const viaShape = database.posts(card, { limit: 1 });
+  type ViaShape = Assert<
+    Equal<Awaited<typeof viaShape>, (Post & { author: User | null })[]>
+  >;
+  const one = database.users.get(1, ({ posts }) => ({ posts }));
+  type One = Assert<Equal<Awaited<typeof one>, { posts: Post[] }>>;
+
+  // A nested result is no field to order or group by.
+  database.posts(({ title, author }) => ({ title, author }), {
+    // @ts-expect-error a relation's row is not a scalar field
+    orderBy: (_, { selected }) => selected.author.asc,
+  });
+  // A source is not a field list: JavaScript copies its columns only.
+  // @ts-expect-error the source itself would promise every relation
+  database.posts((post) => post);
+  // @ts-expect-error a spread of the source as well; the row tool holds the columns
+  database.posts((post) => ({ ...post }));
+  database.users(({ posts }) => ({
+    // @ts-expect-error inside a relation too
+    posts: posts((post) => post),
+  }));
+  // @ts-expect-error and in a reusable shape
+  database.posts.shape((post) => post);
+  // A table without relations has nothing more to promise.
+  const plain = schema({ notes: { id: int.auto, title: text } });
+  const whole = plain.notes((note) => note);
+  type Whole = Assert<
+    Equal<Awaited<typeof whole>, { id: number; title: string }[]>
+  >;
+  // RETURNING reads the written row alone.
+  database.posts
+    .update({ title: "t" })
+    .all()
+    // @ts-expect-error a write returns no relation
+    .returning((post) => ({ title: post.title, author: post.author }));
+}
+
+// A function left uncalled is refused in a sentence: on its field by
+// TypeScript 7, on the call by TypeScript 5, so each call is one line here.
+{
+  // @ts-expect-error a relation's method needs its call: posts.count()
+  database.users(({ posts }) => ({ total: posts.count }));
+  // @ts-expect-error a tool needs its call: count()
+  database.users((_, { count }) => ({ total: count }));
+  // @ts-expect-error a column's method needs its call
+  database.users(({ name }) => ({ shout: name.toUpperCase }));
+  // @ts-expect-error an aggregate needs its column: posts.sum.views
+  database.users(({ posts }) => ({ views: posts.sum }));
+  // @ts-expect-error a callback is no field
+  database.users(({ name }) => ({ later: () => name }));
+  database.users(({ name, posts }) => ({
+    name,
+    // @ts-expect-error a to-many relation has no column paths
+    first: posts.title,
+  }));
+  // Called, each of them is a field.
+  const called = database.users(({ name, posts }, { count }) => ({
+    name: name.toUpperCase(),
+    total: posts.count(),
+    views: posts.sum.views,
+    rows: count().over(),
+  }));
+  type Called = Assert<
+    Equal<
+      Awaited<typeof called>,
+      { name: string; total: number; views: Decimal | null; rows: number }[]
+    >
+  >;
 }
 
 {

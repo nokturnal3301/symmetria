@@ -4,12 +4,441 @@ Release notes cover both [`symmetria`](packages/runtime/README.md) and
 [`symmetria-kit`](packages/kit/README.md). Install matching versions. If you are
 crossing a major version, read its upgrade notes before updating.
 
-| Release line | Start here                                                       |
-| ------------ | ---------------------------------------------------------------- |
-| 4.x          | [4.2.2](#422--2026-12-21) · [Upgrading to 4.0](#upgrading)       |
-| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour) |
-| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)            |
-| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)    |
+| Release line | Start here                                                                                    |
+| ------------ | --------------------------------------------------------------------------------------------- |
+| 4.x          | [4.3.0](#430--2026-12-22) · [Upgrading to 4.3](#upgrading) · [Upgrading to 4.0](#upgrading-1) |
+| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)                              |
+| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                                         |
+| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)                                 |
+
+## 4.3.0 — 2026-12-22
+
+Generated SQL that names its joins after your relations, text methods on
+columns, `now()` and `today()`, errors that say what to write and lead back to
+your code, faster transactions and cheaper deep pages, shorter migrations, and a
+cheat sheet, project rules and hover examples for coding agents. Update
+`symmetria` and `symmetria-kit` together.
+
+### Upgrading
+
+Start with the first two notes: they reach every project. The rest matter only
+if your code does what they name; each says what to write instead.
+
+**Every project**
+
+- **The next `generate` writes an index migration.** A reference no longer gets
+  an index of its own when the primary key, a unique constraint or a declared
+  b-tree index starts with its column, and a many-to-many junction's second
+  index now holds both keys (`<table>_<second>_<first>_idx`). For a schema that
+  has `index(authorId, …)` next to `author: one(users.posts)`, the migration
+  drops `posts_author_id_idx`; for each junction it creates the two-column index
+  and then drops `posts_tags_tags_id_idx`. Nothing is lost and no
+  `--allow-destructive` is needed; on large tables generate it with `--online`.
+  To keep an old index, declare it in `.indexes()` or the schema's `indexes`
+  option before you generate. A database managed with `$createIndexes()` keeps
+  the old indexes until you drop them. See [indexes](docs/reference.md#indexes).
+- **The text of generated SQL changes; rows and parameters do not.** Joins are
+  named after relations (`INNER JOIN "users" AS "author"`, where the alias was
+  `"__symmetria_path_0"`), a table is read as `FROM "posts"` without
+  `AS "posts"`, and JSON keys are written into the statement. Anything that
+  matches on SQL text has to be refreshed: SQL snapshots in tests, log filters,
+  `pg_stat_statements` query ids and `pg_hint_plan` hints. The names are not an
+  API. In a `sql` template interpolate the column (`${author.name}`) and never
+  write an alias by hand.
+
+**Databases with row-level security**
+
+- **Declare `rowSecurity: true` where policies hide most rows of a parent
+  table.** A read of a whole table with relation aggregates
+  (`db.projects(({ id, tasks }) => ({ id, tasks: tasks.count() }))`, no `where`
+  or `limit`) now groups the related rows once. Under a policy that hides most
+  projects from the role, that reads every task the role can see, where 4.2.2
+  read the tasks of the visible projects: 44 ms instead of 9 ms in a test where
+  100 of 10,000 projects were visible. `schema(tables, { rowSecurity: true })`
+  says that policies hide rows and keeps the aggregates per parent; the results
+  are the same either way. See
+  [tables without row-level security](docs/reference.md#tables-without-row-level-security).
+
+**Code that now throws**
+
+- **A condition lost to `&&`, to `!` or to a missing `return`.**
+  `where: (p) => p.id.is(1) && p.title.is("x")` used to send only the second
+  condition, `where: (p) => !p.id.is(1)` sent none, and so did a callback in
+  braces that built a condition and returned nothing. Each now throws where the
+  query is built, in `where`, `having`, `some()`, `none()`, `every()`, JOIN
+  conditions, write filters, `$scope()` and condition relations, and the message
+  names what to write: a list, `[p.id.is(1), p.title.is("x")]`, or `and(a, b)`;
+  `not(a)` or the opposite comparison, `p.id.isNot(1)`; a `return`. What is
+  caught is a condition that was built and is not part of the result, when the
+  callback's own text makes the mistake certain: an `&&` or a `!` written
+  directly on a call of `is`, `isNot`, `above`, `below`, `atLeast`, `atMost`,
+  `between`, `in`, `notIn`, `like`, `ilike`, `isDistinctFrom`, `and(…)`,
+  `or(…)`, `exists(…)` or `notExists(…)`, or braces without `return`. What is
+  not caught runs as it did, in source form and minified: a condition kept in a
+  variable (`const a = …; return a && b` still sends only `b`), a method that
+  plain values have too (`!title.startsWith("a")`, `tags.has("x") && …`), and
+  any callback that builds two conditions and returns one of them (a ternary, an
+  early return, a filter picked from a map). `a || b` still sends only `a`
+  without an error, because JavaScript never builds `b`: write `or(a, b)`.
+- **JavaScript operators on a column.** `String(column)`, a column in a template
+  string and operators such as `views > 10` or `name + "!"` throw. They built no
+  SQL before: a text became `"[object Object]"` and a comparison `false`. Write
+  `name.concat("!")`, `views.above(10)` and `views.plus(1)`. A column
+  interpolated in a `sql` template works as before. To print a column while
+  debugging, pass it alone, `console.log(column)`: `%s` and `"…" + column`
+  convert it and throw. A condition prints as text (`[condition id.is(…)]`) in a
+  template string, with `String()` and with `+`.
+- **An aggregate beside a plain column needs `groupBy`.**
+  `db.posts(({ state }, { count }) => ({ state, total: count() }))` is refused
+  with a message that names the fix (`groupBy: ({ state }) => [state]`), where
+  PostgreSQL refused the statement before. The error is raised when the query is
+  run, compiled with `toSQL()` or `prepare()`, or embedded in another query, not
+  when it is built, so a later call can still add the `groupBy`.
+- **Schema spellings from other libraries.** Each throws when the schema is
+  declared and names the form to write:
+  - `timestamptz.default("now()")`, on any column that does not hold text,
+    declared the text `"now()"` as the default. Write `timestamptz.now` or
+    ``.default(sql`now()`)``.
+  - `oneOf(["draft", "published"])` declared one label that was an array. Write
+    `oneOf("draft", "published")`.
+  - `table("users", { … })`: write `table({ … })`. The key in `schema()` names
+    the table, and `.named("users")` sets another SQL name.
+  - `int()` and `text().notNull()`: a column and its modifiers are properties,
+    `int` and `text`. For this message the column builders became callable, so
+    `typeof int` is now `"function"`.
+- **An object where one value belongs.** An object or an array given for a
+  scalar column in a filter, a lookup key or a prepared parameter raises a
+  `ValueError` before any SQL is sent. It used to reach PostgreSQL, where it
+  matched nothing or failed with an error of the server. An operator object in
+  the object form of `where` (`{ views: { gt: 10 } }`) is refused with the
+  callback to write, `where: ({ views }) => views.above(10)`. A `json` or
+  `jsonb` column is compared with the object it is given, whatever its keys are
+  called. A list for a scalar column in a `where` object, and `null` or a list
+  as a lookup key, are `ValueError`s too: `where: { age: [1, 2] }` names
+  `age.in([1, 2])`.
+
+**Types**
+
+- **`Query<…>` takes its type parameters in a new order**:
+  `Query<Selection, RootTable, Rows, Relations, Scope?>`, where it was
+  `Query<Rows, Relations, RootTable, Scope?, Selection?>`, so an editor shows
+  the fields and the table of a query first. Code that writes `Query<…>` by hand
+  reorders its arguments. `InferShape`, `typeof query` and function return types
+  need no change.
+
+**Writes and errors**
+
+- **A nested insert writes one INSERT per table.** Rows of one table keep the
+  order you gave them, and a row is written after the rows whose keys it stores,
+  but all parents are now written before the first child, where the first
+  parent's children used to come before the second parent. Check triggers and
+  sequences shared between tables that relied on the old order. See
+  [batching child rows](docs/reference.md#batching-child-rows).
+- **A nested insert and rows that a trigger skips.** A row that a trigger or
+  rule skips is left out without an error, as before and as after a plain
+  insert. The insert fails only when it cannot go on: another row depends on the
+  rows of that INSERT, or `returning()` asks for them, and fewer came back than
+  were sent. It then fails with a message that says so, where 4.2.2 crashed with
+  a `TypeError`. Without `returning()`, `affectedRows` is now the number of root
+  rows PostgreSQL wrote, not the number you gave.
+- **Value errors are `ValueError`s and name the column.** They were plain
+  `Error`s. `instanceof Error` still holds, but a test that compares the whole
+  message now finds ` (column "posts.stock")` at its end.
+- **Database errors carry the statement.** `JSON.stringify(error)` and loggers
+  that copy an error's own properties now include `sql`, the statement text with
+  placeholders. The values are in `error.parameters`, which such loggers do not
+  print.
+- **A partial index on a JSON path with an ordering comparison** in its
+  condition (`.where(meta.path("points").above(5))`) is no longer used for the
+  matching query, because queries now compare the path without the JSON-null
+  guard the index keeps. Write the condition with `sql` in the form the query
+  sends and generate a migration; see
+  [index a JSON key](docs/reference.md#index-a-json-key).
+
+**Kit**
+
+- **`pull` writes `src/database/schema.ts` by default**, the path `init` reads,
+  where it wrote `schema.ts`. A script that ran `pull` without a file name and
+  read `./schema.ts` passes the name: `pull schema.ts`. Without a file name
+  `pull` never replaces a file, with `--force` or without: when
+  `src/database/schema.ts` exists it stops and says to name the file. A script
+  that ran `pull --force` to refresh `./schema.ts` names it too:
+  `pull schema.ts --force`.
+- **`init` writes rules for coding agents.** It creates `AGENTS.md` (or adds a
+  marked block to it) and adds the same block to the agent files the project
+  already has: `CLAUDE.md` or `.claude/CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
+  `.cursor/rules/`, `.github/copilot-instructions.md`, `.windsurfrules` and
+  `.rules`. Only the text between its two marks is ever changed. A file that
+  cannot take the block (it is not UTF-8, or it cannot be written) is left as it
+  is and named with what to do; the project is created all the same, and the
+  exit code is 1. Pass `--no-ai` to skip the rules.
+- **Adopting a database whose many-to-many junction has no plain index on its
+  second key.** A junction now gets a two-column b-tree index on its second key
+  and its first. A partial index, a hash index or an expression index on that
+  key does not serve the same lookups, so for such a database `pull` prints a
+  `[junction-index]` line, `drift --strict` reports
+  `missing-index "posts_tags" (expected posts_tags_tags_id_posts_id_idx, found nothing)`,
+  and `adopt` refuses until the index exists, where 4.2.2 adopted the database
+  as it was. Run the statement `pull` prints, then `adopt`:
+  `CREATE INDEX "posts_tags_tags_id_posts_id_idx" ON "posts_tags" ("tags_id", "posts_id");`
+  (add `CONCURRENTLY` on a large table). Your own index stays as it is: `pull`
+  declares it.
+- **A `--diff` file with an unknown key is refused.** A misspelled key such as
+  `rename` for `renames` was ignored, and the rename became a drop. Correct the
+  key; the message lists the two the file takes.
+- **`lint` is stricter about two things it used to take on trust.** A
+  `-- symmetria: caution:` note lowers a rating only where `generate` writes it,
+  directly above its statement, or at the end of the statement's line; with an
+  empty line or another comment between them (a statement that was commented
+  out) it lowers nothing. And names are read as PostgreSQL reads them:
+  `CHECK (user IS NOT NULL)` is about the session's role, not the column
+  `"user"`, and the table `"a.b"` is not the table `b` of schema `a`, so neither
+  proves a later `SET NOT NULL`. A statement that passed for one of these
+  reasons is now rated as its SQL alone. Put the note back above its statement,
+  or quote the name; for a migration that is already applied, check the new ones
+  with `lint --pending`.
+- Smaller changes: `symmetria <unknown command> --help` exits with code 1
+  instead of printing the help; a `SET NOT NULL` right after an `UPDATE` that
+  fills the column is a caution for `lint`, where it was blocking; a widening of
+  a `varchar` or `numeric` that has a `using` conversion now drops and rebuilds
+  the indexes on the column; with `prepare: true`, the `pg` adapter also names
+  single statements that have no values.
+
+### Queries
+
+- **Readable SQL.** `toSQL()`, logs and query plans show the names you declared:
+  a JOIN is named after its relation (`"author"`, `"author_country"` for two
+  steps), a name that is taken gets a number (`"editor_2"`), the rows of a
+  nested result are `"row"` (read as `json_agg("row".*)`, which no column called
+  `row` can stand in for), and a table is read without an alias of its own name.
+  A source that cannot be named safely keeps a `__symmetria_…` name. See
+  [names in the SQL](docs/reference.md#join-the-author-and-editor).
+- **[Text methods](docs/reference.md#text-methods)** on text columns:
+  `startsWith`, `endsWith` and `includes` (with `{ ignoreCase: true }`), which
+  escape `%`, `_` and `\` in the text, and `toLowerCase`, `toUpperCase`, `trim`,
+  `trimStart`, `trimEnd`, `concat` and `replaceAll`. They work in filters,
+  projections, checks and index keys: `index(email.toLowerCase()).unique` is a
+  case-insensitive unique email. `contains()` on a text column is refused with a
+  message that points to `includes()`.
+- **[`now()` and `today()`](docs/reference.md#current-time-and-intervals)** read
+  the database's clock, and `plus()` and `minus()` move a timestamp or a date by
+  an interval: `createdAt.above(now().minus("7 days"))`,
+  `update({ seenAt: now() })`, `dueOn.below(today())`.
+- **A relation returned by its name** gives every column of the related rows:
+  `db.posts(({ title, author, tags }) => ({ title, author, tags }))`.
+- **A boolean column is a condition**: `where: ({ active }) => active`, and
+  `not(active)` for the opposite, in reads, write filters and `$scope()`.
+- **[`schema(tables, { rowSecurity: false })`](docs/reference.md#tables-without-row-level-security)**
+  says that no row-level security policy hides rows from the application and
+  that foreign keys are enforced. `count()`, `exists()`, many-to-many counts and
+  pages with `offset` then skip or postpone JOINs that only confirm a required
+  row exists. On a table of one million tasks, counting the tasks of 50 labels
+  took 2.7 ms instead of 124 ms, and counting a list that reads related names
+  3.8 ms instead of 59 ms.
+- **[`InferSource` and `InferOptions`](docs/reference.md#types-in-your-own-code)**
+  name the first argument of a query callback and a table's query options, for
+  helpers shared between queries.
+
+### Errors
+
+- **Messages that say what to write.** A call in another library's shape names
+  the Symmetria form: `findMany()` and `db.select()`,
+  `update({ views: { increment: 1 } })`, `update({ where, data })`,
+  `returning({ id: true })`, `$transaction([…])`, `between([1, 5])`, the options
+  `take` and `skip`, `posts.count` without parentheses and a field read off a
+  to-many relation. So do a table awaited without a call (`await db.posts`), an
+  `orderBy` without a direction or with a nested object, `id.in(1, 2)`, a
+  relation given a bare key in an insert (`author: 1`),
+  `connectOrCreate: { where, create }`, `tx.rollback()` and `tx.commit()`,
+  `.onConflictDoUpdate()` and `.onConflictDoNothing()`, and `exists()` of a
+  query without selected fields. Most of these were a bare `TypeError` or a
+  message without the form to write. The method names of other database
+  libraries that get such a message (`findMany`, `select`, `selectFrom`,
+  `transaction`, `$disconnect`, `rollback`, `onConflictDoUpdate`, `eq`, …) now
+  answer `typeof … === "function"` and `in` on a database, a table, a query, a
+  write and a column, and calling one throws with the form to write. Names that
+  code of others asks any object for (`end`, `close`, `destroy`, `query`,
+  `execute`, `map`, `values`, `toArray`, `Symbol.iterator`, …) are not among
+  them and answer as before.
+- **Messages name columns the way you wrote them.** A column used outside its
+  query is reported as `"author.name"` or `"project.org.name"`, where the
+  message showed an internal alias such as `__symmetria_path_0`.
+- **A condition can be printed.** `String(condition)` and a condition in a
+  template string give `[condition id.is(…)]` for a log line; a column still
+  refuses to become text.
+- **`QueryError` carries `sql` and `parameters`**, and the constraint violations
+  carry `columns`: the schema's keys of the columns the violated constraint is
+  declared on (`["email"]`), so a form can mark the field.
+- **`ValueError`** (code `SYMMETRIA_INVALID_VALUE`) for a value its column
+  cannot take, with `table`, `column` and `problem` (`null`, `missing`,
+  `invalid`, `generated`, `default` or `empty`). A value in a filter, a lookup
+  key or a prepared parameter raises it too.
+- **`SYMMETRIA_EXECUTOR_RESULT`** is the code of a `SymmetriaError` raised when
+  a custom executor does not return a statement's result: `count()` given no row
+  (it was a bare `TypeError`), and a write whose result does not say how many
+  rows it changed (it was a plain `Error`).
+- **Stacks lead to the code that ran the query**, for reads and writes, under
+  Node.js and Bun. Under Bun the place each query is made is recorded, at a cost
+  of a fraction of a microsecond; `callSites(false)` or `SYMMETRIA_CALL_SITES=0`
+  turns that off. See [error classes](docs/reference.md#error-classes).
+- **`connectOrCreate` no longer deadlocks on rows that two inserts both
+  create.** A missing row is inserted with `ON CONFLICT DO NOTHING` and, when
+  another transaction wrote it first, read without a lock; `DO UPDATE` locked
+  that row until the transaction ended. Of 320 concurrent inserts that each
+  linked 5 of 12 new tags, 10 to 15 failed with `DeadlockDetected` on 4.2.2;
+  none of 2,200 does now. An insert that creates the same rows through several
+  relations or root rows can still deadlock: run it with
+  `$transaction(…, { retries })`. See
+  [connect or create related rows](docs/reference.md#connect-or-create-related-rows).
+- **A row a nested insert has moved is looked up again.** Two rows of one insert
+  that `connect` the same child by a key the first one changes
+  (`profile: { connect: { userId: 1 } }` twice) fail with `NotFoundError`. When
+  several such keys were read together, 4.2.2 moved the child a second time
+  without a word.
+- **A connected row that is gone when it is moved fails the insert** with
+  `NotFoundError`. A child that another transaction deleted between the lookup
+  and the UPDATE that moves it used to be left unconnected without a word.
+- **`connectOrCreate` refuses a field that is not a column** whether the row
+  exists or has to be created. A row that was already there used to be linked
+  with the field ignored.
+
+### Performance
+
+- **Deep cursor pages.** A page after the first whose order mixes directions or
+  has a nullable key is read as `UNION ALL` branches, one short index scan each,
+  when the schema declares an index for the order. On a table of one million
+  rows such a page took 0.03 to 0.05 ms, where 4.2.2 took between 51 and 251 ms.
+  Without a declared index, and where the query holds hand-written SQL, the page
+  stays one `SELECT`, now with a bound on the first key. A list sorted by a
+  column its filter fixes to one value (`where: { status: "done" }` with
+  `orderBy` status, then id) is paged by its other keys alone. Cursors issued by
+  4.2.2 remain valid. See [cursor pages](docs/reference.md#cursor-pages) for the
+  index rule.
+- **Relation aggregates for a whole table** group the related rows once instead
+  of reading them parent by parent: count, sum and maximum of the tasks of every
+  project took 118 ms instead of 1,574 ms in the same database. A schema
+  declared with `rowSecurity: true`, for a database whose policies hide rows
+  from the application, keeps reading them parent by parent. A page with
+  `offset` is cut before the LEFT JOINs of its optional relation paths.
+- **A page cut in a subquery selects the columns the statement reads**, not
+  every column of the table. A role that holds `SELECT` on some columns only can
+  now run a read with `limit` and nested rows, which 4.2.2 refused with
+  `permission denied`. An object with a validated `jsonb(schema)` value, read
+  through a CTE with `limit` and nested rows, no longer fails with
+  `column … does not exist`.
+- **A statement with a `` sql`…` `` template keeps its tables where you wrote
+  them.** The faster forms above move or leave out a table: a page cut before
+  its JOINs, a JOIN left out under `rowSecurity: false`, relation aggregates
+  grouped for a whole table, a cursor page read as branches. A template may name
+  a column by a bare name (`rank > 1`), and its text is not read to tell whose
+  column that is, so a statement that holds one anywhere is written as 4.2.2
+  wrote it in those four places: a page whose query holds hand-written SQL is
+  read with one `SELECT`. See
+  [nested relations](docs/reference.md#nested-relations).
+- **JSON paths use indexes.** Keys and array positions of `path()` and `set()`
+  are written into the SQL instead of being bound, and ordering comparisons
+  compare the path itself, so `index(meta.path("points"))` serves equality,
+  ranges and `orderBy`, also in a reused prepared statement. Keys now appear in
+  logged SQL; validate keys that come from a request.
+- **Nested inserts** send one INSERT per table and read each `connect` target
+  once: inserting 20 tasks with their relations took 8 statements instead of
+  103, and about 6 ms instead of 17.2 ms.
+- **The library's own time.** A `$transaction()`, `$scope()` or `$batch()` costs
+  the library between half and three quarters less (a transaction with one
+  lookup: 5.3 µs instead of 17.9 µs under Bun, 8.4 µs instead of 33.5 µs under
+  Node.js, measured with a driver that answers at once). Importing the package
+  takes 10.5 ms instead of 14.7 ms under Bun and 16.4 ms instead of 24.3 ms
+  under Node.js, decoding a timestamp 69 billionths of a second instead of 267,
+  and `byId(id).first()` 1.73 µs instead of 3.65 µs. `page()` copies its rows
+  about three times faster. See
+  [what the library itself costs](docs/performance.md#what-the-library-itself-costs).
+- **Large schemas compile.** A schema of 200 tables with slots type-checks in
+  0.49 s instead of 1.86 s on TypeScript 7, and schemas of 300 to 600 tables,
+  which did not compile, now do (0.78 to 2.12 s). Tables that declare the same
+  columns type-check when their references claim slots.
+- **Declaration files.** A project with `"declaration": true` can export its
+  tables, schema, `db`, a table taken off it (`export const posts = db.posts`),
+  shapes, prepared queries, writes, searches and functions that return rows,
+  also where a query selects a JSON path or a `sql` fragment and where a foreign
+  key points at a branded key (`uuid.v4.brand("UserId")`, as `symmetria init`
+  writes it). The type names such files mention are exported from `symmetria`,
+  among them the new `DatabaseTable`, `DateColumn`, `RowTraits`, `ValueBrand`,
+  `JsonPathColumn` and `SqlTemplate`. The declaration of `db` grows with the
+  schema, so a large one exports functions instead; see
+  [types in your own code](docs/reference.md#types-in-your-own-code).
+- **Prepared statements on `pg` after many one-off statements.** With
+  `prepare: true` a connection holds at most 500 prepared statements. Once 500
+  statement texts had a name, no later text got one, so a lookup first run after
+  500 different IN lists, literal limits or OFFSET pages was never prepared. Now
+  a text that comes a second time takes the name of one that has gone unused the
+  longest, which each connection closes: after 5,000 one-off statements a lookup
+  is prepared from its second run (on a local database 137 µs a call instead of
+  154 µs under Node.js), and a one-off statement costs what it did.
+
+### Kit
+
+- **Shorter widening migrations.** `int` to `bigint`, a longer `varchar` and a
+  `numeric` with more digits are one `ALTER TABLE` per table that keeps the
+  column's default, indexes and keys: one statement for an `int` column that
+  took five, two for a referenced primary key that took thirteen.
+- **`generate --rename posts.title=headline`** gives a rename hint without a
+  file (`old=new` renames a table), and a refused drop prints the flag to paste.
+  **`diff --check`** exits with code 1 when the schema has changes that no
+  migration covers, for CI.
+- **`lint` understands backfills and reviews.** An `UPDATE` right before a
+  `SET NOT NULL` that fills the column in every row, with a value that cannot be
+  NULL, makes that statement a caution; anything lint cannot be sure of (a
+  `WHERE` other than `WHERE` the column `IS NULL`, `ONLY`, a value computed from
+  other columns, a statement in between that writes rows or renames something)
+  keeps it blocking. A line `-- symmetria: reviewed: <reason>` directly above a
+  statement, or at the end of the line the statement ends on, takes its findings
+  out of the count and lists them apart. A note marks one statement; one that
+  marks none (above an empty line, inside a statement, without a reason) is
+  reported with its line. Write the note before the migration is applied; until
+  then `squash` and `discard` do not take it for an edit. `lint --json` names
+  the `migration` of each finding. See
+  [lint saved SQL](docs/reference.md#lint-saved-sql).
+- **`unmanaged`** in the migration config lists database objects the schema
+  cannot declare (a generated column's expression, an exclusion constraint, a
+  foreign key over several columns), and `drift`, `adopt`, `repair` and `verify`
+  leave them alone. `pull` writes the list as an export of the module and `init`
+  passes it to the config, so adopting such a database no longer ends at a
+  difference that cannot be resolved.
+- **`drift` explains itself.** A finding can carry a `note` that says what to
+  do, a table with row-level security under a `rowSecurity: false` schema is
+  reported as `row-security`, and without `--strict` the last line says that the
+  exit code is 0.
+- **Help for each command**: `symmetria generate --help` or
+  `symmetria help generate` prints its usage, its flags and an example, and a
+  mistyped command gets a suggestion.
+- `pull` declares the one-column indexes of earlier releases with a `// pull:`
+  comment, so a pulled schema matches its database. Errors after a squash and
+  for tables that already exist name `adopt`; a failed batch says what was
+  rolled back; a config that fails to load reports the file and line; `generate`
+  prints the files it wrote.
+
+### For coding agents
+
+- **[A cheat sheet](docs/agents.md)**: one page of tested Symmetria code and the
+  mistakes agents bring from other libraries. It ships in both packages as
+  `AGENTS.md` (`node_modules/symmetria/AGENTS.md`).
+- **`symmetria init` and `symmetria agents`** write a block of twelve rules into
+  `AGENTS.md` and the project's agent files. `--ai <list>` chooses the tools:
+  `agents`, `claude`, `cursor`, `copilot`, `windsurf`, `gemini` (`GEMINI.md`),
+  `zed` (`.rules`) or `all`. A `CLAUDE.md` or `.claude/CLAUDE.md` gets the block
+  unless it imports `AGENTS.md`, because Claude Code reads `AGENTS.md` by itself
+  only in a project without one. A file that already carries the block is
+  refreshed whatever `--ai` names. A directory with a rules file's name and a
+  link that leads out of the project are skipped with a note. See
+  [rules for coding agents](docs/reference.md#rules-for-coding-agents).
+- **Examples on hover.** The published type declarations carry a description and
+  a tested example on the public API (317 declarations, 219 examples). An editor
+  shows them on hover, and a coding agent reads them in the `.d.ts` files.
+- The documentation site publishes
+  [llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt),
+  [llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt) and
+  [llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt), a
+  Markdown copy of every page, a sitemap and link previews.
 
 ## 4.2.2 — 2026-12-21
 

@@ -48,9 +48,11 @@ const render = () => {
   for (const hit of hits.slice(0, 20)) {
     const link = document.createElement("a");
     const here = `${document.body.className}.html`;
+    // Resolve from this script, so results also open from the 404 page,
+    // which is served at whatever address was not found.
     link.href = hit.url.startsWith(`${here}#`)
       ? hit.url.slice(here.length)
-      : hit.url;
+      : new URL(hit.url, import.meta.url).href;
     emphasize(link, hit.title, terms[0]!);
     link.onclick = () => dialog.close();
     const detail = document.createElement("small");
@@ -76,7 +78,7 @@ const openSearch = async () => {
   field.select();
   if (!sections.length) {
     try {
-      const response = await fetch("search.json");
+      const response = await fetch(new URL("search.json", import.meta.url));
       if (!response.ok) throw new Error();
       sections = await response.json();
     } catch {

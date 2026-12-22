@@ -1,8 +1,12 @@
 # symmetria-kit
 
-Symmetria Kit brings PostgreSQL migrations, schema exploration and query
-profiling to your terminal. It uses the same TypeScript schema as
-[Symmetria](https://www.npmjs.com/package/symmetria) queries.
+Symmetria Kit is the PostgreSQL migration CLI for
+[Symmetria](https://www.npmjs.com/package/symmetria), the type-safe query
+builder for TypeScript. It does the migration work of an ORM from the same
+TypeScript schema as your queries: a schema diff written as SQL migrations you
+can review, introspection of an existing database, drift detection and rehearsed
+upgrades and rollbacks. A schema browser and a live query profiler run in the
+same terminal.
 
 **PostgreSQL 14+ · Node.js 24.11+ or Bun 1.4.4+ · ESM · MIT**
 
@@ -10,7 +14,7 @@ profiling to your terminal. It uses the same TypeScript schema as
 [Existing database](#adopting-an-existing-database) ·
 [Inspect and profile](#profiling-and-inspection) · [Commands](#commands) ·
 [Flags](#flags) · [Deployment](#deployment-controls) ·
-[Recovery](#recover-a-failed-change)
+[Recovery](#recover-a-failed-change) · [AI agents](#ai-coding-agents)
 
 - **Explore a database.** Import tables with `pull`, follow foreign keys in
   `inspect` and share a
@@ -19,6 +23,8 @@ profiling to your terminal. It uses the same TypeScript schema as
   and rollback with `verify` and spot unexpected database changes with `drift`.
 - **Investigate a slow request.** Use `profile` to find the queries taking the
   most time, then `advise` to review potential indexes.
+- **Brief a coding agent.** `init` and `agents` write Symmetria's rules into
+  `AGENTS.md` and the [agent files](#ai-coding-agents) your project has.
 
 ## Install
 
@@ -35,12 +41,11 @@ bun add symmetria pg
 bun add -d symmetria-kit
 ```
 
-In 4.2.2, if an embedding uses a foreign key with `onUpdate.cascade` or
-`setNull`, generate and apply a migration. Kit adds a trigger that clears the
-embedding when PostgreSQL changes the key. The migration preserves existing
-vectors. See
-[reindexing](https://github.com/nokturnal3301/symmetria/blob/main/docs/reference.md#reindex-missing-embeddings)
-for how to refresh stale values.
+After an upgrade, run `symmetria diff`. Some releases change what a schema
+generates, and `generate` then writes a migration although your schema did not
+change. The
+[changelog](https://github.com/nokturnal3301/symmetria/blob/main/CHANGELOG.md)
+lists those cases under "Upgrading" for each release.
 
 Kit installs the **`symmetria`** command. Run it inside a package script, or
 prefix it with `npx --package symmetria-kit` in your terminal. With Bun, use
@@ -65,6 +70,8 @@ npx --package symmetria-kit symmetria generate initial
 `init` creates a `users` table declaration with a UUID key, a unique email and a
 name. Edit `src/database/tables/users.ts` to change the fields. The schema in
 `src/database/schema.ts` is shared by the connection and the migration config.
+It also writes [rules for coding agents](#ai-coding-agents) to `AGENTS.md`; pass
+`--no-ai` to leave them out.
 
 ```ts
 // symmetria.config.ts
@@ -109,16 +116,27 @@ wire the connection to your existing tables. You can keep your current migration
 tool while you try queries.
 
 ```sh
-npx --package symmetria-kit symmetria pull src/database/schema.ts
+npx --package symmetria-kit symmetria pull
 npx --package symmetria-kit symmetria init
 npx --package symmetria-kit symmetria drift --strict
 ```
 
-`pull` reads `current_schema()` and writes TypeScript. It preserves SQL names,
-keys, indexes and many constraints. Review the warnings for objects that need
-manual handling, such as triggers, policies, views and shared sequences.
-`pull --json` lists each warning with a code and, where available, a suggested
-fix. It won't replace an existing file without `--force`.
+`pull` reads `current_schema()` and writes TypeScript to
+`src/database/schema.ts`, or to the file you name. It preserves SQL names, keys,
+indexes and many constraints. Review the warnings for objects that need manual
+handling, such as triggers, policies, views and shared sequences. `pull --json`
+lists each warning with a code and, where available, a suggested fix. It
+replaces a file only when you name it and pass `--force`:
+`symmetria pull src/database/schema.ts --force`. Without a file name it stops if
+`src/database/schema.ts` exists, because that file may be your application's own
+schema.
+
+Some objects cannot be declared in a schema: a generated column's expression, an
+exclusion constraint, a foreign key over several columns. `pull` lists them in
+an `unmanaged` export of the module and `init` passes it to the config. `drift`
+and `adopt` then leave those objects as the database has them. Migrations do not
+create them, so a new database needs a migration with custom SQL
+(`generate <name> --empty`) for each.
 
 If another service owns a table, pass `--ignore-table <name>` when importing and
 set `ignoreTables` in the config for later checks. Declaring that table in your
@@ -145,57 +163,63 @@ and for subsequent changes. See the
 Run `symmetria` without arguments in a terminal for the dashboard. The commands
 below also work in package scripts and CI.
 
-| Command              | What it does                                                                |
-| -------------------- | --------------------------------------------------------------------------- |
-| `init [directory]`   | Create missing project files. Keep an existing schema and config.           |
-| `pull [file]`        | Read a live database into a schema module. The default file is `schema.ts`. |
-| `inspect [table]`    | Browse fields, relations, indexes and generated SQL.                        |
-| `graph [file]`       | Print Mermaid or write a diagram or offline HTML browser.                   |
-| `diff`               | Compare the TypeScript schema with the last local snapshot.                 |
-| `generate <name>`    | Write SQL and update the local snapshot and journal.                        |
-| `lint`               | Check saved SQL and changes that still need a migration.                    |
-| `status`             | List applied, pending and incomplete migrations.                            |
-| `migrate`            | Apply pending migrations in their configured transaction groups.            |
-| `rollback`           | Run the latest applied migration's `down.sql`.                              |
-| `drift`              | Check the live database for unexpected schema changes.                      |
-| `verify`             | Test installation, upgrade and rollback in disposable databases.            |
-| `adopt`              | Record an existing database at a verified migration boundary.               |
-| `discard [id]`       | Remove the latest local migration if it hasn't been applied.                |
-| `squash <name>`      | Replace local migration history with a baseline.                            |
-| `repair <id>`        | Verify the database state after an incomplete migration.                    |
-| `recover`            | Clean up files left by an interrupted generator.                            |
-| `profile`            | Browse requests and timings from a running profiler.                        |
-| `advise [plan.json]` | Suggest indexes from saved plans or live traces.                            |
+| Command              | What it does                                                                                  |
+| -------------------- | --------------------------------------------------------------------------------------------- |
+| `init [directory]`   | Create missing project files and rules for coding agents. Keep an existing schema and config. |
+| `agents [directory]` | Write or refresh the rules for coding agents in `AGENTS.md` and the project's agent files.    |
+| `pull [file]`        | Read a live database into a schema module. The default file is `src/database/schema.ts`.      |
+| `inspect [table]`    | Browse fields, relations, indexes and generated SQL.                                          |
+| `graph [file]`       | Print Mermaid or write a diagram or offline HTML browser.                                     |
+| `diff`               | Compare the TypeScript schema with the last local snapshot.                                   |
+| `generate <name>`    | Write SQL and update the local snapshot and journal.                                          |
+| `lint`               | Check saved SQL and changes that still need a migration.                                      |
+| `status`             | List applied, pending and incomplete migrations.                                              |
+| `migrate`            | Apply pending migrations in their configured transaction groups.                              |
+| `rollback`           | Run the latest applied migration's `down.sql`.                                                |
+| `drift`              | Check the live database for unexpected schema changes.                                        |
+| `verify`             | Test installation, upgrade and rollback in disposable databases.                              |
+| `adopt`              | Record an existing database at a verified migration boundary.                                 |
+| `discard [id]`       | Remove the latest local migration if it hasn't been applied.                                  |
+| `squash <name>`      | Replace local migration history with a baseline.                                              |
+| `repair <id>`        | Verify the database state after an incomplete migration.                                      |
+| `recover`            | Clean up files left by an interrupted generator.                                              |
+| `profile`            | Browse requests and timings from a running profiler.                                          |
+| `advise [plan.json]` | Suggest indexes from saved plans or live traces.                                              |
+| `help [command]`     | List the commands, or show one command's flags and an example.                                |
 
 ## Flags
 
 ### Project and output
 
-| Flag                           | Use                                                                                                                |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `--config <file>`              | Load a config other than `symmetria.config.ts`.                                                                    |
-| `--dir <directory>`            | Override the migrations directory relative to the working directory. Config paths are relative to the config file. |
-| `--database-url <url>`         | Override `databaseUrl` and `DATABASE_URL`. Use `postgres://` or `postgresql://` for TCP connections.               |
-| `--json`                       | Print one JSON object. On failure the command prints `{"error":{"message":"…"}}` and exits with code 1.            |
-| `--no-interactive`             | Disable the dashboard, interactive browser and rename questions.                                                   |
-| `--no-color`, `--no-animation` | Disable color or the logo and spinner.                                                                             |
-| `--help`, `-h`                 | Show commands and options.                                                                                         |
-| `--version`, `-v`              | Print the installed Kit version.                                                                                   |
+| Flag                           | Use                                                                                                                              |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `--config <file>`              | Load a config other than `symmetria.config.ts`.                                                                                  |
+| `--dir <directory>`            | Override the migrations directory relative to the working directory. Config paths are relative to the config file.               |
+| `--database-url <url>`         | Override `databaseUrl` and `DATABASE_URL`. Use `postgres://` or `postgresql://` for TCP connections.                             |
+| `--json`                       | Print one JSON object. On failure the command prints `{"error":{"message":"…"}}` and exits with code 1.                          |
+| `--no-interactive`             | Disable the dashboard, interactive browser and rename questions.                                                                 |
+| `--ai <list>`                  | Choose the agent files `init` and `agents` write: `agents`, `claude`, `cursor`, `copilot`, `windsurf`, `gemini`, `zed` or `all`. |
+| `--no-ai`                      | Keep `init` from writing rules for coding agents.                                                                                |
+| `--no-color`, `--no-animation` | Disable color or the logo and spinner.                                                                                           |
+| `--help`, `-h`                 | Show commands and options. After a command, show that command's flags and an example.                                            |
+| `--version`, `-v`              | Print the installed Kit version.                                                                                                 |
 
 ### Generate and review
 
-| Flag                   | Use                                                                                                                                                          |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--sql`                | Print executable SQL with `diff`.                                                                                                                            |
-| `--diff <file.json>`   | Supply rename hints and `USING` conversions to `generate`, `diff` or `lint`.                                                                                 |
-| `--empty`              | Generate an editable migration with empty SQL files.                                                                                                         |
-| `--allow-destructive`  | Allow drops and narrowing type changes during generation.                                                                                                    |
-| `--online`             | Plan concurrent indexes and phased validation with `generate`, `diff` or `lint`.                                                                             |
-| `--transaction <mode>` | Choose `batch`, `each` or `none` when generating a migration.                                                                                                |
-| `--pending`            | Lint only the migrations still pending in the target database.                                                                                               |
-| `--strict`             | Fail on any finding from `lint` or `drift`.                                                                                                                  |
-| `--force`              | Overwrite `pull` or `graph` output. For `discard`, confirm an edited file can be lost or that no database has applied the migration when none is configured. |
-| `--allow-custom-sql`   | Let `squash` drop SQL the generator didn't write, including edits and seed data.                                                                             |
+| Flag                   | Use                                                                                                                                                                                                                         |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--sql`                | Print executable SQL with `diff`.                                                                                                                                                                                           |
+| `--diff <file.json>`   | Supply rename hints and `USING` conversions to `generate`, `diff` or `lint`.                                                                                                                                                |
+| `--rename <hint>`      | Give `generate`, `diff` or `lint` one rename: `table.old=new` for a column or `old=new` for a table. Repeat it for more.                                                                                                    |
+| `--check`              | Make `diff` exit with code 1 when the schema has changes that no migration covers.                                                                                                                                          |
+| `--empty`              | Generate an editable migration with empty SQL files.                                                                                                                                                                        |
+| `--allow-destructive`  | Allow drops and narrowing type changes during generation.                                                                                                                                                                   |
+| `--online`             | Plan concurrent indexes and phased validation with `generate`, `diff` or `lint`.                                                                                                                                            |
+| `--transaction <mode>` | Choose `batch`, `each` or `none` when generating a migration.                                                                                                                                                               |
+| `--pending`            | Lint only the migrations still pending in the target database.                                                                                                                                                              |
+| `--strict`             | Fail on any finding from `lint` or `drift`.                                                                                                                                                                                 |
+| `--force`              | Overwrite the file you name for `pull` or `graph` (`pull` without a file name never replaces one). For `discard`, confirm an edited file can be lost or that no database has applied the migration when none is configured. |
+| `--allow-custom-sql`   | Let `squash` drop SQL the generator didn't write, including edits and seed data.                                                                                                                                            |
 
 ### Apply, verify and recover
 
@@ -231,11 +255,16 @@ for config names and
 ## Deployment controls
 
 1. **Review the change.** `diff --sql` compares code with the local snapshot.
-   Use `--diff` to describe a rename. Without a hint a rename can look like
-   dropping one column and creating another.
+   Use `--rename posts.title=headline` to describe a rename. Without a hint a
+   rename can look like dropping one column and creating another. In CI,
+   `diff --check` fails when a schema edit has no migration.
 2. **Review the files.** `lint` reads `up.sql`, including hand edits. It fails
    on destructive or blocking statements. `lint --strict` also fails on
-   cautions.
+   cautions. A statement you have checked takes a
+   `-- symmetria: reviewed: <reason>` line directly above it, with no empty line
+   between them, or at the end of its own line; lint then lists it apart and no
+   longer counts it. A note marks one statement, and lint reports a note that
+   marks none. Add the note before the migration is applied.
 3. **Rehearse the migration.** `verify --verify-url "$VERIFY_DATABASE_URL"`
    creates, tests and drops temporary databases. The verification role needs
    `CREATEDB`. Add fixture rows and assertions to test what happens to data.
@@ -284,6 +313,46 @@ for choosing a snapshot or verification server.
   <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/nokturnal3301/symmetria/main/docs/assets/migration-recovery.png">
   <img src="https://raw.githubusercontent.com/nokturnal3301/symmetria/main/docs/assets/migration-recovery.gif" width="1280" alt="A concurrent unique index fails on duplicates. A verified repair permits a retry.">
 </picture>
+
+## AI coding agents
+
+A coding agent that has learned Prisma or Drizzle writes their API into a
+Symmetria project. `init` adds a block of twelve rules to `AGENTS.md`, creating
+the file if needed, and to the agent files the project already has:
+
+| `--ai` name | File                                                               |
+| ----------- | ------------------------------------------------------------------ |
+| `agents`    | `AGENTS.md`                                                        |
+| `claude`    | `CLAUDE.md` or `.claude/CLAUDE.md`, unless it imports `@AGENTS.md` |
+| `cursor`    | `.cursor/rules/symmetria.mdc` and `.cursorrules`                   |
+| `copilot`   | `.github/copilot-instructions.md`                                  |
+| `windsurf`  | `.windsurfrules`                                                   |
+| `gemini`    | `GEMINI.md`                                                        |
+| `zed`       | `.rules`                                                           |
+
+The block stands between `<!-- symmetria:start -->` and
+`<!-- symmetria:end -->`, each on a line of its own; the rest of each file stays
+as you wrote it, character for character.
+
+```sh
+npx --package symmetria-kit symmetria agents
+npx --package symmetria-kit symmetria agents --ai agents,claude
+npx --package symmetria-kit symmetria init --no-ai
+```
+
+`agents` writes or refreshes the block, for example after an upgrade. `--ai`
+names the files to write and creates the ones that are missing; a file that
+already carries the block is refreshed either way. A file that cannot take the
+block (it is not UTF-8, its block is damaged, it cannot be written) is left as
+it is and reported with what to do, the other files are still written, and the
+exit code is 1. A directory with a rules file's name and a link that leads out
+of the project are skipped with a note. None of this stops `init` from creating
+the project. The rules point to the cheat sheet of the installed version,
+`node_modules/symmetria/AGENTS.md`; `node_modules/symmetria-kit/AGENTS.md`
+covers the migration commands. The documentation is also published as text for
+agents: [llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt),
+[llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt) and
+[llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt).
 
 ## Schema diagrams
 

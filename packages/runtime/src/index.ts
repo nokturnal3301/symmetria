@@ -58,7 +58,10 @@ export {
   SerializationFailure,
   DeadlockDetected,
   ConnectionError,
+  ValueError,
+  type ValueProblem,
 } from "./errors";
+export { callSites } from "./call-site";
 
 export {
   table,
@@ -102,6 +105,7 @@ export {
 export { schema } from "./schema/model";
 export type {
   Database,
+  DatabaseTable,
   TransactionDatabase,
   Transaction,
   SchemaOptions,
@@ -124,6 +128,8 @@ export {
   maximum,
   coalesce,
   dateTrunc,
+  now,
+  today,
   searchDocument,
   sql,
   defaultValue,
@@ -147,6 +153,30 @@ export type {
   QueryExecutor,
   ExecutionResult,
 } from "./query/select";
+
+export type { InferSource, InferOptions } from "./query/select/types";
+export type {
+  UuidColumn,
+  IdentityColumn,
+  IntegerColumn,
+  BigintColumn,
+  TimestampWithTimeZoneColumn,
+  FloatColumn,
+  StringColumn,
+  DateColumn,
+  JsonbColumn,
+  SchemaJsonbColumn,
+  VarcharMetadata,
+  NumericMetadata,
+} from "./schema/column";
+export type {
+  TablePrimaryKey,
+  TableUniqueKeys,
+  TableRelations,
+  TableSearches,
+  JunctionTable,
+  WithoutPrimaryKey,
+} from "./schema/table";
 
 export type { Codec } from "./query/codecs";
 
@@ -176,6 +206,10 @@ export { prepare, type PreparedQuery } from "./query/select/prepared";
 
 export type {
   Parameter,
+  Condition,
+  TextOperand,
+  TextMatchOptions,
+  IntervalOperand,
   DateTruncUnit,
   DateTruncOptions,
   SearchOptions,
@@ -221,3 +255,67 @@ export {
   type ProfiledRequest,
   type ProfiledQuery,
 } from "./observability/profiling";
+
+/**
+ * The names TypeScript writes when a project emits declaration files
+ * (`declaration: true`, project references) for the tables, schema, shapes
+ * and queries it exports. A `.d.ts` can only mention what this entry exports,
+ * so they are exported; they are not an API to write by hand. `Infer*`,
+ * `Query` and the table and database handles are.
+ */
+export type {
+  EnumerationColumn,
+  TimestamptzColumn,
+  ValueBrand,
+} from "./schema/column";
+export type {
+  ReferenceBuilder,
+  SelfReference,
+  JunctionColumns,
+} from "./schema/table";
+export type { LinkMetadata, LinkOptions } from "./schema/links";
+export type {
+  ManySlot,
+  OneSlot,
+  SlotVariants,
+  SelfRelationChain,
+  Claim,
+  SelfSlotReference,
+} from "./schema/slots";
+export type {
+  NormalizedTables,
+  AutoJunctions,
+  RelationGraph,
+} from "./schema/graph";
+export type { QueryRows } from "./schema/database";
+export type {
+  BooleanColumn,
+  DateTraits,
+  RowTraits,
+} from "./query/expressions";
+export type { JsonPathColumn } from "./query/expressions/column-types";
+export type { SqlTemplate } from "./query/expressions/sql";
+export type {
+  SourceColumn,
+  NestedColumn,
+  NestedResult,
+  NamedRelation,
+  ForeignKeyReference,
+  QueryColumns,
+  RelatedColumns,
+  RootScope,
+  OptionsQuery,
+  AliasedSource,
+  DerivedQuery,
+  KeyLookup,
+  QueryTable,
+  TableSearchQuery,
+  SearchRows,
+} from "./query/select/types";
+export type { ReusableShape } from "./query/select/projections";
+export type { TableSource } from "./query/plan/types";
+export type {
+  Mutation,
+  NestedInsertQuery,
+  TableMutations,
+} from "./query/write/types";

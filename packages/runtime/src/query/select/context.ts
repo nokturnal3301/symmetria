@@ -21,10 +21,19 @@ import {
   type Predicate,
   type SelectedColumn,
 } from "../expressions";
+import {
+  pauseCollecting,
+  resumeCollecting,
+  startCollecting,
+  stopCollecting,
+  unusedConditions,
+  type BuiltConditions,
+} from "../expressions/core";
 import { jsonRowCodec } from "../codecs/json";
 import { queryOccurrence } from "../plan/occurrence";
 import {
   mergeBindings,
+  writtenSource,
   type SelectPlan,
   type TableBinding,
 } from "../plan/types";
@@ -46,8 +55,43 @@ import {
   readSelection,
   shapeFrame,
 } from "./scope";
-import { applyShape } from "./shape";
+import { applyShape, refuseUngrouped } from "./shape";
 import { RELATION_SOURCE, type RuntimeScope } from "./types";
+
+/** How the reserved alias of every relation path starts. */
+const PATH_ALIAS = "__symmetria_path_";
+
+const pathNames = new Map<string, Map<string, string>>();
+
+/**
+ * What a statement calls a path of several relations: `project_org` for the
+ * organisation of the project. A schema has few such paths, so each name is
+ * built once and the same string is handed out again.
+ */
+const pathName = (path: string, relation: string): string => {
+  let names = pathNames.get(path);
+
+  if (!names) {
+    if (pathNames.size >= 1024) {
+      return `${path}_${relation}`;
+    }
+
+    names = new Map();
+    pathNames.set(path, names);
+  }
+
+  let name = names.get(relation);
+
+  if (name === undefined) {
+    name = `${path}_${relation}`;
+
+    if (names.size < 256) {
+      names.set(relation, name);
+    }
+  }
+
+  return name;
+};
 
 const memberNameCache = new WeakMap<TableSnapshot, readonly string[]>();
 const aggregatePrototypes = new WeakMap<TableSnapshot, object>();
@@ -289,6 +333,8 @@ export const createContext = (
             property,
             alias,
             Object.keys(context.bindings()),
+            // A statement calls the relation's rows by the relation's name.
+            property,
           );
 
           const first = joined.joins[0]!;
@@ -337,8 +383,19 @@ export const createContext = (
             : uniqueAlias(
                 depth ? `__symmetria_path_${depth}_` : "__symmetria_path_",
               );
+          // A statement calls a path by its relations: `assignee`, and
+          // `project_org` for the organisation of the project.
+          const deeper =
+            !customAlias &&
+            binding.readable !== undefined &&
+            binding.alias.startsWith(PATH_ALIAS);
+          const readable = customAlias
+            ? undefined
+            : deeper
+              ? pathName(binding.readable!, property)
+              : property;
           context.plan = filter
-            ? joinFilteredPath(context, filter, alias)
+            ? joinFilteredPath(context, filter, alias, readable)
             : joinRelation(
                 registry,
                 context.plan,
@@ -346,7 +403,16 @@ export const createContext = (
                 binding.alias,
                 property,
                 alias,
+                undefined,
+                readable,
               );
+
+          // An error names a path as the query wrote it, `project.org.name`.
+          // One relation deep that is the readable name; a longer path is
+          // kept for it here, so the usual query records nothing.
+          if (deeper) {
+            writtenSource(context.plan.bindings[alias]!, binding, property);
+          }
 
           return columnsFor(context.plan.bindings[alias]!);
         };
@@ -365,6 +431,8 @@ export const createContext = (
 
           const evaluate = <Result>(
             callback: (columns: RuntimeScope[string]) => Result,
+            /** The callback returns conditions: the ones it builds are collected. */
+            filter = false,
           ) => {
             const nested = createContext(
               registry,
@@ -373,6 +441,11 @@ export const createContext = (
               depth + 1,
             );
             let result: Result;
+            let conditions: BuiltConditions = null;
+            // A filter's conditions are collected, to check once its result
+            // is read. An aggregate's callback returns a column: a condition
+            // it builds belongs to no filter callback around it.
+            const collecting = filter ? startCollecting() : pauseCollecting();
 
             // The relation named again inside its own quantifier reads
             // sources of its own, as inside its first shape.
@@ -384,9 +457,15 @@ export const createContext = (
               );
             } finally {
               shaping -= 1;
+
+              if (filter) {
+                conditions = stopCollecting(collecting);
+              } else {
+                resumeCollecting(collecting);
+              }
             }
 
-            return { nested, result };
+            return { nested, result, conditions };
           };
 
           const quantified = (
@@ -406,7 +485,22 @@ export const createContext = (
             }
 
             if (callback) {
-              const { nested, result } = evaluate(callback);
+              const {
+                nested,
+                result,
+                conditions: built,
+              } = evaluate(callback, true);
+              // Nothing reads a result that is no condition (`!condition`
+              // is false): what the callback built is reported first.
+              if (!result) {
+                unusedConditions(
+                  built,
+                  `${property}.${mode}()`,
+                  result,
+                  callback,
+                );
+              }
+
               // A list is its predicates joined by AND, as in `where`.
               const conditions =
                 mode === "every"
@@ -421,6 +515,13 @@ export const createContext = (
                       },
                     ]
                   : readShapePredicates(result);
+
+              unusedConditions(
+                built,
+                `${property}.${mode}()`,
+                result,
+                callback,
+              );
               query = freeze({
                 ...nested.plan,
                 predicates: freeze([...nested.plan.predicates, ...conditions]),
@@ -574,6 +675,10 @@ export const createContext = (
                     Object.keys(callback).every((key) => key === "where"),
                 );
               }
+
+              // A relation's rows are read as this call shapes them: no
+              // later call adds a groupBy.
+              refuseUngrouped(query);
 
               return createExpression({
                 outputName: selectedAlias,

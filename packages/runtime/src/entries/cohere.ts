@@ -24,12 +24,18 @@ const SIZES: Readonly<Record<string, number>> = {
 };
 
 export type CohereOptions = RequestOptions & {
+  /** The key to send; `COHERE_API_KEY` is read without it. */
   readonly apiKey?: string;
   /** Embedding length; sent as `output_dimension`, which embed-v4.0 accepts. */
   readonly size?: number;
+  /** Another address for the same API, such as a gateway. */
   readonly baseUrl?: string;
 };
 
+/**
+ * A Cohere embedding model by its name, for a table's `.search()`: call the
+ * result with the columns whose text describes a row.
+ */
 export const cohere = (model: string, options: CohereOptions = {}) => {
   const size = options.size ?? SIZES[model];
 
@@ -74,5 +80,17 @@ export const cohere = (model: string, options: CohereOptions = {}) => {
   );
 };
 
+/**
+ * Cohere's `embed-v4.0`, 1,536 numbers for each text; the key is read from
+ * `COHERE_API_KEY`.
+ *
+ * @example
+ * import { embedV4 } from "symmetria/cohere";
+ * table({ id: int.auto, body: text }).search(({ body }) => ({ about: { meaning: embedV4(body) } }));
+ */
 export const embedV4 = cohere("embed-v4.0");
+/**
+ * Cohere's `embed-multilingual-v3.0`, 1,024 numbers for each text; used
+ * like `embedV4`.
+ */
 export const embedMultilingualV3 = cohere("embed-multilingual-v3.0");

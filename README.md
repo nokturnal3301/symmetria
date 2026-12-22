@@ -5,7 +5,7 @@
 <h1 align="center">Symmetria</h1>
 
 <p align="center">
-  <strong>A TypeScript query builder for PostgreSQL.</strong><br>
+  <strong>A type-safe, SQL-first query builder for PostgreSQL and TypeScript.</strong><br>
   Select the fields you want, including nested collections. PostgreSQL returns them in one statement.<br>
   Node.js · Bun · ESM
 </p>
@@ -18,14 +18,26 @@
   <a href="examples/README.md">Examples</a>
 </p>
 
-**[Symmetria Kit](#symmetria-kit)** imports your PostgreSQL schema, generates
-SQL migrations and tests upgrades and rollbacks. Trace a slow request, inspect
-its query plan and get index suggestions in the same terminal.
+Symmetria covers the work you would give to an ORM: declare tables and relations
+once in TypeScript, read related and nested rows with inferred result types,
+write in transactions and generate SQL migrations from the same schema.
+Full-text search and pgvector queries use that schema too, and `toSQL()` shows
+the statement of a query before it runs.
+
+**[Symmetria Kit](#symmetria-kit)** is the migration CLI. It imports your
+PostgreSQL schema, generates SQL migrations and tests upgrades and rollbacks.
+Trace a slow request, inspect its query plan and get index suggestions in the
+same terminal.
 
 **[Benchmarks](#performance)** · In our PostgreSQL test, Symmetria typically
 took **1.036 ms**<!-- benchmark:nested --> to fetch 50 users, up to three posts
 each and their tags.
 [Compare with hand-written SQL, Drizzle, Kysely and Prisma](benchmarks/report/README.md).
+
+**[AI coding agents](#ai-coding-agents)** · `symmetria init` writes Symmetria's
+rules into `AGENTS.md`, the package ships a cheat sheet, and
+[llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) lists every guide
+as plain Markdown.
 
 ## Schema and query
 
@@ -199,7 +211,8 @@ export const appSchema = schema({ users, posts });
 ```
 
 The `latest` index lets PostgreSQL find published posts for one author in
-descending ID order.
+descending ID order. It starts with `authorId`, so `author` gets no separate
+index.
 
 Generate the migration, review `migrations/000001_initial/up.sql`, then apply
 it:
@@ -254,11 +267,12 @@ SELECT id, 'Unfinished draft' FROM users WHERE email = 'ada@example.com';
 
 ### Existing database
 
-In a fresh project, run `pull` **before** `init`. Review the generated table
-names and warnings. `init` uses the imported schema for the connection.
+In a fresh project, run `pull` **before** `init`. It writes
+`src/database/schema.ts`: review the table names and warnings. `init` uses the
+imported schema for the connection.
 
 ```sh
-npx --package symmetria-kit symmetria pull src/database/schema.ts
+npx --package symmetria-kit symmetria pull
 npx --package symmetria-kit symmetria init
 npx --package symmetria-kit symmetria drift --strict
 ```
@@ -379,6 +393,7 @@ individual commands in package scripts and CI:
 | Task                                                                  | Command                    | What you get                                                    |
 | --------------------------------------------------------------------- | -------------------------- | --------------------------------------------------------------- |
 | [Import existing tables](#existing-database)                          | `symmetria pull`           | TypeScript declarations for your PostgreSQL schema.             |
+| [Brief a coding agent](#ai-coding-agents)                             | `symmetria agents`         | Symmetria's rules in `AGENTS.md` and the project's agent files. |
 | [Explore relations](docs/reference.md#diff-and-inspect)               | `symmetria inspect`        | A browser for fields, foreign keys, indexes and SQL.            |
 | [Preview a rollout](#migrations-you-can-read)                         | `symmetria migrate --plan` | Pending statements and transaction boundaries before execution. |
 | [Test an upgrade](docs/reference.md#disposable-database-verification) | `symmetria verify`         | A rehearsal of migrations and rollback in disposable databases. |
@@ -475,6 +490,37 @@ A concurrent index build runs outside a transaction. A failed migration stays
 </details>
 
 See the [Kit guide](packages/kit/README.md) for commands, flags and recovery.
+
+## AI coding agents
+
+A coding agent knows Prisma and Drizzle better than Symmetria and tends to write
+their API. Four things keep it on track:
+
+- **A cheat sheet.** [One page](docs/agents.md) of tested Symmetria code and the
+  mistakes to avoid. It ships in the package as
+  `node_modules/symmetria/AGENTS.md`, so an agent reads the version you have
+  installed.
+- **Rules in your project.** `symmetria init` adds a short block of rules to
+  `AGENTS.md` and to the agent files the project already has: `CLAUDE.md`,
+  `GEMINI.md` and the rule files of Cursor, Copilot, Windsurf and Zed.
+  `symmetria agents` refreshes the block after an upgrade, and `init --no-ai`
+  leaves it out. See
+  [rules for coding agents](docs/reference.md#rules-for-coding-agents).
+- **Examples on hover.** The type declarations in the package carry a
+  description and a tested example for the public API. An editor shows them when
+  you hover over a function or a method, and an agent that reads the `.d.ts`
+  files finds them next to the signature.
+- **Errors that say what to write.** A call in another library's shape, such as
+  `where: { views: { gt: 10 } }` or `findMany()`, throws with the Symmetria form
+  in its message.
+- **The documentation as text.**
+  [llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) links every
+  page as Markdown.
+  [llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt)
+  holds setup, the core concepts and the everyday reference in one file of about
+  28,000 tokens, and
+  [llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt) the
+  whole documentation.
 
 ## Search, vectors and tables without keys
 

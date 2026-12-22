@@ -14,9 +14,15 @@ import {
   sql,
   and,
   or,
+  createDatabase,
   type SelectedColumn,
 } from "../../packages/runtime/src";
-import { testDatabase } from "./postgres";
+import {
+  postgres,
+  searchPathURL,
+  testDatabase,
+  testStringMode,
+} from "./postgres";
 
 const original = { first: 1, last: [2, false] };
 const reordered = { last: [2, false], first: 1 };
@@ -1283,6 +1289,427 @@ export const queryJsonSemanticsTests = (): void => {
       await close();
     }
   }, 20_000);
+
+  test("a jsonb path is compared in order as NULLIF(path, 'null'::jsonb) is, and the index declared on the path serves it, also in a plan made before any value", async () => {
+    const local = schema({
+      docs: table({
+        id: int,
+        info: jsonb<{
+          k?: unknown;
+          m?: unknown;
+          rare?: unknown;
+          "it's"?: { "a\\b"?: unknown };
+        }>().nullable,
+        tags: text.array.nullable,
+      }).indexes((doc) => ({
+        byKey: index(doc.info.path("k")),
+        byDeep: index(doc.info.path("it's", "a\\b")),
+        byFirst: index(doc.tags.path(0)),
+        rare: index(doc.id).where(doc.info.path("rare").isNot(null)),
+      })),
+    });
+    const { database, driver, close } = await testDatabase({
+      url: process.env.SYMMETRIA_TEST_DATABASE_URL!,
+      schema: local,
+    });
+    const rowsOf = (result: unknown) =>
+      (Array.isArray(result)
+        ? result
+        : (result as { rows: unknown[] }).rows) as Record<string, unknown>[];
+    const rows = async (sql: string, parameters: unknown[] = []) =>
+      rowsOf(await driver.execute({ sql, parameters }));
+
+    try {
+      // A key that is missing, JSON null, a number, a string, a boolean, an
+      // empty and a filled array, an object; a document that is SQL NULL or
+      // JSON null.
+      await rows(
+        `INSERT INTO docs SELECT g, CASE WHEN g % 97 = 0 THEN NULL WHEN g % 89 = 0 THEN 'null'::jsonb WHEN g % 83 = 0 THEN '{"k":null,"m":5}'::jsonb WHEN g % 79 = 0 THEN '{"k":[],"m":null}'::jsonb WHEN g % 73 = 0 THEN '{"k":[1,2],"m":[]}'::jsonb WHEN g % 71 = 0 THEN '{"k":{"a":1}}'::jsonb WHEN g % 67 = 0 THEN '{"k":true,"m":"x"}'::jsonb WHEN g % 61 = 0 THEN jsonb_build_object('k', 'text ' || (g % 9), 'm', 'text 4') WHEN g % 7 = 0 THEN jsonb_build_object('m', g % 50) ELSE jsonb_build_object('k', g % 2000, 'm', g % 1500, 'it''s', jsonb_build_object('a\\b', g % 500)) || CASE WHEN g % 1000 = 1 THEN '{"rare":1}'::jsonb ELSE '{}'::jsonb END END, CASE WHEN g % 11 = 0 THEN NULL ELSE ARRAY['t' || (g % 300), 'x'] END FROM generate_series(1, 20000) g`,
+      );
+      await rows("ANALYZE docs");
+      type Options = NonNullable<Parameters<typeof database.docs>[1]>;
+      // The columns of a written row, which a read row's columns also are.
+      type Doc = Pick<
+        Parameters<
+          Extract<
+            Parameters<ReturnType<typeof database.docs.update>["where"]>[0],
+            (...args: never[]) => unknown
+          >
+        >[0],
+        "info" | "tags"
+      >;
+      type Condition = (doc: Doc) => ReturnType<typeof not>;
+      const ids = async (where: Condition) =>
+        (await database.docs((doc) => ({ id: doc.id }), { where }))
+          .map((row) => row.id)
+          .sort((first, second) => first - second);
+      const hand = async (condition: string, parameters: unknown[] = []) =>
+        (
+          await rows(
+            `SELECT id FROM docs WHERE ${condition} ORDER BY id`,
+            parameters,
+          )
+        ).map((row) => row.id as number);
+      const key = "NULLIF(info #> '{k}', 'null'::jsonb)";
+
+      // The same rows, the same TRUE, FALSE and NULL as the NULLIF() form
+      // earlier versions sent, under not() and in a selected value too.
+      for (const [condition, reference] of [
+        [(doc) => doc.info.path("k").above(1990), `${key} > '1990'`],
+        [(doc) => doc.info.path("k").atLeast(1990), `${key} >= '1990'`],
+        [(doc) => doc.info.path("k").below(3), `${key} < '3'`],
+        [(doc) => doc.info.path("k").atMost(3), `${key} <= '3'`],
+        [(doc) => doc.info.path("k").above([]), `${key} > '[]'`],
+        [(doc) => doc.info.path("k").atMost([]), `${key} <= '[]'`],
+        [(doc) => doc.info.path("k").below("text 4"), `${key} < '"text 4"'`],
+        [(doc) => doc.info.path("k").atLeast(true), `${key} >= 'true'`],
+        [(doc) => doc.info.path("k").above([1]), `${key} > '[1]'`],
+        [(doc) => doc.info.path("k").below({ a: 1 }), `${key} < '{"a":1}'`],
+        [
+          (doc) => doc.info.path("k").above(doc.info.path("m")),
+          `${key} > (info #> '{m}')`,
+        ],
+        [
+          (doc) => doc.info.path("k").atMost(doc.info.path("m")),
+          `${key} <= (info #> '{m}')`,
+        ],
+      ] as [Condition, string][]) {
+        expect(await ids(condition)).toEqual(await hand(reference));
+        expect(await ids((doc) => not(condition(doc)))).toEqual(
+          await hand(`NOT (${reference})`),
+        );
+        expect(await ids((doc) => sql<boolean>`NOT ${condition(doc)}`)).toEqual(
+          await hand(`NOT (${reference})`),
+        );
+        expect(
+          await database.docs(
+            (doc) => ({
+              id: doc.id,
+              value: sql<boolean | null>`${condition(doc as Doc)}`,
+            }),
+            { where: (doc) => doc.id.below(700), orderBy: (doc) => doc.id.asc },
+          ),
+        ).toEqual(
+          (
+            await rows(
+              `SELECT id, ${reference} AS value FROM docs WHERE id < 700 ORDER BY id`,
+            )
+          ).map((row) => ({
+            id: row.id as number,
+            value: row.value as boolean | null,
+          })),
+        );
+      }
+
+      // A write filtered by such a condition writes the rows a read finds.
+      for (const [condition, reference] of [
+        [(doc) => doc.info.path("k").above(1990), `${key} > '1990'`],
+        [
+          (doc) => not(doc.info.path("k").atMost(1990)),
+          `NOT (${key} <= '1990')`,
+        ],
+        [(doc) => doc.info.path("k").below(3), `${key} < '3'`],
+      ] as [Condition, string][]) {
+        await database
+          .$transaction(async (tx) => {
+            expect(
+              (
+                await tx.docs
+                  .update({ tags: [] })
+                  .where(condition)
+                  .returning((doc) => [doc.id])
+              )
+                .map((row) => row.id)
+                .sort((first, second) => first - second),
+            ).toEqual(await hand(reference));
+            throw new Error("rollback");
+          })
+          .catch((error: Error) => {
+            if (error.message !== "rollback") {
+              throw error;
+            }
+          });
+      }
+
+      // A bound known only when the query runs.
+      const above = prepare({ value: jsonb<unknown>() }, (p) =>
+        database.docs((doc) => ({ id: doc.id }), {
+          where: (doc) => doc.info.path("k").above(p.value),
+          orderBy: (doc) => doc.id.asc,
+        }),
+      );
+      const below = prepare({ value: jsonb<unknown>() }, (p) =>
+        database.docs((doc) => ({ id: doc.id }), {
+          where: (doc) => not(doc.info.path("k").below(p.value)),
+          orderBy: (doc) => doc.id.asc,
+        }),
+      );
+
+      for (const value of [1990, [], "text 4", true]) {
+        const text = JSON.stringify(value);
+
+        expect((await above({ value })).map((row) => row.id)).toEqual(
+          await hand(`${key} > '${text}'`),
+        );
+        expect((await below({ value })).map((row) => row.id)).toEqual(
+          await hand(`NOT (${key} < '${text}')`),
+        );
+      }
+
+      // The plan of a statement, made for its values or, as a prepared
+      // statement has it after several runs, before any value. Without
+      // sequential scans the question is whether an index can serve it.
+      type Compiled = { sql: string; parameters: readonly unknown[] };
+      const literal = (value: unknown) =>
+        `'${String(value).replaceAll("'", "''")}'`;
+      const plan = (mode: "custom" | "generic", compiled: Compiled) =>
+        driver.transaction(async (transaction) => {
+          await transaction.execute({
+            sql: `SET LOCAL plan_cache_mode = force_${mode}_plan`,
+            parameters: [],
+          });
+          await transaction.execute({
+            sql: "SET LOCAL enable_seqscan = off",
+            parameters: [],
+          });
+          await transaction.execute({
+            sql: `PREPARE path_plan AS ${compiled.sql}`,
+            parameters: [],
+          });
+
+          try {
+            return rowsOf(
+              await transaction.execute({
+                sql: `EXPLAIN (COSTS OFF) EXECUTE path_plan${compiled.parameters.length ? `(${compiled.parameters.map(literal).join(", ")})` : ""}`,
+                parameters: [],
+              }),
+            )
+              .map((row) => String(Object.values(row)[0]))
+              .join("\n");
+          } finally {
+            await transaction.execute({
+              sql: "DEALLOCATE path_plan",
+              parameters: [],
+            });
+          }
+        });
+      const query = (options: Options) =>
+        database.docs((doc) => ({ id: doc.id }), options).toSQL();
+
+      for (const mode of ["custom", "generic"] as const) {
+        for (const [options, served] of [
+          [{ where: (doc) => doc.info.path("k").is(500) }, "docs_by_key_idx"],
+          [
+            { where: (doc) => doc.info.path("k").in([500, 501]) },
+            "docs_by_key_idx",
+          ],
+          [
+            { where: (doc) => doc.info.path("k").between(500, 502) },
+            "docs_by_key_idx",
+          ],
+          [
+            { where: (doc) => doc.info.path("k").above(1995) },
+            "docs_by_key_idx",
+          ],
+          [
+            { where: (doc) => doc.info.path("k").atLeast(1995) },
+            "docs_by_key_idx",
+          ],
+          [{ where: (doc) => doc.info.path("k").below(3) }, "docs_by_key_idx"],
+          [{ where: (doc) => doc.info.path("k").atMost(3) }, "docs_by_key_idx"],
+          [
+            { orderBy: (doc) => doc.info.path("k").desc, limit: 5 },
+            "docs_by_key_idx",
+          ],
+          // Keys with a quote and a backslash, as the index declares them.
+          [
+            { where: (doc) => doc.info.path("it's", "a\\b").is(7) },
+            "docs_by_deep_idx",
+          ],
+          [
+            { where: (doc) => doc.info.path("it's", "a\\b").atLeast(498) },
+            "docs_by_deep_idx",
+          ],
+          // An array position is written as the index declares it, too.
+          [{ where: (doc) => doc.tags.path(0).is("t7") }, "docs_by_first_idx"],
+          // A partial index's condition has no bound key left to hide it.
+          [
+            {
+              where: (doc) => [
+                doc.info.path("rare").isNot(null),
+                doc.id.above(10),
+              ],
+            },
+            "docs_rare_idx",
+          ],
+        ] as [Options, string][]) {
+          const text = await plan(mode, query(options));
+
+          expect({ mode, plan: text }).toEqual({
+            mode,
+            plan: expect.stringContaining(served),
+          });
+          expect(text).not.toContain("Seq Scan");
+        }
+      }
+
+      // The rows are the ones a sequential scan finds.
+      expect(
+        await ids((doc) => doc.info.path("it's", "a\\b").atLeast(498)),
+      ).toEqual(
+        await hand(
+          `NULLIF(info #> ARRAY['it''s', 'a\\b'], 'null'::jsonb) >= '498'`,
+        ),
+      );
+      expect(
+        (
+          await database.docs((doc) => ({ id: doc.id }), {
+            where: (doc) => doc.tags.path(0).is("t7"),
+            orderBy: (doc) => doc.id.asc,
+          })
+        ).map((row) => row.id),
+      ).toEqual(await hand(`tags[1] = 't7'`));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test("a JSON path key taken from a caller reads that key and nothing else, with either reading of backslashes", async () => {
+    const local = schema({
+      docs: { id: int, info: jsonb<Record<string, string>>().nullable },
+    });
+    const { database, driver, namespace, close } = await testDatabase({
+      url: process.env.SYMMETRIA_TEST_DATABASE_URL!,
+      schema: local,
+    });
+    const url = new URL(searchPathURL(namespace));
+
+    // Where the server still allows it, a session that reads a backslash in
+    // a plain string literal as an escape.
+    url.searchParams.set(
+      "options",
+      `${url.searchParams.get("options")} -c standard_conforming_strings=${await testStringMode(driver)}`,
+    );
+
+    const legacy = postgres({ url: url.toString(), max: 1 });
+    const keys = [
+      "'",
+      "''",
+      "\\",
+      "\\'",
+      "'; DROP TABLE docs; --",
+      "\\'; DROP TABLE docs; --",
+      "x'::text]) IS NOT NULL OR TRUE --",
+      "$1",
+      "$1::text",
+      "",
+      " ",
+      "7",
+      "-1",
+      "1e3",
+      "ключ 🔑",
+      "a\nb\tc",
+      "*/ OR TRUE /*",
+      "k".repeat(255),
+      // Longer than a statement holds as text: bound, as every key was.
+      "k".repeat(256),
+      `'; DROP TABLE docs; --${"q".repeat(5000)}`,
+    ];
+
+    try {
+      await database.docs.insert([
+        ...keys.map((key, position) => ({
+          id: position + 1,
+          info: { [key]: `value ${position}` },
+        })),
+        { id: 900, info: { other: "value 0" } },
+        { id: 901, info: null },
+      ]);
+      // A document that is an array: a position, or its text, is an index.
+      await driver.execute({
+        sql: `INSERT INTO docs VALUES (902, '["zero", "one"]'::jsonb)`,
+        parameters: [],
+      });
+
+      for (const session of [driver, legacy]) {
+        const bound = createDatabase({ schema: local, driver: session });
+        const reference = async (condition: string, parameters: unknown[]) => {
+          const result = await session.execute({
+            sql: `SELECT id FROM docs WHERE ${condition} ORDER BY id`,
+            parameters,
+          });
+
+          return (
+            (Array.isArray(result) ? result : result.rows) as { id: number }[]
+          ).map((row) => row.id);
+        };
+        const key = (name: string) => name as never as "other";
+
+        for (const [position, name] of keys.entries()) {
+          // The row that holds the key, by the key's value.
+          expect(
+            await bound.docs(
+              (doc) => ({ id: doc.id, value: doc.info.path(key(name)) }),
+              {
+                where: (doc) =>
+                  doc.info.path(key(name)).is(`value ${position}`),
+              },
+            ),
+          ).toEqual([{ id: position + 1, value: `value ${position}` }]);
+          // Every condition finds what the same key finds as a bound value.
+          expect(
+            (
+              await bound.docs((doc) => ({ id: doc.id }), {
+                where: (doc) => doc.info.path(key(name)).isNot(null),
+                orderBy: (doc) => doc.id.asc,
+              })
+            ).map((row) => row.id),
+          ).toEqual(
+            await reference(
+              "NULLIF(info #> ARRAY[$1::text], 'null'::jsonb) IS NOT NULL",
+              [name],
+            ),
+          );
+          expect(
+            (
+              await bound.docs((doc) => ({ id: doc.id }), {
+                where: (doc) => doc.info.path(key(name)).atLeast("one"),
+                orderBy: (doc) => doc.info.path(key(name)).desc,
+              })
+            ).map((row) => row.id),
+          ).toEqual(
+            await reference(
+              `NULLIF(info #> ARRAY[$1::text], 'null'::jsonb) >= '"one"'`,
+              [name],
+            ),
+          );
+        }
+
+        // A position reads an array's element, and so does its text.
+        for (const position of [1, "1", "-1"]) {
+          expect(
+            await bound.docs((doc) => ({ id: doc.id }), {
+              where: (doc) => doc.info.path(key(position as string)).is("one"),
+            }),
+          ).toEqual([{ id: 902 }]);
+        }
+
+        // Text PostgreSQL holds in no value is bound and refused, as it was.
+        await expect(
+          bound
+            .docs((doc) => ({ id: doc.id }), {
+              where: (doc) => doc.info.path(key("a\0b")).is("x"),
+            })
+            .execute(),
+        ).rejects.toThrow(/0x00|null byte|NUL/i);
+        // Nothing but reads ran.
+        expect(await bound.docs.count()).toBe(keys.length + 3);
+      }
+    } finally {
+      await legacy.close();
+      await close();
+    }
+  }, 30_000);
 
   test("NaN and Infinity inside a JSON value are refused, never written or compared as JSON null", async () => {
     const local = schema({

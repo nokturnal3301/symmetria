@@ -345,11 +345,11 @@ const model = schema({ users, posts, logs });
   void patch;
   racing.results({ where: (result) => result.meta.contains({ driver: "x" }) });
 
-  // What the object forms refuse stays refused for such a table.
-  racing.results({
-    // @ts-expect-error no such column
-    where: { point: 25 },
-  });
+  // What the object forms refuse stays refused for such a table. Each call is
+  // on one line: TypeScript 5 and 6 report an unknown key of an options-only
+  // call on the table's name, TypeScript 7 on the key.
+  // @ts-expect-error no such column
+  racing.results({ where: { point: 25 } });
   racing.results({
     // @ts-expect-error the points are a number
     where: { points: "25" },
@@ -358,10 +358,8 @@ const model = schema({ users, posts, logs });
     // @ts-expect-error the constructor is text
     where: { constructor: 5 },
   });
-  racing.results({
-    // @ts-expect-error a relation is not a column
-    where: { valueOf: 1 },
-  });
+  // @ts-expect-error a relation is not a column
+  racing.results({ where: { valueOf: 1 } });
   racing.results({
     // @ts-expect-error a direction is "asc" or "desc"
     orderBy: { constructor: "up" },
@@ -396,6 +394,108 @@ const model = schema({ users, posts, logs });
     // @ts-expect-error the JSON key is text
     where: (result) => result.meta.contains({ constructor: 5 }),
   });
+}
+
+{
+  // Forms of other libraries on a write: type errors first, and messages
+  // with the form to write when they run.
+  const authors = table({
+    id: int.auto,
+    email: text.unique,
+    name: text,
+    posts: many,
+  });
+  const tags = table({ id: int.auto, label: text.unique, posts: many });
+  const articles = table({
+    id: int.auto,
+    title: text,
+    author: one(authors.posts),
+    tags: many(tags.posts),
+  });
+  const press = schema({ authors, tags, articles });
+
+  // @ts-expect-error a relation takes no bare key: authorId: 1 or author: { connect: 1 }
+  press.articles.insert({ title: "t", author: 1 });
+  press.articles.insert({
+    title: "t",
+    authorId: 1,
+    // @ts-expect-error nor a list of keys: tags: { connect: [1, 2] }
+    tags: [1, 2],
+  });
+  press.articles.insert({
+    title: "t",
+    author: {
+      connectOrCreate: {
+        // @ts-expect-error connectOrCreate takes the row itself, not { where, create }
+        where: { email: "a@b.c" },
+        create: { email: "a@b.c", name: "A" },
+      },
+    },
+  });
+  press.articles.insert({
+    title: "t",
+    authorId: 1,
+    tags: {
+      // @ts-expect-error in a list either
+      connectOrCreate: [{ where: { label: "sql" }, create: { label: "sql" } }],
+    },
+  });
+  // @ts-expect-error an update takes the table's own columns: authorId: 2
+  press.articles.update({ author: 2 }, { where: { id: 1 } });
+  // @ts-expect-error Drizzle's spelling: .onConflict("email").doNothing()
+  press.authors.insert({ email: "a@b.c", name: "A" }).onConflictDoNothing();
+  press.authors
+    .insert({ email: "a@b.c", name: "A" })
+    // @ts-expect-error Drizzle's spelling: .onConflict("email").doUpdate({ name: "New" })
+    .onConflictDoUpdate({ target: "email", set: { name: "New" } });
+  press.authors
+    .insert({ email: "a@b.c", name: "A" })
+    // @ts-expect-error Kysely's callback: the conflict key is a string
+    .onConflict((conflict: unknown) => conflict);
+  press.authors
+    .insert({ email: "a@b.c", name: "A" })
+    .onConflict("email")
+    // @ts-expect-error Knex's merge(): .doUpdate({ name: "New" })
+    .merge();
+  await press.$transaction(async (tx) => {
+    // @ts-expect-error a transaction rolls back when its callback throws
+    await tx.rollback();
+    // @ts-expect-error and commits when it returns
+    await tx.commit();
+  });
+
+  // The forms the messages name.
+  press.articles.insert({ title: "t", authorId: 1 });
+  press.articles.insert({ title: "t", author: { connect: 1 } });
+  press.articles.insert({
+    title: "t",
+    author: { connectOrCreate: { email: "a@b.c", name: "A" } },
+    tags: { connectOrCreate: [{ label: "sql" }], connect: [1, 2] },
+  });
+  press.articles.update({ authorId: 2 }, { where: { id: 1 } });
+  press.authors
+    .insert({ email: "a@b.c", name: "A" })
+    .onConflict("email")
+    .doNothing();
+  press.authors
+    .insert({ email: "a@b.c", name: "A" })
+    .onConflict("email")
+    .doUpdate({ name: "New" });
+  press.authors
+    .insert({ email: "a@b.c", name: "A" })
+    .onConflict("email")
+    .doUpdate("name");
+  press.authors.upsert({ email: "a@b.c", name: "A" }, { by: "email" });
+  const done: string = await press.$transaction(async (tx) => {
+    await tx.authors.insert({ email: "a@b.c", name: "A" });
+
+    if (Math.random() > 2) {
+      throw new Error("undo");
+    }
+
+    return "done";
+  });
+  void done;
 }
 
 {

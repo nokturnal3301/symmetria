@@ -4,12 +4,22 @@ import {
   table,
   prepare,
   lag,
+  maximum,
   searchDocument,
   int,
   text,
   bool,
+  sql,
   type CompiledQuery,
 } from "../../../packages/runtime/src";
+import type { TransactionDriver } from "../../../packages/runtime/src/entries/driver";
+import { callSites } from "../../../packages/runtime/src/call-site";
+import { queryError } from "../../../packages/runtime/src/driver/errors";
+import {
+  NotFoundError,
+  QueryError,
+  SymmetriaError,
+} from "../../../packages/runtime/src/errors";
 
 const users = table({ id: int.auto, name: text, active: bool.default(true) });
 const posts = table({ id: int.auto, title: text, author: users, version: int });
@@ -35,43 +45,39 @@ test("count() and exists() work on tables, filtered sources and lookups", async 
   const { database, last } = recording([{ count: "3" }]);
 
   expect(await database.posts.count()).toBe(3);
-  expect(last().sql).toBe(
-    'SELECT COUNT(*) AS "count"\nFROM "posts" AS "posts"',
-  );
+  expect(last().sql).toBe('SELECT COUNT(*) AS "count"\nFROM "posts"');
 
   await database.posts({ where: (post) => post.version.above(1) }).count();
   expect(last().sql).toBe(
-    'SELECT COUNT(*) AS "count"\nFROM "posts" AS "posts"\nWHERE "posts"."version" > $1',
+    'SELECT COUNT(*) AS "count"\nFROM "posts"\nWHERE "posts"."version" > $1',
   );
 
   // Limited, grouped or distinct sources count their result rows.
   await database.posts({ limit: 5 }).count();
   expect(last().sql).toBe(
-    'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "posts" AS "posts"\nLIMIT 5) AS "__symmetria_count"',
+    'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "posts"\nLIMIT 5) AS "__symmetria_count"',
   );
   await database
     .posts((post) => ({ title: post.title }), { distinct: true })
     .count();
   expect(last().sql).toContain(
-    'FROM (SELECT DISTINCT "posts"."title" AS "title"\nFROM "posts" AS "posts") AS "__symmetria_count"',
+    'FROM (SELECT DISTINCT "posts"."title" AS "title"\nFROM "posts") AS "__symmetria_count"',
   );
   // A locking source locks every row it counts, in its order.
   await database
     .posts({ orderBy: (post) => post.id.descending, forUpdate: true })
     .count();
   expect(last().sql).toBe(
-    'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "posts" AS "posts"\nORDER BY "posts"."id" DESC\nFOR UPDATE) AS "__symmetria_count"',
+    'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "posts"\nORDER BY "posts"."id" DESC\nFOR UPDATE) AS "__symmetria_count"',
   );
   await database
     .posts({ forUpdate: { skipLocked: true, of: ["posts"] } })
     .exists();
   expect(last().sql).toBe(
-    'SELECT 1 AS "present"\nFROM (SELECT 1 AS "present"\nFROM "posts" AS "posts"\nFOR UPDATE OF "posts" SKIP LOCKED) AS "__symmetria_exists"\nHAVING COUNT(*) > (0)',
+    'SELECT 1 AS "present"\nFROM (SELECT 1 AS "present"\nFROM "posts"\nFOR UPDATE OF "posts" SKIP LOCKED) AS "__symmetria_exists"\nHAVING COUNT(*) > (0)',
   );
   await database.posts({ orderBy: (post) => post.id.descending }).count();
-  expect(last().sql).toBe(
-    'SELECT COUNT(*) AS "count"\nFROM "posts" AS "posts"',
-  );
+  expect(last().sql).toBe('SELECT COUNT(*) AS "count"\nFROM "posts"');
 
   // Scoped databases keep their filters.
   await database
@@ -81,7 +87,7 @@ test("count() and exists() work on tables, filtered sources and lookups", async 
 
   await database.users.byId(7).exists();
   expect(last().sql).toBe(
-    'SELECT 1 AS "present"\nFROM "users" AS "users"\nWHERE "users"."id" = $1\nLIMIT 1',
+    'SELECT 1 AS "present"\nFROM "users"\nWHERE "users"."id" = $1\nLIMIT 1',
   );
   await database.users({ limit: 3 }).exists();
   expect(last().sql).toEndWith("LIMIT 1");
@@ -89,6 +95,35 @@ test("count() and exists() work on tables, filtered sources and lookups", async 
   expect(await populated.users.exists()).toBe(true);
   const { database: empty } = recording([]);
   expect(await empty.users.exists()).toBe(false);
+
+  // PostgreSQL answers a COUNT with one row, always: an executor that
+  // answers with none did not return the statement's result, and count()
+  // says so instead of reading the table as empty. It was a TypeError,
+  // "undefined is not an object (evaluating 'rows[0].count')".
+  const noRow =
+    "symmetria: count() received no row: a COUNT statement always answers with one row, so the executor did not return the statement's result. An executor that answers every statement with [] must answer this one with [{ count: 0 }]";
+  const failure = await empty.users.count().catch((error: unknown) => error);
+
+  expect(failure).toBeInstanceOf(SymmetriaError);
+  expect(failure).toMatchObject({
+    name: "SymmetriaError",
+    code: "SYMMETRIA_EXECUTOR_RESULT",
+    message: noRow,
+  });
+  await expect(empty.posts({ where: { id: 1 } }).count()).rejects.toThrow(
+    noRow,
+  );
+  await expect(
+    prepare({ id: int }, ({ id }) =>
+      empty.users((user) => ({ name: user.name }), {
+        where: (user) => user.id.is(id),
+      }),
+    ).count({ id: 1 }),
+  ).rejects.toThrow(noRow);
+  // A count of no rows is a row that says 0.
+  const { database: zero } = recording([{ count: "0" }]);
+
+  expect(await zero.users.count()).toBe(0);
 });
 
 test("prepared queries offer the query terminals", async () => {
@@ -101,14 +136,14 @@ test("prepared queries offer the query terminals", async () => {
 
   expect(await byName.one({ name: "Ada" })).toEqual({ id: 1, name: "Ada" });
   expect(last()).toEqual({
-    sql: 'SELECT "users"."id" AS "id", "users"."name" AS "name"\nFROM "users" AS "users"\nWHERE "users"."name" = $1\nLIMIT 2',
+    sql: 'SELECT "users"."id" AS "id", "users"."name" AS "name"\nFROM "users"\nWHERE "users"."name" = $1\nLIMIT 2',
     parameters: ["Ada"],
   });
   expect(await byName.first({ name: "Ada" })).toEqual({ id: 1, name: "Ada" });
   expect(last().sql).toEndWith("LIMIT 1");
   expect(await byName.exists({ name: "Ada" })).toBe(true);
   expect(last()).toEqual({
-    sql: 'SELECT 1 AS "present"\nFROM "users" AS "users"\nWHERE "users"."name" = $1\nLIMIT 1',
+    sql: 'SELECT 1 AS "present"\nFROM "users"\nWHERE "users"."name" = $1\nLIMIT 1',
     parameters: ["Ada"],
   });
 
@@ -121,7 +156,7 @@ test("prepared queries offer the query terminals", async () => {
   );
   expect(await countByName.count({ name: "Ada", size: 10 })).toBe(2);
   expect(lastCount()).toEqual({
-    sql: 'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "users" AS "users"\nWHERE "users"."name" = $1\nLIMIT $2) AS "__symmetria_count"',
+    sql: 'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "users"\nWHERE "users"."name" = $1\nLIMIT $2) AS "__symmetria_count"',
     parameters: ["Ada", 10],
   });
   expect(await countByName.exists({ name: "Ada", size: 10 })).toBe(true);
@@ -140,7 +175,7 @@ test("prepared queries offer the query terminals", async () => {
   );
   expect(await page.first({ size: 5 })).toEqual({ id: 1 });
   expect(lastLimited()).toEqual({
-    sql: 'SELECT "users"."id" AS "id"\nFROM "users" AS "users"\nORDER BY "users"."id" ASC\nLIMIT $1',
+    sql: 'SELECT "users"."id" AS "id"\nFROM "users"\nORDER BY "users"."id" ASC\nLIMIT $1',
     parameters: [1],
   });
   await expect(page.one({ size: 5 })).rejects.toMatchObject({
@@ -316,11 +351,356 @@ test("a query called with no arguments, as node:assert's rejects() calls it, run
   // The table handle selects nothing yet, so it rejects as when awaited.
   await rejects(
     database.users as unknown as () => Promise<unknown>,
-    /select fields in a shape/,
+    /db\.users is a table, not a query: awaiting it, compiling it or calling it without arguments reads no rows/,
   );
   // An explicit undefined shape is still refused where it is written.
   expect(() =>
     (query as unknown as (shape: unknown) => unknown)(undefined),
   ).toThrow("a shape requires a synchronous callback");
   expect(calls.length).toBe(4);
+});
+
+test("count() and exists() of a list drop the JOINs only its fields read when rowSecurity is false", async () => {
+  const orgs = table({ id: int.auto, name: text });
+  const members = table({ id: int.auto, name: text, org: orgs });
+  const tasks = table({
+    id: int.auto,
+    title: text,
+    owner: members,
+    reviewer: members.nullable.inverse("reviews"),
+    done: bool,
+  });
+  const listing = (options: { rowSecurity?: boolean } = {}) => {
+    const calls: CompiledQuery[] = [];
+    const database = schema(
+      { orgs, members, tasks },
+      {
+        ...options,
+        executor: async (query) => {
+          calls.push(query);
+
+          return [{ count: "3", present: 1 }];
+        },
+      },
+    );
+    return {
+      database,
+      last: () => calls.at(-1)!.sql,
+      list: (options: Record<string, unknown> = {}) =>
+        database.tasks(
+          (task) => ({
+            id: task.id,
+            owner: task.owner.name,
+            org: task.owner.org.name,
+            reviewer: task.reviewer.name,
+          }),
+          { where: { done: false }, ...options } as never,
+        ),
+    };
+  };
+  // The columns the option callbacks below read, as far as they read them.
+  type Name = { name: { is: (value: string) => unknown; asc: unknown } };
+  type Task = { owner: Name & { org: Name }; reviewer: Name };
+  const owner =
+    'INNER JOIN "members" AS "owner" ON "tasks"."owner_id" = "owner"."id"';
+  const org =
+    'INNER JOIN "orgs" AS "owner_org" ON "owner"."org_id" = "owner_org"."id"';
+  const reviewer =
+    'LEFT JOIN "members" AS "reviewer" ON "tasks"."reviewer_id" = "reviewer"."id"';
+
+  // The option left out: a policy may hide an owner or an org, and the task
+  // with it, so every JOIN of the list is counted through, as before.
+  const closed = listing();
+
+  expect(await closed.list().count()).toBe(3);
+  expect(closed.last()).toBe(
+    `SELECT COUNT(*) AS "count"\nFROM "tasks"\n${owner}\n${org}\n${reviewer}\nWHERE "tasks"."done" = $1`,
+  );
+  await closed.list().exists();
+  expect(closed.last()).toBe(
+    `SELECT 1 AS "present"\nFROM "tasks"\n${owner}\n${org}\n${reviewer}\nWHERE "tasks"."done" = $1\nLIMIT 1`,
+  );
+
+  // Required foreign keys prove the owner and its org exist; nothing but
+  // the fields read them, and count() has no fields.
+  const open = listing({ rowSecurity: false });
+
+  expect(await open.list().count()).toBe(3);
+  expect(open.last()).toBe(
+    'SELECT COUNT(*) AS "count"\nFROM "tasks"\nWHERE "tasks"."done" = $1',
+  );
+  expect(await open.list().exists()).toBe(true);
+  expect(open.last()).toBe(
+    'SELECT 1 AS "present"\nFROM "tasks"\nWHERE "tasks"."done" = $1\nLIMIT 1',
+  );
+  // A filter keeps the JOIN it reads and the JOINs that one is reached through.
+  await open.list({ where: (task: Task) => task.owner.name.is("Ada") }).count();
+  expect(open.last()).toBe(
+    `SELECT COUNT(*) AS "count"\nFROM "tasks"\n${owner}\nWHERE "owner"."name" = $1`,
+  );
+  await open
+    .list({ where: (task: Task) => task.owner.org.name.is("Acme") })
+    .count();
+  expect(open.last()).toBe(
+    `SELECT COUNT(*) AS "count"\nFROM "tasks"\n${owner}\n${org}\nWHERE "owner_org"."name" = $1`,
+  );
+  await open
+    .list({ where: (task: Task) => task.reviewer.name.is("Ada") })
+    .count();
+  expect(open.last()).toBe(
+    `SELECT COUNT(*) AS "count"\nFROM "tasks"\n${reviewer}\nWHERE "reviewer"."name" = $1`,
+  );
+  // A counted page keeps the JOIN its ordering reads.
+  await open.list({ orderBy: { id: "asc" }, limit: 5 }).count();
+  expect(open.last()).toBe(
+    'SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "tasks"\nWHERE "tasks"."done" = $1\nORDER BY "tasks"."id" ASC\nLIMIT 5) AS "__symmetria_count"',
+  );
+  await open
+    .list({
+      orderBy: (task: Task) => task.owner.name.asc,
+      limit: 5,
+    })
+    .count();
+  expect(open.last()).toBe(
+    `SELECT COUNT(*) AS "count"\nFROM (SELECT 1 AS "present"\nFROM "tasks"\n${owner}\nWHERE "tasks"."done" = $1\nORDER BY "owner"."name" ASC\nLIMIT 5) AS "__symmetria_count"`,
+  );
+  // DISTINCT counts the rows of its fields, and a row lock names the rows
+  // of every joined table: both keep every JOIN.
+  await open.list({ distinct: true }).count();
+  expect(open.last()).toContain(`${owner}\n${org}\n${reviewer}`);
+  await open.list({ forUpdate: true }).count();
+  expect(open.last()).toContain(
+    `${owner}\n${org}\n${reviewer}\nWHERE "tasks"."done" = $1\nFOR UPDATE OF "tasks", "owner", "owner_org"`,
+  );
+
+  // A $scope() on the joined table is a filter the library can see: the
+  // JOIN that carries it stays, and what was reached through it goes.
+  const scoped = open.database.$scope({
+    members: (member) => member.name.isNot("x"),
+  });
+
+  await scoped
+    .tasks((task) => ({ owner: task.owner.name, org: task.owner.org.name }))
+    .count();
+  expect(open.last()).toBe(
+    'SELECT COUNT(*) AS "count"\nFROM "tasks"\nLEFT JOIN "members" AS "owner" ON ("tasks"."owner_id" = "owner"."id" AND "owner"."name" <> $1)',
+  );
+  await scoped
+    .tasks((task, { innerJoin }) => ({ owner: innerJoin(task.owner).name }))
+    .count();
+  expect(open.last()).toBe(
+    'SELECT COUNT(*) AS "count"\nFROM "tasks"\nINNER JOIN "members" AS "owner" ON ("tasks"."owner_id" = "owner"."id" AND "owner"."name" <> $1)',
+  );
+  // Hand-written SQL can name a JOIN by its alias: the JOIN stays.
+  await open.database
+    .tasks((task, { innerJoin }) => {
+      innerJoin(task.owner.as("holder"));
+
+      return { id: task.id };
+    })
+    .count();
+  expect(open.last()).toBe('SELECT COUNT(*) AS "count"\nFROM "tasks"');
+  await open.database
+    .tasks(
+      (task, { innerJoin }) => {
+        innerJoin(task.owner.as("holder"));
+
+        return { id: task.id };
+      },
+      { where: () => sql<boolean>`holder.name <> ''` },
+    )
+    .count();
+  expect(open.last()).toContain('INNER JOIN "members" AS "holder"');
+});
+
+test("a read that fails leads back to the code that asked for it", async () => {
+  // What a driver reports: an error made in a callback of the event loop,
+  // whose own stack holds no frame of the code that ran the query.
+  const refuse = () =>
+    new Promise<never>((_, reject) => {
+      setTimeout(() => {
+        reject(
+          queryError(
+            Object.assign(new Error("division by zero"), { code: "22012" }),
+          ),
+        );
+      }, 0);
+    });
+  let answer: Record<string, unknown>[] | undefined;
+  const connection: TransactionDriver = {
+    execute: async () => answer ?? refuse(),
+    transaction: async (callback) => callback(connection),
+  };
+  const database = schema(
+    { users, posts },
+    {
+      driver: {
+        execute: async () => answer ?? refuse(),
+        transaction: async (callback) => callback(connection),
+        close: async () => {},
+      },
+    },
+  );
+  const list = () =>
+    database.users((user) => ({ id: user.id }), {
+      orderBy: (user) => user.id.ascending,
+    });
+  const kept = list();
+  // Async functions, which keep their frames: Bun folds a function that
+  // only returns a call into its caller.
+  const reads: Record<string, () => Promise<unknown>> = {
+    "await query": async function applicationCode() {
+      return await list();
+    },
+    "then()": async function applicationCode() {
+      return await list().then((rows) => rows);
+    },
+    "catch()": async function applicationCode() {
+      return await list().catch((error: unknown) => {
+        throw error;
+      });
+    },
+    "finally()": async function applicationCode() {
+      return await list().finally(() => {});
+    },
+    "one()": async function applicationCode() {
+      return await list().one();
+    },
+    "maybeOne()": async function applicationCode() {
+      return await list().maybeOne();
+    },
+    "first()": async function applicationCode() {
+      return await list().first();
+    },
+    "count()": async function applicationCode() {
+      return await list().count();
+    },
+    "exists()": async function applicationCode() {
+      return await database.users.exists();
+    },
+    "aggregate()": async function applicationCode() {
+      return await database.users.aggregate((user) => ({
+        last: maximum(user.id),
+      }));
+    },
+    "page()": async function applicationCode() {
+      return await list().page({ size: 2 });
+    },
+    "pages()": async function applicationCode() {
+      for await (const page of list().pages({ size: 2 })) {
+        void page;
+      }
+    },
+    "stream()": async function applicationCode() {
+      for await (const row of list().stream()) {
+        void row;
+      }
+    },
+    "get()": async function applicationCode() {
+      return await database.users.get(1);
+    },
+    "find()": async function applicationCode() {
+      return await database.users.find(1);
+    },
+    "get() with a shape": async function applicationCode() {
+      return await database.users.get(1, (user) => ({ id: user.id }));
+    },
+    "byId().one()": async function applicationCode() {
+      return await database.users.byId(1).one();
+    },
+    "byId().first()": async function applicationCode() {
+      return await database.users.byId(1).first();
+    },
+    "await byId()": async function applicationCode() {
+      return await database.users.byId(1);
+    },
+    "$batch()": async function applicationCode() {
+      return await database.$batch((batch) => [
+        batch.users.count(),
+        batch.posts.count(),
+      ]);
+    },
+    "a read in a transaction": async function applicationCode() {
+      return await database.$transaction(async (transaction) => {
+        return await transaction.users.byId(1).maybeOne();
+      });
+    },
+    // Asked for after an await, as most reads of a request handler are.
+    "a read after an await": async function applicationCode() {
+      await Promise.resolve();
+
+      return await list().count();
+    },
+  };
+  const failure = async (read: () => Promise<unknown>) => {
+    try {
+      await read();
+    } catch (error) {
+      return error as Error;
+    }
+
+    throw new Error("the read did not fail");
+  };
+  const before = callSites();
+
+  try {
+    callSites(true);
+
+    for (const [name, read] of Object.entries(reads)) {
+      const error = await failure(read);
+
+      expect([name, error.stack!.split("\n")[0]]).toEqual([
+        name,
+        "QueryError: division by zero",
+      ]);
+      expect([name, error.stack!.includes("applicationCode")]).toEqual([
+        name,
+        true,
+      ]);
+    }
+
+    // A query made in one place and awaited in another leads to where it
+    // was made; its terminals lead to where they were called.
+    const keptAwaited = await failure(async function elsewhere() {
+      return await kept;
+    });
+    const keptCounted = await failure(async function elsewhere() {
+      return await kept.count();
+    });
+
+    expect(keptAwaited.stack).toContain("terminals.test.ts");
+    expect(keptAwaited.stack).not.toContain("elsewhere");
+    expect(keptCounted.stack).toContain("elsewhere");
+
+    // An error of the library's own keeps its frames and gets the place after.
+    answer = [];
+
+    const missing = await failure(async function applicationCode() {
+      return await database.users.get(1);
+    });
+    const none = await failure(async function applicationCode() {
+      return await list().one();
+    });
+
+    for (const error of [missing, none]) {
+      expect(error).toBeInstanceOf(NotFoundError);
+      expect(error.stack!.split("\n")[0]).toBe(
+        'NotFoundError: symmetria: expected exactly one row from "users", received 0',
+      );
+      expect(error.stack).toContain("applicationCode");
+    }
+
+    // Recording off: the reads fail alike, with the stack the driver gave.
+    answer = undefined;
+    callSites(false);
+
+    for (const name of ["await query", "one()", "get()", "$batch()"]) {
+      const error = await failure(reads[name]!);
+
+      expect(error).toBeInstanceOf(QueryError);
+      expect([name, error.message]).toEqual([name, "division by zero"]);
+    }
+  } finally {
+    callSites(before);
+  }
 });

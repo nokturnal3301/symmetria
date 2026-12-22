@@ -9,6 +9,8 @@ import {
   text,
   varchar,
   numeric,
+  real,
+  doublePrecision,
   timestamptz,
   oneOf,
   customType,
@@ -16,6 +18,10 @@ import {
   uuid,
   jsonb,
   sql,
+  one,
+  maybe,
+  many,
+  self,
   type Column,
   type SchemaSnapshot,
 } from "../../../packages/runtime/src";
@@ -122,8 +128,9 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
   expect(retype("code")).toBe(
     'ALTER TABLE "users" ALTER COLUMN "code" TYPE varchar(3)',
   );
+  // The two columns that only get wider share one statement, without USING.
   expect(retype("short")).toBe(
-    'ALTER TABLE "users" ALTER COLUMN "short" TYPE varchar(10)',
+    'ALTER TABLE "users" ALTER COLUMN "short" TYPE varchar(10), ALTER COLUMN "wide" TYPE bigint',
   );
   expect(retype("state")).toBe(
     'ALTER TABLE "users" ALTER COLUMN "state" TYPE varchar(12)',
@@ -134,16 +141,19 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
   // A fixed bit(n) keeps its zero-padding cast when it gets longer.
   expect(retype("flags")).toContain('USING "flags"::bit(8)');
   expect(retype("price")).toContain('USING "price"::numeric(10,2)');
-  // Rollback widens again and keeps refusing nothing.
-  expect(plan.down).toContain(
-    'ALTER TABLE "users" ALTER COLUMN "name" TYPE text USING "name"::text',
+  // Rollback widens again and keeps refusing nothing: every column that gets
+  // its room back is an action of one statement.
+  expect(
+    plan.down.find((sql) => sql.includes('ALTER COLUMN "name" TYPE text')),
+  ).toBe(
+    'ALTER TABLE "users" ALTER COLUMN "name" TYPE text, ALTER COLUMN "code" TYPE varchar(10), ALTER COLUMN "total" TYPE bigint, ALTER COLUMN "rank" TYPE integer, ALTER COLUMN "tiny" TYPE bigint',
   );
 
   expect(levels(plan)).toEqual({
     name: 'destructive: Column "name" narrows from text to varchar(5): values longer than 5 characters make the migration fail, and trailing spaces past the limit are cut.',
     code: 'destructive: Column "code" narrows from varchar(10) to varchar(3): values longer than 3 characters make the migration fail, and trailing spaces past the limit are cut.',
     short:
-      'caution: Column "short" changes type from varchar(3) to varchar(10).',
+      'caution: Column "short" widens from varchar(3) to varchar(10): every value fits, and PostgreSQL changes the declaration in place, without rewriting the table.',
     price:
       'destructive: Column "price" narrows from numeric(10,4) to numeric(10,2): values are rounded to 2 decimal places.',
     amount:
@@ -160,7 +170,7 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
       'destructive: Column "total" narrows from bigint to integer: values outside the integer range make the migration fail.',
     rank: 'destructive: Column "rank" narrows from integer to smallint: values outside the smallint range make the migration fail.',
     tiny: 'destructive: Column "tiny" narrows from bigint to smallint: values outside the smallint range make the migration fail.',
-    wide: 'caution: Column "wide" changes type from smallint to bigint.',
+    wide: 'caution: Column "wide" widens from smallint to bigint: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
     done: 'destructive: Column "done" narrows from integer to boolean: every value other than 0 becomes true.',
   });
   expect(
@@ -746,10 +756,10 @@ test("a widened column keeps its indexes and checks; a narrowed one rebuilds the
   }).$snapshot();
   const plan = diffSchemas(narrow, wide);
 
-  // PostgreSQL changes the declaration in place: nothing is rebuilt.
+  // PostgreSQL changes the declaration in place: nothing is rebuilt, and both
+  // columns are actions of one statement.
   expect(plan.up).toEqual([
-    'ALTER TABLE "orders" ALTER COLUMN "total" TYPE numeric(16,2) USING "total"::numeric(16,2)',
-    'ALTER TABLE "orders" ALTER COLUMN "code" TYPE text USING "code"::text',
+    'ALTER TABLE "orders" ALTER COLUMN "total" TYPE numeric(16,2), ALTER COLUMN "code" TYPE text',
   ]);
   // The way back narrows, which every index and check has to follow.
   expect(plan.down.filter((sql) => sql.startsWith("DROP INDEX"))).toEqual([
@@ -763,6 +773,262 @@ test("a widened column keeps its indexes and checks; a narrowed one rebuilds the
   expect(diffSchemas(narrow, rescaled).up).toContain(
     'DROP INDEX "orders_total_idx"',
   );
+});
+
+/** A project whose keys, foreign keys, defaults and indexes sit on columns that get wider. */
+const widening = (wide: boolean) => {
+  const users = table({ id: int.auto, email: text.unique, assigned: many });
+  const labels = table({
+    id: int.auto,
+    code: (wide ? text : varchar(7)).default("#888888").unique,
+    tasks: many,
+  });
+  const tasks = table({
+    id: wide ? bigint.auto : int.auto,
+    title: text,
+    priority: wide ? bigint.default(0n) : int.default(0),
+    rank: wide ? int : smallint,
+    ratio: (wide ? doublePrecision : real).default(0.5),
+    estimate: (wide ? numeric(10, 2) : numeric(6, 2)).nullable,
+    assignee: maybe(users.assigned).setNull,
+    parent: maybe(self.subtasks),
+    subtasks: many,
+    labels: many(labels.tasks),
+  })
+    .indexes((task) => ({ board: index(task.rank, task.priority.descending) }))
+    .checks((task) => ({ rank: task.rank.above(0) }));
+
+  return schema({ users, labels, tasks }).$snapshot();
+};
+
+test("columns that only get wider change in one statement per table, with nothing dropped around it", () => {
+  const plan = diffSchemas(widening(false), widening(true));
+
+  // For the widened columns no DROP INDEX, DROP DEFAULT, USING, SET DEFAULT
+  // or CREATE INDEX, and no primary, unique or foreign key dropped and added
+  // again: PostgreSQL carries all of them through an implicit cast, and
+  // rewrites "tasks" once. A condition over a column that becomes another
+  // integer type is built again, so the catalog reads as the schema declares
+  // it; real to double precision is a conversion as before.
+  expect(plan.up).toEqual([
+    'ALTER TABLE "tasks" DROP CONSTRAINT "tasks_rank_check"',
+    'ALTER TABLE "labels" ALTER COLUMN "code" TYPE text',
+    'ALTER TABLE "tasks" ALTER COLUMN "id" TYPE bigint, ALTER COLUMN "priority" TYPE bigint, ALTER COLUMN "rank" TYPE integer, ALTER COLUMN "estimate" TYPE numeric(10,2), ALTER COLUMN "parent_id" TYPE bigint',
+    'ALTER TABLE "tasks" ALTER COLUMN "ratio" DROP DEFAULT',
+    'ALTER TABLE "tasks" ALTER COLUMN "ratio" TYPE double precision USING "ratio"::double precision',
+    'ALTER TABLE "tasks" ALTER COLUMN "ratio" SET DEFAULT 0.5',
+    'ALTER TABLE "tasks" ADD CONSTRAINT "tasks_rank_check" CHECK ("rank" > 0)',
+    'ALTER TABLE "tasks_labels" ALTER COLUMN "tasks_id" TYPE bigint',
+  ]);
+  expect(
+    Object.fromEntries(
+      lintMigration(plan).map((finding) => [
+        finding.column,
+        `${finding.level}: ${finding.message}`,
+      ]),
+    ),
+  ).toEqual({
+    code: 'caution: Column "code" widens from varchar(7) to text: every value fits, and PostgreSQL changes the declaration in place, without rewriting the table.',
+    id: 'caution: Column "id" widens from integer to bigint: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
+    priority:
+      'caution: Column "priority" widens from integer to bigint: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
+    rank: 'caution: Column "rank" widens from smallint to integer: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
+    ratio:
+      'caution: Column "ratio" changes type from real to double precision.',
+    estimate:
+      'caution: Column "estimate" widens from numeric(6,2) to numeric(10,2): every value fits, and PostgreSQL changes the declaration in place, without rewriting the table.',
+    parent_id:
+      'caution: Column "parent_id" widens from integer to bigint: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
+    tasks_id:
+      'caution: Column "tasks_id" widens from integer to bigint: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
+  });
+  // Lint of the saved SQL finds nothing above a caution either.
+  expect([
+    ...new Set(
+      lintMigrationSQL(formatMigrationSQL(plan.up)).map(
+        (finding) => finding.level,
+      ),
+    ),
+  ]).toEqual(["caution"]);
+
+  // The way back narrows, guarded as before: each conversion is noted as
+  // destructive, and what uses the columns is dropped first and built again.
+  for (const statement of [
+    'ALTER TABLE "tasks" DROP CONSTRAINT "tasks_parent_id_fkey"',
+    'ALTER TABLE "tasks_labels" DROP CONSTRAINT "tasks_labels_tasks_id_fkey"',
+    'ALTER TABLE "labels" DROP CONSTRAINT "labels_code_key"',
+    'DROP INDEX "tasks_board_idx"',
+    'ALTER TABLE "tasks" DROP CONSTRAINT "tasks_rank_check"',
+    'ALTER TABLE "tasks" DROP CONSTRAINT "tasks_pkey"',
+    'ALTER TABLE "tasks" ALTER COLUMN "priority" DROP DEFAULT',
+    '-- symmetria: destructive: Column "priority" narrows from bigint to integer: values outside the integer range make the migration fail.\nALTER TABLE "tasks" ALTER COLUMN "priority" TYPE integer USING "priority"::integer',
+    'ALTER TABLE "tasks" ALTER COLUMN "priority" SET DEFAULT 0',
+    '-- symmetria: destructive: Column "id" narrows from bigint to integer: values outside the integer range make the migration fail.\nALTER TABLE "tasks" ALTER COLUMN "id" TYPE integer USING "id"::integer',
+    '-- symmetria: destructive: Column "code" narrows from text to varchar(7): values longer than 7 characters make the migration fail, and trailing spaces past the limit are cut.\nALTER TABLE "labels" ALTER COLUMN "code" TYPE varchar(7)',
+    'ALTER TABLE "tasks" ADD CONSTRAINT "tasks_pkey" PRIMARY KEY ("id")',
+    'CREATE INDEX "tasks_board_idx" ON "tasks" USING btree ("rank", "priority" DESC)',
+    'ALTER TABLE "tasks_labels" ADD CONSTRAINT "tasks_labels_tasks_id_fkey" FOREIGN KEY ("tasks_id") REFERENCES "tasks" ("id") ON DELETE CASCADE',
+  ]) {
+    expect(plan.down).toContain(statement);
+  }
+
+  // A USING conversion given for a column computes its values: that column
+  // takes the careful way, the others still share one statement.
+  const given = diffSchemas(widening(false), widening(true), {
+    using: {
+      tasks: {
+        priority: { up: '"priority"::bigint * 10', down: '"priority" / 10' },
+      },
+    },
+  }).up;
+
+  expect(given).toContain('DROP INDEX "tasks_board_idx"');
+  expect(given).toContain(
+    'ALTER TABLE "tasks" ALTER COLUMN "priority" DROP DEFAULT',
+  );
+  expect(given).toContain(
+    'ALTER TABLE "tasks" ALTER COLUMN "priority" TYPE bigint USING "priority"::bigint * 10',
+  );
+  expect(given).toContain(
+    'ALTER TABLE "tasks" ALTER COLUMN "id" TYPE bigint, ALTER COLUMN "rank" TYPE integer, ALTER COLUMN "estimate" TYPE numeric(10,2), ALTER COLUMN "parent_id" TYPE bigint',
+  );
+});
+
+test("a widened column's other changes follow its type change as their own statements", () => {
+  const items = (columns: Record<string, Column>) =>
+    schema({ items: table({ id: int.auto, ...columns }) }).$snapshot();
+  const up = (
+    before: Record<string, Column>,
+    after: Record<string, Column>,
+    renames?: RenameHints,
+  ) => diffSchemas(items(before), items(after), renames ? { renames } : {});
+
+  // The default is kept through the change; a new one replaces it after.
+  expect(up({ n: int.default(1) }, { n: bigint.default(1n) }).up).toEqual([
+    'ALTER TABLE "items" ALTER COLUMN "n" TYPE bigint',
+  ]);
+  expect(up({ n: int.default(1) }, { n: bigint.default(5n) }).up).toEqual([
+    'ALTER TABLE "items" ALTER COLUMN "n" TYPE bigint',
+    'ALTER TABLE "items" ALTER COLUMN "n" SET DEFAULT 5',
+  ]);
+  expect(up({ n: int.default(1) }, { n: bigint }).up).toEqual([
+    'ALTER TABLE "items" ALTER COLUMN "n" TYPE bigint',
+    'ALTER TABLE "items" ALTER COLUMN "n" DROP DEFAULT',
+  ]);
+  expect(up({ n: int.nullable }, { n: bigint }).up).toEqual([
+    'ALTER TABLE "items" ALTER COLUMN "n" TYPE bigint',
+    'ALTER TABLE "items" ALTER COLUMN "n" SET NOT NULL',
+  ]);
+  // A collation the column keeps is written again: TYPE alone would reset it.
+  expect(
+    up({ code: varchar(5).collate("C") }, { code: text.collate("C") }).up,
+  ).toEqual(['ALTER TABLE "items" ALTER COLUMN "code" TYPE text COLLATE "C"']);
+
+  // Up renames first and widens under the new name; down, whose `using`
+  // expressions name the column as up left it, narrows first and renames back.
+  const renamed = up(
+    { n: int },
+    { amount: bigint },
+    { columns: { items: { n: "amount" } } },
+  );
+
+  expect(renamed.up).toEqual([
+    'ALTER TABLE "items" RENAME COLUMN "n" TO "amount"',
+    'ALTER TABLE "items" ALTER COLUMN "amount" TYPE bigint',
+  ]);
+  expect(renamed.down.at(-1)).toBe(
+    'ALTER TABLE "items" RENAME COLUMN "amount" TO "n"',
+  );
+  // And the other way round: a rollback that widens, then renames back.
+  expect(
+    up({ amount: bigint }, { n: int }, { columns: { items: { amount: "n" } } })
+      .down,
+  ).toEqual([
+    'ALTER TABLE "items" ALTER COLUMN "n" TYPE bigint',
+    'ALTER TABLE "items" RENAME COLUMN "n" TO "amount"',
+  ]);
+
+  // An index key that is the widened column by itself stays; a key or a
+  // condition that computes from it is built again from the new declaration.
+  const indexed = (wide: boolean) =>
+    schema({
+      items: table({ id: int.auto, n: wide ? bigint : int }).indexes(
+        (item) => ({
+          plain: index(item.n.descending),
+          half: index(sql<number>`(${item.n} / 2)`),
+          positive: index(item.id).where(
+            item.n.above(wide ? 0n : (0 as never)),
+          ),
+        }),
+      ),
+    }).$snapshot();
+
+  expect(diffSchemas(indexed(false), indexed(true)).up).toEqual([
+    'DROP INDEX "items_half_idx"',
+    'DROP INDEX "items_positive_idx"',
+    'ALTER TABLE "items" ALTER COLUMN "n" TYPE bigint',
+    'CREATE INDEX "items_half_idx" ON "items" USING btree ((("n" / 2)))',
+    `CREATE INDEX "items_positive_idx" ON "items" USING btree ("id") WHERE "n" > E'0'`,
+  ]);
+
+  // Not widenings: an array, an integer as numeric, single to double
+  // precision, another collation. They convert as before.
+  for (const [before, after] of [
+    [int.array, bigint.array],
+    [int, numeric(20, 0)],
+    [real, doublePrecision],
+    [varchar(5).collate("C"), text],
+  ] as [Column, Column][]) {
+    expect(up({ n: before }, { n: after }).up.join("\n")).toContain(" USING ");
+  }
+});
+
+test("a dropped table takes its own foreign keys along; a key is dropped first only where PostgreSQL needs it", () => {
+  const project = (withComments: boolean) => {
+    const users = table({ id: int.auto, name: text });
+    const tasks = table({
+      id: int.auto,
+      title: text,
+      parent: maybe(self.subtasks),
+      subtasks: many,
+    });
+    const comments = table({
+      id: int.auto,
+      body: text,
+      task: one(tasks).cascade,
+      author: one(users),
+      parent: maybe(self.replies),
+      replies: many,
+    });
+
+    return (
+      withComments
+        ? schema({ users, tasks, comments })
+        : schema({ users, tasks })
+    ).$snapshot();
+  };
+  const dropped = diffSchemas(project(true), project(false));
+
+  // The tables its keys point at stay: DROP TABLE is the whole migration,
+  // and the way back builds the table with its three keys again.
+  expect(dropped.up).toEqual(['DROP TABLE "comments"']);
+  expect(
+    dropped.down.filter((sql) => sql.includes("FOREIGN KEY")),
+  ).toHaveLength(3);
+  // Every table goes: PostgreSQL refuses to drop one a key still points at,
+  // so keys between dropped tables go first; a key within one table does not.
+  expect(
+    diffSchemas(
+      project(true),
+      schema({ other: { id: int.auto } }).$snapshot(),
+    ).up.filter((sql) => sql.includes("DROP")),
+  ).toEqual([
+    'ALTER TABLE "comments" DROP CONSTRAINT "comments_task_id_fkey"',
+    'ALTER TABLE "comments" DROP CONSTRAINT "comments_author_id_fkey"',
+    'DROP TABLE "comments"',
+    'DROP TABLE "tasks"',
+    'DROP TABLE "users"',
+  ]);
 });
 
 test("lint of a saved migration rates a narrowing change as generate did", () => {

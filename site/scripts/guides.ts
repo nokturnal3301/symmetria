@@ -1,8 +1,7 @@
-import { dirname, posix } from "node:path";
 import { Marked, type Token, type Tokens } from "marked";
 import GithubSlugger from "github-slugger";
 import { compileQuery } from "../bundle/compile-query";
-import { chapters, pages, repo } from "../src/content";
+import { chapters, pages } from "../src/content";
 import { layout } from "../src/layout";
 import { benchmarks } from "../src/components/benchmarks";
 import { snippet } from "../src/components/snippet";
@@ -16,6 +15,10 @@ import {
 } from "../src/components/guide";
 import { samples, schema } from "../src/playground/samples";
 import { escape } from "../src/playground/syntax";
+import { describe, pageUrl } from "../src/seo";
+import { sizeImages } from "./images";
+import { cleanMarkdown, type LinkContext, resolveLink } from "./markdown";
+import { lastModified } from "./sitemap";
 
 const example = samples[0]!.code;
 
@@ -23,9 +26,31 @@ const example = samples[0]!.code;
 const flagName = (row: Tokens.TableCell[]) =>
   row[0]?.text.match(/^`--([a-z-]+)/)?.[1];
 type ArticleSection = Section & {
+  /** The heading as written, with its inline Markdown. */
+  text: string;
+  /** The Markdown under the heading, for the plain-text edition. */
+  source: string;
   flags?: Tokens.TableCell[][];
   searchText?: string;
 };
+
+/** A built page as Markdown: what `llms.txt` and its companions are made of. */
+export type Doc = {
+  id: string;
+  /** The page's own first heading. */
+  heading: string;
+  description: string;
+  sections: { slug: string; depth: number; text: string; markdown: string }[];
+};
+
+/** One Markdown document from a page's sections, optionally nested deeper. */
+export const renderDoc = (sections: Doc["sections"], deeper = 0) =>
+  sections
+    .map(
+      ({ depth, text, markdown }) =>
+        `${"#".repeat(depth + deeper)} ${text}\n\n${markdown}${markdown ? "\n\n" : ""}`,
+    )
+    .join("");
 
 const markdown = new Marked({
   renderer: {
@@ -66,6 +91,7 @@ function sections(source: string) {
     const section = result.at(-1);
     if (section) {
       section.body = markdown.parser(tokens);
+      section.source = tokens.map((token) => token.raw).join("");
       for (const token of tokens) {
         if (token.type === "table" && token.header[0]?.text === "Flag")
           section.flags = token.rows;
@@ -84,21 +110,31 @@ function sections(source: string) {
     const label = token.text.replaceAll("`", "");
     result.push({
       label,
+      text: token.text,
       slug: slugger.slug(label),
       depth: token.depth,
       body: "",
+      source: "",
     });
   }
   flush();
   return result;
 }
 
+// The site opens this page with a sentence that says what it is, for readers
+// who arrive from a search result. Its Markdown is written by the benchmark
+// publisher and starts with the results.
+const leads: Record<string, string> = {
+  benchmarks:
+    "Latency and throughput of Symmetria, Drizzle, Kysely, Prisma and hand-written Bun.SQL on the same PostgreSQL dataset. The benchmark checks that each implementation returns the same data before timing it.",
+};
+
 async function readPage(id: string, path: string) {
   const md = await Bun.file(`../${path}`).text();
   if (id === "index") {
     const overview = sections(`# Introduction
 
-Symmetria turns a TypeScript result shape into a PostgreSQL query. Ask for a list of users and up to three published posts per user, and PostgreSQL returns both in one statement.
+Symmetria is a type-safe, SQL-first query builder for PostgreSQL and TypeScript on Node.js and Bun. Ask for a list of users and up to three published posts per user, and PostgreSQL returns both in one statement. A schema, relations, nested reads and migrations cover the work you would otherwise give to an ORM.
 
 ${md.slice(md.indexOf("## "))}`);
     const performance = overview.find(
@@ -117,7 +153,12 @@ ${md.slice(md.indexOf("## "))}`);
         .replaceAll("// {{query}}", () => example),
     );
   }
-  return sections(md.replace(/^\[← Symmetria\][^]*?\n\n/m, ""));
+  const lead = leads[id];
+  return sections(
+    md
+      .replace(/^\[← Symmetria\][^]*?\n\n/m, "")
+      .replace(/^# .*\n\n/m, (title) => (lead ? `${title}${lead}\n\n` : title)),
+  );
 }
 
 // Keep the GitHub slugs. Move whole sections together, promoting the
@@ -149,37 +190,12 @@ function splitReference(source: ArticleSection[]) {
   }));
 }
 
-function rewrite(
-  html: string,
-  path: string,
-  id: string,
-  routes: Map<string, string>,
-) {
-  return html.replace(
+const rewrite = (html: string, context: LinkContext) =>
+  html.replace(
     /(src|href|srcset)="([^"]+)"/g,
-    (all, attr, url: string) => {
-      const site = "https://nokturnal3301.github.io/symmetria/";
-      if (url.startsWith(site)) return `${attr}="${url.slice(site.length)}"`;
-      if (/^(?:[a-z]+:|\/)/.test(url)) return all;
-      const [relative, hash] = url.split("#");
-      const target = relative ? posix.join(dirname(path), relative) : path;
-      const page = pages.find((p) => p[2] === target);
-      const anchor = target === "README.md" && !hash ? "introduction" : hash;
-      const name =
-        page?.[0] === "reference" && anchor
-          ? (routes.get(anchor) ?? "reference")
-          : page?.[0];
-      const link = name
-        ? name === id && anchor
-          ? ""
-          : `${name}.html`
-        : target.startsWith("docs/assets/")
-          ? target.slice(5)
-          : `${repo}/blob/main/${target}`;
-      return `${attr}="${link}${anchor ? `#${anchor}` : ""}"`;
-    },
+    (_, attribute: string, url: string) =>
+      `${attribute}="${resolveLink(url, context)}"`,
   );
-}
 
 const plain = (html: string) =>
   html
@@ -194,6 +210,19 @@ const plain = (html: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
+// A page is also as new as the data the build puts into it.
+const built: Record<string, string[]> = {
+  index: ["benchmarks/report/summary.json"],
+  "first-query": ["site/src/playground/samples.ts"],
+};
+
+// The opening a description is written from: the text under the first heading.
+const opening = (section: ArticleSection) =>
+  [...section.body.matchAll(/<p>[^]*?<\/p>/g)]
+    .slice(0, 2)
+    .map(([paragraph]) => plain(paragraph))
+    .join(" ");
+
 export async function buildGuides() {
   const guides = await Promise.all(
     pages.map(async ([id, title, path]) => ({
@@ -206,21 +235,44 @@ export async function buildGuides() {
   const reference = guides.find((g) => g.id === "reference")!;
   const topics = splitReference(reference.sections);
   const routes = new Map<string, string>();
+  const browse =
+    "Browse by task or search the documentation for a method, option or example.";
   reference.sections = [reference.sections[0]!];
-  reference.sections[0]!.body =
-    "<p>Browse by task or search the documentation for a method, option or example.</p>";
+  reference.sections[0]!.body = `<p>${browse}</p>`;
+  reference.sections[0]!.source = `${browse}\n\n${topics
+    .map(
+      ({ id, title, intro, sections }) =>
+        `## [${title}](${pageUrl(id, "md")})\n\n${intro}\n\n${sections
+          .map(
+            ({ depth, slug, text }) =>
+              `${"  ".repeat(depth - 2)}- [${text}](${pageUrl(id, "md")}#${slug})`,
+          )
+          .join("\n")}`,
+    )
+    .join("\n\n")}`;
   const articles = topics.map(({ id, title, intro, sections }) => {
     for (const { slug } of sections) routes.set(slug, id);
     const lead: ArticleSection = {
       depth: 1,
       slug: id,
       label: title,
+      text: title,
       body: `<p>${escape(intro)}</p>`,
+      source: intro,
     };
     return { id, title, path: reference.path, sections: [lead, ...sections] };
   });
   const search = [];
+  const docs: Doc[] = [];
   for (const { id, title, path, sections } of [...guides, ...articles]) {
+    const context = { path, id, routes };
+    const meta = describe({
+      id,
+      name: title,
+      heading: sections[0]!.label,
+      opening: opening(sections[0]!),
+      modified: lastModified(path, ...(built[id] ?? [])),
+    });
     let body = "";
     for (const section of sections) {
       const { depth, slug, label } = section;
@@ -238,7 +290,7 @@ export async function buildGuides() {
           body: row.map((cell) => cell.text.replaceAll("`", "")).join(" · "),
         });
       }
-      const html = rewrite(section.body, path, id, routes).replace(
+      const html = sizeImages(rewrite(section.body, context), "dist").replace(
         /<!-- explore:([a-z]+) -->/g,
         (_, example: string) => {
           const lab = queryLab(example);
@@ -250,20 +302,32 @@ export async function buildGuides() {
           return lab.html;
         },
       );
-      body += heading(section);
+      // The home page already has its name in the hero as the only <h1>.
+      body += heading(section, id === "index" && depth === 1);
       body +=
         id === "index" && depth === 1
           ? html.replace("</p>", `</p>${startHere}`)
           : html;
       if (depth === 1 && id === "reference") body += catalog(topics);
     }
-    await Bun.write(
-      `dist/${id}.html`,
-      layout(id, title, body, outline(sections)),
-    );
+    await Bun.write(`dist/${id}.html`, layout(meta, body, outline(sections)));
+    const doc: Doc = {
+      id,
+      heading: sections[0]!.text,
+      description: meta.description,
+      sections: sections.map(({ slug, depth, text, source }) => ({
+        slug,
+        depth,
+        text,
+        markdown: cleanMarkdown(source, context).trim(),
+      })),
+    };
+    await Bun.write(`dist/${id}.md`, renderDoc(doc.sections));
+    docs.push(doc);
   }
   await Bun.write("dist/search.json", JSON.stringify(search));
   console.log(
     `Built ${guides.length} guides, ${articles.length} API chapters and ${search.length} searchable sections.`,
   );
+  return { docs, routes };
 }

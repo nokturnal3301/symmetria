@@ -4,8 +4,9 @@
  */
 import { resolve } from "node:path";
 import {
-  detectDrift,
   formatDriftFindings,
+  formatUnmanaged,
+  inspectDrift,
   loadMigrationState,
   migrator,
   parseMigrationSnapshot,
@@ -13,7 +14,17 @@ import {
   verifyMigrations,
 } from "../../index";
 import { boundaryDifferences } from "../../migrations/verify";
-import { formatExecution, formatPlan, formatStatus } from "../ui/format";
+import { unmanagedHint } from "../../migrations/drift";
+import {
+  formatRowSecurity,
+  rowSecurityFindings,
+} from "../../migrations/row-security";
+import {
+  counted,
+  formatExecution,
+  formatPlan,
+  formatStatus,
+} from "../ui/format";
 import { terminalOutput } from "../ui/style";
 import { ask } from "../ui/terminal";
 import {
@@ -68,7 +79,7 @@ export const verify = async (
   context.emit({
     json: result,
     plain: () =>
-      `Verified ${result.migrations.length} migrations: installation, upgrade, rollback and reapplication.`,
+      `Verified ${counted(result.migrations.length, "migration")}: installation, upgrade, rollback and reapplication.`,
   });
 };
 
@@ -97,7 +108,9 @@ export const drift = async (
     }
 
     const { metadataSchema, metadataTable } = project.config;
-    const { ignoreTables } = project.runnerOptions;
+    const { ignoreTables, unmanaged } = project.runnerOptions;
+    // The tables the schema declares with rowSecurity: false.
+    const rowsVisible = project.rowsVisible();
     const verificationDatabaseUrl = verificationUrl(project);
     const history = migrations.length
       ? await migrator({ ...project.runnerOptions, driver, signal }).status()
@@ -124,7 +137,7 @@ export const drift = async (
         indent: 2,
         plain: () =>
           [
-            `Migration ${id} is incomplete (${direction}, ${statement} confirmed statements): the schema is between two migrations, so drift does not compare it.`,
+            `Migration ${id} is incomplete (${direction}, ${counted(statement ?? 0, "confirmed statement")}): the schema is between two migrations, so drift does not compare it.`,
             ...(error
               ? [
                   `It stopped with: ${error.split("\n")[0]!.replace(/^symmetria: /, "")}`,
@@ -170,10 +183,16 @@ export const drift = async (
           )
         : undefined;
       const summary = `The database is ${pending.length} ${pending.length === 1 ? "migration" : "migrations"} behind the local chain (last applied: ${lastApplied}); drift is checked against the latest snapshot only.`;
+      // What the schema declares of the database holds at every migration.
+      const rowSecurity = await rowSecurityFindings({
+        execute: driver.execute,
+        tables: rowsVisible,
+        ...(unmanaged ? { unmanaged } : {}),
+      });
 
       context.emit({
         json: {
-          findings: [],
+          findings: rowSecurity,
           behind: {
             migrations: pending.length,
             lastApplied,
@@ -198,33 +217,72 @@ export const drift = async (
                 : [
                     `Replaying the chain up to ${lastApplied} on the verification server gives the same schema: no schema drift detected.`,
                   ]),
+            ...(rowSecurity.length
+              ? ["", formatDriftFindings(rowSecurity)]
+              : []),
           ].join("\n"),
       });
 
-      // Being behind is not drift; a boundary that does not match is.
-      if (context.values.strict && differences?.length) {
+      // Being behind is not drift; a boundary that does not match is, and so
+      // is row-level security the schema declares absent.
+      if (
+        context.values.strict &&
+        (differences?.length || rowSecurity.length)
+      ) {
         process.exitCode = 1;
       }
 
       return;
     }
 
-    const findings = await context.progress("Inspecting the database", () =>
-      detectDrift({
+    const report = await context.progress("Inspecting the database", () =>
+      inspectDrift({
         execute: driver.execute,
         snapshot: expected,
         ...(metadataSchema ? { metadataSchema } : {}),
         ...(metadataTable ? { metadataTable } : {}),
         ...(ignoreTables ? { ignoreTables } : {}),
+        ...(unmanaged ? { unmanaged } : {}),
+        rowsVisible,
       }),
     );
+    const { findings } = report;
+    const { strict } = context.values;
+    const count = `${findings.length} ${findings.length === 1 ? "difference" : "differences"}`;
+    const hint = unmanagedHint(findings);
+
     context.emit({
-      json: { findings },
+      // `unmanaged` only when the config lists such objects: what each entry
+      // stands for in the database, or that it is stale. They are not
+      // findings and never change the exit code.
+      json: report.unmanaged.length
+        ? { findings, unmanaged: report.unmanaged }
+        : { findings },
       indent: 2,
-      plain: () => formatDriftFindings(findings),
+      plain: () =>
+        [
+          formatDriftFindings(findings),
+          ...(report.unmanaged.length
+            ? [
+                "",
+                "Left alone, as `unmanaged` in the config lists them (not differences):",
+                formatUnmanaged(report.unmanaged),
+              ]
+            : []),
+          ...(hint ? ["", hint] : []),
+          // The exit code alone would read as success to a script.
+          ...(findings.length
+            ? [
+                "",
+                strict
+                  ? `${count} found: drift exits with code 1 (--strict).`
+                  : `${count} found. drift still exits with code 0; pass --strict to exit with code 1 when it finds differences, as a CI check needs.`,
+              ]
+            : []),
+        ].join("\n"),
     });
 
-    if (context.values.strict && findings.length) {
+    if (strict && findings.length) {
       process.exitCode = 1;
     }
   });
@@ -293,19 +351,41 @@ export const repair = (
   });
 
 export const adopt = (context: CliContext, project: Project): Promise<void> =>
-  withRunner(project, async (runner) => {
+  withDatabase(project, async (driver, signal) => {
+    const runner = migrator({ ...project.runnerOptions, driver, signal });
     const { values } = context;
     // Checked before the runner may need it to verify the boundary.
     verificationUrl(project);
     const adopted = await context.progress("Recording the local chain", () =>
       runner.adopt(values.to ? { to: values.to } : {}),
     );
+    // Adoption takes the database as it is, and this is where a schema
+    // declared with rowSecurity: false meets a database that hides rows.
+    // The chain is recorded either way: the declaration is the
+    // application's, not a migration's. A table the config's `unmanaged`
+    // vouches for is not mentioned.
+    const { unmanaged } = project.runnerOptions;
+    const rowSecurity = await rowSecurityFindings({
+      execute: driver.execute,
+      tables: project.rowsVisible(),
+      ...(unmanaged ? { unmanaged } : {}),
+    });
+
     context.emit({
-      json: { adopted },
+      json: rowSecurity.length ? { adopted, rowSecurity } : { adopted },
       plain: () =>
-        adopted.length
-          ? adopted.map((id) => `Adopted ${id}`).join("\n")
-          : "Nothing to adopt.",
+        [
+          adopted.length
+            ? adopted.map((id) => `Adopted ${id}`).join("\n")
+            : "Nothing to adopt.",
+          ...(rowSecurity.length
+            ? [
+                "",
+                `Row-level security on ${counted(rowSecurity.length, "table")} of a schema declared with rowSecurity: false (drift reports the same):`,
+                formatRowSecurity(rowSecurity),
+              ]
+            : []),
+        ].join("\n"),
     });
   });
 
@@ -330,7 +410,7 @@ export const status = (context: CliContext, project: Project): Promise<void> =>
           ? statuses
               .map(
                 (entry) =>
-                  `${entry.status.padEnd(7)} ${entry.id}${entry.status === "incomplete" ? ` · ${entry.direction} · ${entry.statement} confirmed statements · ${entry.running ? "running in another process" : "repair required"}` : ""}`,
+                  `${entry.status.padEnd(7)} ${entry.id}${entry.status === "incomplete" ? ` · ${entry.direction} · ${counted(entry.statement ?? 0, "confirmed statement")} · ${entry.running ? "running in another process" : "repair required"}` : ""}`,
               )
               .join("\n")
           : "No migrations.",

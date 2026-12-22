@@ -2,7 +2,6 @@
  * Query profiler: records per-request query timings through AsyncLocalStorage and serves them over HTTP with a token.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID, timingSafeEqual } from "node:crypto";
 import { serveProfiler } from "./http";
 import { cloneParameter } from "../query/codecs";
 import { postgresRenderer } from "../query/compile/postgres/render";
@@ -94,6 +93,7 @@ const serialize = (value: unknown) =>
 const constantTimeEqual = (
   candidate: string | null,
   expected: string,
+  timingSafeEqual: (left: Uint8Array, right: Uint8Array) => boolean,
 ): boolean => {
   if (candidate === null) {
     return false;
@@ -435,6 +435,8 @@ export const createProfiler = (
       );
     }
 
+    // Only the endpoint needs `node:crypto`: loaded here, not with the library.
+    const { randomUUID, timingSafeEqual } = await import("node:crypto");
     const token =
       settings.token ?? process.env.SYMMETRIA_PROFILE_TOKEN ?? randomUUID();
 
@@ -476,7 +478,11 @@ export const createProfiler = (
           (site !== null && site !== "same-origin" && site !== "none") ||
           // Captured SQL and parameters are as sensitive as EXPLAIN ANALYZE,
           // which re-executes the statement: every route needs the token.
-          !constantTimeEqual(request.headers.get("x-symmetria-token"), token)
+          !constantTimeEqual(
+            request.headers.get("x-symmetria-token"),
+            token,
+            timingSafeEqual,
+          )
         ) {
           return Response.json(
             { error: "Forbidden" },

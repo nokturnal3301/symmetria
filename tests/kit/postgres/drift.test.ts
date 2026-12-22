@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   schema,
   table,
@@ -6,22 +8,35 @@ import {
   int,
   text,
   bool,
+  date,
   timestamptz,
   varchar,
   numeric,
   oneOf,
   index,
   sql,
+  not,
+  or,
+  now,
+  today,
   operatorClass,
+  CheckViolation,
+  UniqueViolation,
 } from "../../../packages/runtime/src";
 import { normalizeResult } from "../../../packages/runtime/src/entries/internal";
 import {
   detectDrift,
+  formatDriftFindings,
+  formatUnmanaged,
+  inspectDrift,
   migrationSnapshot,
   parseMigrationSnapshot,
+  rowSecurityFindings,
+  type UnmanagedObject,
 } from "../../../packages/kit/src";
 import { expressionKey } from "../../../packages/kit/src/migrations/expressions";
 import { testDatabase } from "../../support/postgres";
+import { migrationDirectory } from "../../support/directories";
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
 
@@ -123,6 +138,75 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
           schemaName: fixture.namespace,
         }),
       ).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("String methods, boolean columns, now() and today() in indexes and checks have no drift", async () => {
+    const model = schema({
+      records: table({
+        id: int.auto,
+        email: text,
+        label: varchar(40).nullable,
+        active: bool.default(true),
+        dueOn: date.nullable,
+        createdAt: timestamptz.now,
+      })
+        .indexes(({ id, email, label, active }) => ({
+          lowerEmail: index(email.toLowerCase()).unique,
+          upper: index(email.toUpperCase()),
+          trimmed: index(label.trim(), email.trimStart().trimEnd()),
+          joined: index(email.concat(":", label)),
+          replaced: index(email.replaceAll("@", " at ")),
+          internal: index(id).where(email.endsWith("@example.com")),
+          percent: index(email).where(email.includes("50%_\\")),
+          named: index(label).where(
+            label.startsWith("a", { ignoreCase: true }),
+          ),
+          own: index(id).where(email.startsWith(label)),
+          live: index(email).where(active),
+          dead: index(id).where(not(active)),
+        }))
+        .checks(({ email, label, active, dueOn, createdAt }) => ({
+          lower: label.toLowerCase().is(label),
+          at: email.includes("@"),
+          trimmed: label.trim().is(label),
+          live: or(active, not(email.includes("%"))),
+          future: dueOn.atLeast(today()),
+          soon: dueOn.below(today().plus("1 year")),
+          past: createdAt.atMost(now().plus("1 day")),
+        })),
+    });
+    const fixture = await testDatabase({ url: databaseUrl!, schema: model });
+
+    try {
+      expect(
+        await detectDrift({
+          execute: fixture.driver.execute,
+          snapshot: model.$snapshot(),
+          schemaName: fixture.namespace,
+        }),
+      ).toEqual([]);
+
+      // The unique index is on the lowered text, and the checks hold.
+      await fixture.database.records.insert({ email: "ada@example.com" });
+      await expect(
+        fixture.database.records.insert({ email: "ADA@example.com" }).execute(),
+      ).rejects.toBeInstanceOf(UniqueViolation);
+      await expect(
+        fixture.database.records.insert({ email: "no-at-sign" }).execute(),
+      ).rejects.toBeInstanceOf(CheckViolation);
+      await expect(
+        fixture.database.records
+          .insert({ email: "bob@example.com", dueOn: "2000-01-01" })
+          .execute(),
+      ).rejects.toBeInstanceOf(CheckViolation);
+      expect(
+        await fixture.database.records(({ email }) => ({ email }), {
+          where: ({ email }) => email.toLowerCase().is("ada@example.com"),
+        }),
+      ).toEqual([{ email: "ada@example.com" }]);
     } finally {
       await fixture.close();
     }
@@ -645,6 +729,596 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
         },
       ]);
     } finally {
+      await fixture.close();
+    }
+  });
+
+  test("unmanaged entries accept exactly the object they name: a generated column's expression, an extra constraint, an extra index", async () => {
+    const model = schema({
+      items: table({ orderId: int, lineNo: int }).primaryKey((items) => [
+        items.orderId,
+        items.lineNo,
+      ]),
+      events: table({
+        id: int.auto,
+        orderId: int,
+        lineNo: int,
+        title: text,
+        shout: text.nullable,
+      }),
+    });
+    const fixture = await testDatabase({ url: databaseUrl!, schema: model });
+    const run = (statement: string) =>
+      fixture.driver.execute({ sql: statement, parameters: [] });
+    const report = (unmanaged: readonly UnmanagedObject[]) =>
+      inspectDrift({
+        execute: fixture.driver.execute,
+        snapshot: model.$snapshot(),
+        schemaName: fixture.namespace,
+        unmanaged,
+      });
+    const kinds = async (unmanaged: readonly UnmanagedObject[]) =>
+      (await report(unmanaged)).findings.map(
+        ({ kind, table: name, column, actual }) =>
+          [kind, name, column ?? actual].join(" "),
+      );
+    const FOREIGN_KEY =
+      "FOREIGN KEY (order_id, line_no) REFERENCES items(order_id, line_no) ON DELETE CASCADE";
+
+    try {
+      // What the schema cannot declare: a stored generated column, a
+      // composite foreign key, an exclusion constraint and a BRIN index.
+      await run("ALTER TABLE events DROP COLUMN shout");
+      await run(
+        "ALTER TABLE events ADD COLUMN shout text GENERATED ALWAYS AS (upper(title)) STORED",
+      );
+      await run(
+        `ALTER TABLE events ADD CONSTRAINT events_order_id_line_no_fkey ${FOREIGN_KEY}`,
+      );
+      await run(
+        "ALTER TABLE events ADD CONSTRAINT events_title_excl EXCLUDE (title WITH =)",
+      );
+      await run(
+        "CREATE INDEX events_order_brin ON events USING brin (order_id)",
+      );
+
+      expect(await kinds([])).toEqual([
+        "default-mismatch events shout",
+        "extra-constraint events events_order_id_line_no_fkey",
+        "extra-constraint events events_title_excl",
+        "extra-index events events_order_brin",
+      ]);
+
+      const unmanaged: UnmanagedObject[] = [
+        { table: "events", column: "shout", generated: "upper(title)" },
+        {
+          table: "events",
+          constraint: "events_order_id_line_no_fkey",
+          definition: FOREIGN_KEY,
+        },
+        { table: "events", constraint: "events_title_excl" },
+        {
+          table: "events",
+          index: "events_order_brin",
+          definition:
+            "CREATE INDEX events_order_brin ON events USING brin (order_id)",
+        },
+        // Nothing in the database needs this one.
+        { table: "events", index: "events_gone_idx" },
+      ];
+      const accepted = await report(unmanaged);
+
+      expect(accepted.findings).toEqual([]);
+      expect(accepted.unmanaged).toEqual([
+        {
+          ...unmanaged[0]!,
+          found: "GENERATED ALWAYS AS (upper(title)) STORED",
+        },
+        { ...unmanaged[1]!, found: FOREIGN_KEY },
+        {
+          ...unmanaged[2]!,
+          found: "EXCLUDE USING btree (title WITH =)",
+        },
+        // The table's schema, which is another one elsewhere, is left out.
+        {
+          ...unmanaged[3]!,
+          found:
+            "CREATE INDEX events_order_brin ON events USING brin (order_id)",
+        },
+        { ...unmanaged[4]!, stale: true },
+      ]);
+      expect(formatUnmanaged(accepted.unmanaged).split("\n")).toEqual([
+        'unmanaged             "events"."shout" (generated column, found GENERATED ALWAYS AS (upper(title)) STORED)',
+        `unmanaged             "events" (constraint events_order_id_line_no_fkey, found ${FOREIGN_KEY})`,
+        'unmanaged             "events" (constraint events_title_excl, found EXCLUDE USING btree (title WITH =))',
+        'unmanaged             "events" (index events_order_brin, found CREATE INDEX events_order_brin ON events USING brin (order_id))',
+        'stale-unmanaged       "events" (index events_gone_idx: nothing in the database differs because of this entry any more; remove it from `unmanaged`)',
+      ]);
+      // detectDrift() takes the list too, and another spelling of the
+      // expression is the same expression.
+      expect(
+        await detectDrift({
+          execute: fixture.driver.execute,
+          snapshot: model.$snapshot(),
+          schemaName: fixture.namespace,
+          unmanaged: [
+            { table: "events", column: "shout", generated: "UPPER( title )" },
+            ...unmanaged.slice(1),
+          ],
+        }),
+      ).toEqual([]);
+
+      // An entry accepts nothing else about its object, or about another one.
+      await run("ALTER TABLE events ALTER COLUMN shout TYPE varchar(80)");
+      await run(
+        "ALTER TABLE events ADD CONSTRAINT events_other_fkey FOREIGN KEY (order_id, line_no) REFERENCES items(order_id, line_no)",
+      );
+      expect(await kinds(unmanaged)).toEqual([
+        "type-mismatch events shout",
+        "extra-constraint events events_other_fkey",
+      ]);
+      await run("ALTER TABLE events ALTER COLUMN shout TYPE text");
+      await run("ALTER TABLE events DROP CONSTRAINT events_other_fkey");
+
+      // Once an object no longer reads as its entry says, it is a finding
+      // again, with both readings, and no longer listed as left alone.
+      await run(
+        "ALTER TABLE events DROP CONSTRAINT events_order_id_line_no_fkey",
+      );
+      await run(
+        "ALTER TABLE events ADD CONSTRAINT events_order_id_line_no_fkey FOREIGN KEY (order_id, line_no) REFERENCES items(order_id, line_no)",
+      );
+      await run("ALTER TABLE events DROP COLUMN shout");
+      await run(
+        "ALTER TABLE events ADD COLUMN shout text GENERATED ALWAYS AS (lower(title)) STORED",
+      );
+      await run("DROP INDEX events_order_brin");
+      await run(
+        "CREATE INDEX events_order_brin ON events USING brin (line_no)",
+      );
+
+      const changed = await report(unmanaged);
+
+      expect(changed.findings).toEqual([
+        {
+          kind: "default-mismatch",
+          table: "events",
+          column: "shout",
+          expected: "GENERATED ALWAYS AS (upper(title)) STORED",
+          actual: "GENERATED ALWAYS AS (lower(title)) STORED",
+        },
+        {
+          kind: "constraint-mismatch",
+          table: "events",
+          expected: `events_order_id_line_no_fkey ${FOREIGN_KEY}`,
+          actual:
+            "FOREIGN KEY (order_id, line_no) REFERENCES items(order_id, line_no)",
+        },
+        {
+          kind: "index-mismatch",
+          table: "events",
+          expected:
+            "CREATE INDEX events_order_brin ON events USING brin (order_id)",
+          actual: `CREATE INDEX events_order_brin ON ${fixture.namespace}.events USING brin (line_no)`,
+        },
+      ]);
+      expect(changed.unmanaged.map((entry) => Object.keys(entry))).toEqual([
+        ["table", "constraint", "found"],
+        ["table", "index", "stale"],
+      ]);
+
+      // Entries without the pinned text accept any reading of their object;
+      // a plain column or a default in the schema's place is not one.
+      const loose: UnmanagedObject[] = [
+        { table: "events", column: "shout" },
+        { table: "events", constraint: "events_order_id_line_no_fkey" },
+        { table: "events", constraint: "events_title_excl" },
+        { table: "events", index: "events_order_brin" },
+      ];
+
+      expect(await kinds(loose)).toEqual([]);
+      await run("ALTER TABLE events DROP COLUMN shout");
+      await run("ALTER TABLE events ADD COLUMN shout text DEFAULT 'x'");
+      expect(await kinds(loose)).toEqual(["default-mismatch events shout"]);
+
+      // A list that is not what it should be is refused, and says where.
+      for (const [list, problem] of [
+        [{ table: "events" }, "expected an array of"],
+        [[{ column: "shout" }], 'entry 1 ({"column":"shout"}) names no table'],
+        [
+          [loose[0], { table: "events", colum: "shout" }],
+          'entry 2 ({"table":"events","colum":"shout"}) names no column, constraint or index',
+        ],
+        [
+          [{ table: "events", column: "shout", index: "x" }],
+          "names column and index at once",
+        ],
+        [
+          [{ table: "events", column: "shout", definition: "upper(title)" }],
+          'has "definition", which a column entry does not take',
+        ],
+        [
+          [{ table: "events", index: "x", expression: "y" }],
+          'has an unknown key "expression"',
+        ],
+      ] as const) {
+        await expect(report(list as never)).rejects.toThrow(problem);
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("row-level security on a table of a schema declared with rowSecurity: false is a finding of its own", async () => {
+    const model = schema({
+      notes: { id: int.auto, body: text },
+      tags: { id: int.auto, label: text },
+      plain: { id: int.auto },
+      other: { id: int.auto },
+    });
+    const fixture = await testDatabase({ url: databaseUrl!, schema: model });
+    const run = (statement: string) =>
+      fixture.driver.execute({ sql: statement, parameters: [] });
+    const role = `drift_reader_${crypto.randomUUID().replaceAll("-", "")}`;
+    const expected =
+      "no row-level security: the schema is declared with rowSecurity: false";
+    const wrong =
+      "With rowSecurity: false, count() and exists() leave out the JOINs that would notice a hidden row: a role that cannot read every row then gets counts that include rows whose related rows it cannot read.";
+    const entry = (table: string) =>
+      `unmanaged: [{ table: "${table}", rowSecurity: true, reason: "<why>" }]`;
+    const owner = String(
+      normalizeResult(await run("SELECT current_user AS role")).rows[0]!.role,
+    );
+    const report = (rowsVisible?: string[], unmanaged?: UnmanagedObject[]) =>
+      inspectDrift({
+        execute: fixture.driver.execute,
+        snapshot: model.$snapshot(),
+        schemaName: fixture.namespace,
+        ...(rowsVisible ? { rowsVisible } : {}),
+        ...(unmanaged ? { unmanaged } : {}),
+      });
+    const drift = async (rowsVisible?: string[]) =>
+      (await report(rowsVisible)).findings;
+    // The tables the application declares: "other" is not among them.
+    const declared = ["notes", "plain", "tags"];
+
+    try {
+      expect(await drift(declared)).toEqual([]);
+
+      await run("ALTER TABLE notes ENABLE ROW LEVEL SECURITY");
+      await run("CREATE POLICY notes_read ON notes FOR SELECT USING (id > 1)");
+      await run("CREATE POLICY notes_owner ON notes USING (id > 2)");
+      await run("ALTER TABLE tags ENABLE ROW LEVEL SECURITY");
+      await run("ALTER TABLE tags FORCE ROW LEVEL SECURITY");
+      await run("ALTER TABLE other ENABLE ROW LEVEL SECURITY");
+      // A policy alone hides nothing while row-level security is off.
+      await run("CREATE POLICY plain_all ON plain USING (true)");
+
+      // Without the declaration the schema says nothing of it: no finding.
+      expect(await drift()).toEqual([]);
+
+      // The finding says what goes wrong when the declaration is not true,
+      // and the two ways out: vouch for the table, or remove the declaration.
+      const bypassing = (table: string) =>
+        `The role this check is connected as ("${owner}") is not subject to it (the table's owner, a superuser or a role with BYPASSRLS); every other role is. ${wrong} If the application only connects as roles it does not apply to, say so in the migration config and drift accepts the table: ${entry(table)}. If it also connects as a role it hides rows from, remove rowSecurity: false from schema().`;
+      const notes = {
+        kind: "row-security" as const,
+        table: "notes",
+        expected,
+        actual:
+          'row-level security enabled with policies "notes_owner" and "notes_read"',
+        note: bypassing("notes"),
+      };
+      const tags = {
+        kind: "row-security" as const,
+        table: "tags",
+        expected,
+        actual:
+          "row-level security enabled and forced without a policy, which hides every row",
+        note: bypassing("tags"),
+      };
+
+      expect(await drift(declared)).toEqual([notes, tags]);
+      expect(formatDriftFindings(await drift(["tags"]))).toBe(
+        `row-security          "tags" (expected ${expected}, found row-level security enabled and forced without a policy, which hides every row)\n  ${bypassing("tags")}`,
+      );
+
+      // An entry vouches for a table: the roles the application connects as
+      // read every row. The table is then listed with what the database
+      // has, and is no finding; the other table still is.
+      const vouched: UnmanagedObject[] = [
+        {
+          table: "notes",
+          rowSecurity: true,
+          reason: "the application connects as the owner",
+        },
+        // Nothing to vouch for: no row-level security, or none declared absent.
+        { table: "plain", rowSecurity: true },
+        { table: "other", rowSecurity: true },
+      ];
+      const accepted = await report(declared, vouched);
+
+      expect(accepted.findings).toEqual([tags]);
+      expect(accepted.unmanaged).toEqual([
+        {
+          ...vouched[0]!,
+          found: `enabled with policies "notes_owner" and "notes_read"; the role this check is connected as ("${owner}") is not subject to it`,
+        },
+        { ...vouched[1]!, stale: true },
+        { ...vouched[2]!, stale: true },
+      ]);
+      expect(formatUnmanaged(accepted.unmanaged).split("\n")).toEqual([
+        `unmanaged             "notes" (row-level security, found enabled with policies "notes_owner" and "notes_read"; the role this check is connected as ("${owner}") is not subject to it)`,
+        'stale-unmanaged       "plain" (row-level security: nothing in the database differs because of this entry any more; remove it from `unmanaged`)',
+        'stale-unmanaged       "other" (row-level security: nothing in the database differs because of this entry any more; remove it from `unmanaged`)',
+      ]);
+      expect(
+        await rowSecurityFindings({
+          execute: fixture.driver.execute,
+          tables: declared,
+          schemaName: fixture.namespace,
+          unmanaged: [vouched[0]!, { table: "tags", rowSecurity: true }],
+        }),
+      ).toEqual([]);
+      // Without the declaration there is nothing to vouch for: every such
+      // entry is stale.
+      expect(
+        (await report(undefined, vouched)).unmanaged.map(
+          (match) => "stale" in match,
+        ),
+      ).toEqual([true, true, true]);
+      // The entry is exactly that: a table, `rowSecurity: true`, a reason.
+      for (const [list, problem] of [
+        [
+          [{ table: "notes", rowSecurity: false }],
+          "has a rowSecurity that is not true",
+        ],
+        [
+          [{ table: "notes", rowSecurity: "yes" }],
+          "has a rowSecurity that is not true",
+        ],
+        [
+          [{ table: "notes", rowSecurity: true, index: "notes_idx" }],
+          "names index and rowSecurity at once",
+        ],
+        [
+          [{ table: "notes", rowSecurity: true, definition: "x" }],
+          'has "definition", which a rowSecurity entry does not take',
+        ],
+        [
+          [{ table: "notes", rowSecurity: true, policies: ["a"] }],
+          'has an unknown key "policies"',
+        ],
+        [
+          [{ table: "notes", rowSecurity: true, reason: 5 }],
+          "has a reason that is not text",
+        ],
+        [[{ rowSecurity: true }], "names no table"],
+      ] as const) {
+        await expect(report(declared, list as never)).rejects.toThrow(problem);
+      }
+      // The finding comes next to whatever else differs.
+      await run("ALTER TABLE plain ADD COLUMN extra int");
+      expect((await drift(declared)).map((finding) => finding.kind)).toEqual([
+        "extra-column",
+        "row-security",
+        "row-security",
+      ]);
+
+      // As a role the policies apply to, the finding says so.
+      await run(`CREATE ROLE ${role}`);
+
+      try {
+        const subject = await fixture.driver.transaction!(async (tx) => {
+          await tx.execute({ sql: `SET LOCAL ROLE ${role}`, parameters: [] });
+
+          return rowSecurityFindings({
+            execute: tx.execute,
+            tables: ["notes"],
+            schemaName: fixture.namespace,
+          });
+        });
+
+        expect(subject).toEqual([
+          {
+            kind: "row-security",
+            table: "notes",
+            expected,
+            actual:
+              'row-level security enabled with policies "notes_owner" and "notes_read"',
+            note: `It applies to the role this check is connected as ("${role}"). ${wrong} If it hides rows from a role the application connects as, remove rowSecurity: false from schema(). If every role the application connects as reads all rows of the table (the policies let it, or it connects as a role they do not apply to), say so in the migration config and drift accepts the table: ${entry("notes")}.`,
+          },
+        ]);
+      } finally {
+        await run(`DROP ROLE ${role}`);
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  // The declaration is not part of a snapshot: the CLI reads it from the
+  // schema() value of the config through the runtime's bridge
+  // (visibleTables of symmetria/internal).
+  test("the CLI reports row-level security for a config whose schema is declared with rowSecurity: false, until the config vouches for the table: drift, behind the chain, and adopt", async () => {
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ marker: { id: int } }),
+    });
+    const directory = await migrationDirectory();
+    const run = (statement: string) =>
+      fixture.driver.execute({ sql: statement, parameters: [] });
+    const address = new URL(databaseUrl!);
+    address.searchParams.set("options", `-c search_path=${fixture.namespace}`);
+    const reason = "the application connects as the table's owner";
+    const config = (declared: boolean, extra = "", vouched = false) => {
+      const path = join(
+        directory,
+        `config-${declared}${extra ? "-next" : ""}${vouched ? "-vouched" : ""}.ts`,
+      );
+
+      return writeFile(
+        path,
+        `import { schema, table, int, text } from ${JSON.stringify(resolve("packages/runtime/src/index.ts"))};
+export default {
+  schema: schema(
+    {
+      users: { id: int.auto, name: text },
+      notes: ({ users }) => table({ id: int.auto, author: users, body: text${extra} }),
+    },
+    ${declared ? "{ rowSecurity: false }" : "{}"},
+  ),
+  directory: "files",
+  databaseUrl: ${JSON.stringify(address.toString())},
+  metadataSchema: ${JSON.stringify(fixture.namespace)},${vouched ? `\n  unmanaged: [{ table: "notes", rowSecurity: true, reason: ${JSON.stringify(reason)} }],` : ""}
+};
+`,
+      ).then(() => path);
+    };
+    const cli = async (path: string, ...argumentsList: string[]) => {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          resolve("packages/kit/src/cli/index.ts"),
+          ...argumentsList,
+          "--config",
+          path,
+        ],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, DATABASE_URL: "", NO_COLOR: "1" },
+        },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+
+      return { stdout, stderr, exitCode };
+    };
+    const finding = {
+      kind: "row-security",
+      table: "notes",
+      expected:
+        "no row-level security: the schema is declared with rowSecurity: false",
+      actual: 'row-level security enabled with policy "notes_own"',
+    };
+
+    try {
+      await run("DROP TABLE marker");
+      const declared = await config(true);
+      const plain = await config(false);
+      const generated = await cli(declared, "generate", "initial");
+
+      expect(generated.exitCode, generated.stderr).toBe(0);
+      expect((await cli(declared, "migrate")).exitCode).toBe(0);
+      expect(await cli(declared, "drift", "--strict", "--json")).toMatchObject({
+        exitCode: 0,
+        stdout: '{\n  "findings": []\n}\n',
+      });
+
+      await run("ALTER TABLE notes ENABLE ROW LEVEL SECURITY");
+      await run("CREATE POLICY notes_own ON notes USING (author_id = 1)");
+
+      // The same database is fine for a schema that promises nothing.
+      expect(await cli(plain, "drift", "--strict", "--json")).toMatchObject({
+        exitCode: 0,
+        stdout: '{\n  "findings": []\n}\n',
+      });
+
+      const drift = await cli(declared, "drift", "--strict", "--json");
+
+      expect(drift.exitCode, drift.stderr).toBe(1);
+      expect(JSON.parse(drift.stdout).findings).toMatchObject([finding]);
+      expect((await cli(declared, "drift")).stdout).toContain(
+        'row-security          "notes" (expected no row-level security: the schema is declared with rowSecurity: false, found row-level security enabled with policy "notes_own")\n  The role this check is connected as',
+      );
+      // The finding names the entry that accepts the table.
+      expect(JSON.parse(drift.stdout).findings[0].note).toContain(
+        'say so in the migration config and drift accepts the table: unmanaged: [{ table: "notes", rowSecurity: true, reason: "<why>" }]',
+      );
+
+      // With that entry the table is listed as left alone, and drift
+      // passes, also under --strict.
+      const vouched = await config(true, "", true);
+      const accepted = await cli(vouched, "drift", "--strict", "--json");
+
+      expect(accepted.exitCode, accepted.stderr).toBe(0);
+      expect(JSON.parse(accepted.stdout)).toEqual({
+        findings: [],
+        unmanaged: [
+          {
+            table: "notes",
+            rowSecurity: true,
+            reason,
+            found: expect.stringMatching(
+              /^enabled with policy "notes_own"; the role this check is connected as \("[^"]+"\) is not subject to it$/,
+            ),
+          },
+        ],
+      });
+      expect((await cli(vouched, "drift", "--strict")).stdout).toMatch(
+        /^No schema drift detected\.\n\nLeft alone, as `unmanaged` in the config lists them \(not differences\):\nunmanaged {13}"notes" \(row-level security, found enabled with policy "notes_own"; the role this check is connected as \("[^"]+"\) is not subject to it\)\n$/,
+      );
+      expect(
+        JSON.parse((await cli(vouched, "adopt", "--json")).stdout),
+      ).toEqual({ adopted: ["000001_initial"] });
+      // An entry that vouches for nothing is refused where the config is read.
+      const refused = join(directory, "config-refused.ts");
+
+      await writeFile(
+        refused,
+        `export default { directory: "files", databaseUrl: ${JSON.stringify(address.toString())}, unmanaged: [{ table: "notes", rowSecurity: false }] };\n`,
+      );
+      expect((await cli(refused, "drift")).stderr).toBe(
+        'symmetria: invalid unmanaged in the config: entry 1 ({"table":"notes","rowSecurity":false}) has a rowSecurity that is not true; expected { table, column }, { table, constraint } or { table, index }, each a name as the database spells it, with an optional generated or definition text and a reason, or { table, rowSecurity: true } with an optional reason\n',
+      );
+
+      // Adoption records the chain and says the same.
+      const adopted = await cli(declared, "adopt", "--json");
+
+      expect(adopted.exitCode, adopted.stderr).toBe(0);
+      expect(JSON.parse(adopted.stdout)).toMatchObject({
+        adopted: ["000001_initial"],
+        rowSecurity: [finding],
+      });
+      expect((await cli(declared, "adopt")).stdout).toContain(
+        'Row-level security on 1 table of a schema declared with rowSecurity: false (drift reports the same):\n"notes": row-level security enabled with policy "notes_own", and the schema is declared with rowSecurity: false.',
+      );
+      expect(JSON.parse((await cli(plain, "adopt", "--json")).stdout)).toEqual({
+        adopted: ["000001_initial"],
+      });
+
+      // A database behind the chain is not compared with the snapshot,
+      // and is still asked what the schema declares of it.
+      const next = await config(true, ", pinned: text.nullable");
+
+      expect((await cli(next, "generate", "pinned")).exitCode).toBe(0);
+
+      const behind = await cli(next, "drift", "--strict", "--json");
+
+      expect(behind.exitCode, behind.stderr).toBe(1);
+      expect(JSON.parse(behind.stdout)).toMatchObject({
+        findings: [finding],
+        behind: { migrations: 1, lastApplied: "000001_initial" },
+      });
+
+      const vouchedBehind = await cli(
+        await config(true, ", pinned: text.nullable", true),
+        "drift",
+        "--strict",
+        "--json",
+      );
+
+      expect(vouchedBehind.exitCode, vouchedBehind.stderr).toBe(0);
+      expect(JSON.parse(vouchedBehind.stdout)).toMatchObject({
+        findings: [],
+        behind: { migrations: 1, lastApplied: "000001_initial" },
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
       await fixture.close();
     }
   });

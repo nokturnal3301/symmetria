@@ -17,7 +17,7 @@ import {
   type SchemaCodecs,
 } from "../codecs";
 import { canonicalType } from "../codecs/type-names";
-import { dataError } from "../codecs/deferred";
+import { dataError, valueSubject } from "../codecs/deferred";
 import { embeddingColumns } from "../../schema/search-columns";
 import type { MeaningSource } from "../../schema/search";
 import { capturedTexts, valueText } from "../document";
@@ -189,7 +189,10 @@ const keyValueObject = (value: object): boolean =>
 const DECIMAL = /^([+-]?)(\d*)(?:\.(\d*))?$/;
 
 /** Two plain decimals by value; undefined when either is not one. */
-const compareDecimals = (left: string, right: string): number | undefined => {
+export const compareDecimals = (
+  left: string,
+  right: string,
+): number | undefined => {
   const a = DECIMAL.exec(left);
   const b = DECIMAL.exec(right);
 
@@ -503,10 +506,17 @@ export const nestedInput = (
     if (typeof value === "object" && COLUMN_EXPRESSION in value) {
       return value;
     }
-    const encoded = createExpression({
-      outputName: column,
-      node: valueNode(value, codec),
-    });
+    // A value the column's codec rejects names the column.
+    const outer = valueSubject([name, column]);
+    let node: ValueNode;
+
+    try {
+      node = valueNode(value, codec);
+    } finally {
+      valueSubject(outer);
+    }
+
+    const encoded = createExpression({ outputName: column, node });
     if (read) {
       capturedTexts.set(encoded, valueText(value, read) ?? "");
     }

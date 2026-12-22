@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import {
+  junction,
   schema,
   table,
+  one,
+  many,
   int,
   text,
   uuid,
@@ -40,6 +43,7 @@ import {
   lintMigrationSQL,
   formatLintFindings,
   normalizeSqlType,
+  type RenameHints,
 } from "../../../packages/kit/src";
 import {
   formatMigrationSQL,
@@ -51,6 +55,11 @@ import {
   readExpression,
 } from "../../../packages/kit/src/migrations/expressions";
 import { objectName } from "../../../packages/kit/src/migrations/snapshot";
+import {
+  leadingColumn,
+  servedBy,
+} from "../../../packages/kit/src/migrations/index-cover";
+import { leadingColumn as runtimeLeadingColumn } from "../../../packages/runtime/src/schema/indexes";
 
 test("migration snapshots normalize physical names, defaults and ordering without losing bigint or Date", () => {
   const model = schema({
@@ -403,16 +412,58 @@ test("explicit renames preserve tables and columns and rename dependent constrai
       renames: { tables: { typo: "members" } },
     }),
   ).toThrow(/invalid table rename/);
+
+  // A hint that fits nothing says which side has no such name, and what is there.
+  const refused = (renames: RenameHints): string => {
+    try {
+      diffSchemas(before.$snapshot(), after.$snapshot(), { renames });
+    } catch (error) {
+      return (error as Error).message;
+    }
+
+    return "";
+  };
+
+  expect(refused({ tables: { typo: "members" } })).toBe(
+    'symmetria: invalid table rename "typo" -> "members": the latest snapshot has no table "typo" (it has "posts", "users"); a rename goes from the name in the latest snapshot to the name in the schema, both as SQL names',
+  );
+  expect(refused({ tables: { users: "people" } })).toBe(
+    'symmetria: invalid table rename "users" -> "people": the schema has no table "people" to rename it to (it has "members", "posts"); a rename goes from the name in the latest snapshot to the name in the schema, both as SQL names',
+  );
+  expect(
+    refused({
+      tables: { users: "members" },
+      columns: { members: { name: "displayName" } },
+    }),
+  ).toBe(
+    'symmetria: invalid column rename "members.name" -> "displayName": the schema has no column "displayName" in "members" to rename it to (it has "id", "display_name"); a rename goes from the name in the latest snapshot to the name in the schema, both as SQL names',
+  );
+  expect(
+    refused({
+      tables: { users: "members" },
+      columns: { members: { full_name: "display_name" } },
+    }),
+  ).toBe(
+    'symmetria: invalid column rename "members.full_name" -> "display_name": the latest snapshot has no column "full_name" in "users" (it has "id", "name"); a rename goes from the name in the latest snapshot to the name in the schema, both as SQL names',
+  );
+  expect(
+    refused({
+      tables: { users: "members" },
+      columns: { users: { name: "display_name" } },
+    }),
+  ).toBe(
+    'symmetria: unknown column-rename table "users": column renames are keyed by the table\'s SQL name in the schema (its new name when the table is renamed too), and no table of that name is in both the latest snapshot and the schema; the tables in both are "posts", "members"',
+  );
 });
 
 test("only definitions and keys that use changed columns are rebuilt", () => {
-  const version = (renamed: boolean, wide: boolean) =>
+  const version = (renamed: boolean, small: boolean) =>
     schema({
       accounts: table({
         id: int.auto,
         code: text.unique,
         ...(renamed ? { displayName: text } : { name: text }),
-        score: wide ? bigint : int,
+        score: small ? int : bigint,
         slug: text,
       })
         .indexes((accounts) => ({
@@ -428,12 +479,19 @@ test("only definitions and keys that use changed columns are rebuilt", () => {
   const plan = diffSchemas(version(false, false), version(true, true), {
     renames: { columns: { accounts: { name: "display_name" } } },
   });
+  // bigint to integer converts the values: what uses the column is rebuilt.
   const rebuilds = plan.up.filter((sql) => /INDEX|CONSTRAINT/.test(sql));
   expect(rebuilds).toEqual([
     'DROP INDEX "accounts_by_score_idx"',
     'ALTER TABLE "accounts" DROP CONSTRAINT "accounts_positive_check"',
-    'ALTER TABLE "accounts" ADD CONSTRAINT "accounts_positive_check" CHECK ("score" > E\'0\')',
+    'ALTER TABLE "accounts" ADD CONSTRAINT "accounts_positive_check" CHECK ("score" > 0)',
     'CREATE INDEX "accounts_by_score_idx" ON "accounts" USING btree ("score")',
+  ]);
+  // The way back only widens the column: PostgreSQL keeps the index on it,
+  // and the check is built again to read as the schema declares it for bigint.
+  expect(plan.down.filter((sql) => /INDEX|CONSTRAINT/.test(sql))).toEqual([
+    'ALTER TABLE "accounts" DROP CONSTRAINT "accounts_positive_check"',
+    'ALTER TABLE "accounts" ADD CONSTRAINT "accounts_positive_check" CHECK ("score" > E\'0\')',
   ]);
 });
 
@@ -613,7 +671,7 @@ test("a column that becomes an enum in the migration that adds a label rebuilds 
     ).up,
   ).toEqual([
     "ALTER TYPE \"State\" ADD VALUE E'hidden'",
-    'ALTER TABLE "comments" ALTER COLUMN "state" TYPE text USING "state"::text::text',
+    'ALTER TABLE "comments" ALTER COLUMN "state" TYPE text USING "state"::text',
     'ALTER TABLE "posts" ADD COLUMN "second" "State"',
   ]);
 });
@@ -2665,4 +2723,256 @@ test("a USING conversion without one of its directions is refused with its name"
   ).toThrow(
     'symmetria: the USING conversion for "items.v" needs both directions, and "down" is missing',
   );
+});
+
+test("an index another index serves is dropped after that index is built, and the saved SQL says it is not missed", () => {
+  // `earlier` declares what releases before the index rules created by
+  // themselves; declaring them is also how a project keeps them.
+  const declare = (earlier: boolean) =>
+    schema({
+      users: { id: int.auto },
+      tags: { id: int.auto },
+      posts: ({ users }) =>
+        table({
+          id: int.auto,
+          author: one(users),
+          title: text,
+          published: bool.default(false),
+        }).indexes((posts) => ({
+          ...(earlier ? { authorId: index(posts.authorId) } : {}),
+          latest: index(posts.authorId, posts.published, posts.id.descending),
+        })),
+      postTags: ({ posts, tags }) =>
+        junction({ post: posts, tag: tags }).indexes((link) => ({
+          ...(earlier ? { tagId: index(link.tagId) } : {}),
+        })),
+    }).$snapshot();
+  const reference =
+    '-- symmetria: caution: index "posts_author_id_idx" is no longer declared; dropping it loses no data, and lookups that used it use index "posts_latest_idx", which starts with the same column.\n';
+  const junctionNote =
+    '-- symmetria: caution: index "post_tags_tag_id_idx" is no longer declared; dropping it loses no data, and lookups that used it use index "post_tags_tag_id_post_id_idx", which starts with the same column.\n';
+  const plan = diffSchemas(declare(true), declare(false));
+
+  // The index that is already there needs no order; the junction's new index
+  // is built before the one it replaces goes.
+  expect(plan.up).toEqual([
+    `${reference}DROP INDEX "posts_author_id_idx"`,
+    'CREATE INDEX "post_tags_tag_id_post_id_idx" ON "post_tags" USING btree ("tag_id", "post_id")',
+    `${junctionNote}DROP INDEX "post_tags_tag_id_idx"`,
+  ]);
+  // Back: the index on one key first, then the wider one goes.
+  expect(plan.down).toEqual([
+    'CREATE INDEX "post_tags_tag_id_idx" ON "post_tags" USING btree ("tag_id")',
+    'CREATE INDEX "posts_author_id_idx" ON "posts" USING btree ("author_id")',
+    '-- symmetria: caution: index "post_tags_tag_id_post_id_idx" is no longer declared; dropping it loses no data, but queries that used it can get slower.\nDROP INDEX "post_tags_tag_id_post_id_idx"',
+  ]);
+  expect(
+    diffSchemas(declare(true), declare(false), { online: true }).up,
+  ).toEqual([
+    `${reference}DROP INDEX CONCURRENTLY "posts_author_id_idx"`,
+    'CREATE INDEX CONCURRENTLY "post_tags_tag_id_post_id_idx" ON "post_tags" USING btree ("tag_id", "post_id")',
+    `${junctionNote}DROP INDEX CONCURRENTLY "post_tags_tag_id_idx"`,
+  ]);
+
+  // Nothing is lost, so nothing asks for --allow-destructive: the review and
+  // the lint of the saved file rate every statement a caution.
+  expect(
+    lintMigration(plan).map((finding) => [finding.level, finding.message]),
+  ).toEqual([
+    [
+      "caution",
+      'Index "post_tags_tag_id_idx" is dropped; lookups that used it use index "post_tags_tag_id_post_id_idx", which starts with the same column.',
+    ],
+    [
+      "caution",
+      'Index "post_tags_tag_id_post_id_idx" is created inside the migration transaction and blocks writes while it builds.',
+    ],
+    [
+      "caution",
+      'Index "posts_author_id_idx" is dropped; lookups that used it use index "posts_latest_idx", which starts with the same column.',
+    ],
+  ]);
+  expect(
+    lintMigrationSQL(`${plan.up.join(";\n")};`).map((finding) => finding.level),
+  ).toEqual(["caution", "caution", "caution"]);
+
+  // The same schema on both sides is no migration, with or without them.
+  expect(diffSchemas(declare(true), declare(true)).up).toEqual([]);
+  expect(diffSchemas(declare(false), declare(false)).up).toEqual([]);
+});
+
+test("an index is dropped first when something else in the migration needs it gone", () => {
+  const before = schema({
+    records: table({
+      id: int.auto,
+      owner: int,
+      code: text,
+      note: text,
+      kind: text,
+    }).indexes((records) => ({
+      byOwner: index(records.owner),
+      byCode: index(records.code).unique,
+      byNote: index(records.note),
+      byKind: index(records.kind),
+    })),
+    others: { id: int.auto, owner: int },
+  }).$snapshot();
+  const after = schema(
+    {
+      // Each index built here leads with the column of an index that goes.
+      records: table({
+        id: int.auto,
+        owner: bigint,
+        code: text,
+        note: text,
+        kind: text,
+      }).indexes((records) => ({
+        ownerCode: index(records.owner, records.code),
+        codeOwner: index(records.code, records.owner),
+        noteCode: index(records.note, records.code),
+        kindCode: index(records.kind, records.code),
+      })),
+      others: { id: int.auto, owner: int },
+    },
+    // The name of an index that goes, given to an index of another table.
+    { indexes: ({ others }) => ({ records_by_note_idx: index(others.owner) }) },
+  ).$snapshot();
+  const up = diffSchemas(before, after, {
+    using: {
+      records: { owner: { up: '"owner"::bigint', down: '"owner"::int' } },
+    },
+  }).up.map((statement) => statement.split("\n").at(-1)!);
+  const position = (statement: string) => {
+    expect(up).toContain(statement);
+
+    return up.indexOf(statement);
+  };
+  const built = up.findIndex((statement) =>
+    statement.startsWith("CREATE INDEX"),
+  );
+
+  expect(
+    up.filter((statement) => /^(?:CREATE|DROP) INDEX/.test(statement)),
+  ).toHaveLength(9);
+  // Over a converted column, unique, and under a name that is given again.
+  expect(position('DROP INDEX "records_by_owner_idx"')).toBeLessThan(built);
+  expect(position('DROP INDEX "records_by_code_idx"')).toBeLessThan(built);
+  expect(position('DROP INDEX "records_by_note_idx"')).toBeLessThan(built);
+  // The one nothing else needs gone waits for the index that takes over.
+  expect(position('DROP INDEX "records_by_kind_idx"')).toBeGreaterThan(
+    position(
+      'CREATE INDEX "records_kind_code_idx" ON "records" USING btree ("kind", "code")',
+    ),
+  );
+});
+
+test("what serves an index's lookups is read by the rule the schema leaves a reference's own index out by", () => {
+  const users = table({ id: uuid.v7, posts: many });
+  const columns = {
+    id: int.auto,
+    author: one(users.posts),
+    title: text,
+    deleted: bool.default(false),
+  };
+  const declarations: Record<string, (posts: any) => any> = {
+    plain: (posts) => index(posts.authorId, posts.title),
+    descending: (posts) => index(posts.authorId.descending.nullsLast),
+    included: (posts) => index(posts.authorId).include(posts.title),
+    unique: (posts) => index(posts.authorId, posts.id).unique,
+    partial: (posts) => index(posts.authorId).where(posts.deleted.is(false)),
+    expression: (posts) => index(sql<string>`(${posts.authorId}::text)`),
+    collated: (posts) => index(sql<string>`${posts.title} COLLATE "C"`),
+    operatorClass: (posts) => index(operatorClass(posts.authorId, "uuid_ops")),
+    hash: (posts) => index(posts.authorId).using("hash"),
+    later: (posts) => index(posts.title, posts.authorId),
+  };
+
+  for (const [name, declared] of Object.entries(declarations)) {
+    const table_ = migrationSnapshot(
+      schema({
+        users,
+        posts: table(columns).indexes((posts) => ({ own: declared(posts) })),
+      }).$snapshot(),
+    ).tables.find((entry) => entry.name === "posts")!;
+    const own = table_.indexes.find(
+      (entry) => entry.sqlName === "posts_own_idx",
+    )!;
+    // The schema left the reference's own index out: the declared one serves.
+    const left = !table_.indexes.some(
+      (entry) => entry.sqlName === "posts_author_id_idx",
+    );
+
+    expect([name, runtimeLeadingColumn(own)]).toEqual([
+      name,
+      leadingColumn(own),
+    ]);
+    expect([name, leadingColumn(own) === '"author_id"']).toEqual([name, left]);
+    // And an index on the column alone is then served by it, or by nothing.
+    expect([
+      name,
+      servedBy(
+        {
+          name: "x",
+          sqlName: "x",
+          unique: false,
+          method: "btree",
+          keys: ['"author_id"'],
+          include: [],
+        },
+        { ...table_, indexes: [own] },
+      ),
+    ]).toEqual([
+      name,
+      left ? { by: "index", name: "posts_own_idx" } : undefined,
+    ]);
+  }
+
+  const keyed = migrationSnapshot(
+    schema({
+      orgs: { id: int.auto },
+      items: ({ orgs }) =>
+        table({
+          org: one(orgs),
+          sku: text,
+          owner: one(orgs.inverse("owned")).unique,
+        })
+          .primaryKey((items) => [items.orgId, items.sku])
+          .indexes((items) => ({
+            wide: index(items.sku, items.orgId.descending, items.ownerId),
+          })),
+    }).$snapshot(),
+  ).tables.find((entry) => entry.name === "items")!;
+  const lookup = (keys: string[], extra: object = {}) =>
+    servedBy(
+      {
+        name: "x",
+        sqlName: "x",
+        unique: false,
+        method: "btree",
+        keys,
+        include: [],
+        ...extra,
+      },
+      keyed,
+    );
+
+  expect(lookup(['"org_id"'])).toEqual({
+    by: "primary key",
+    name: "items_pkey",
+  });
+  expect(lookup(['"owner_id"'])).toEqual({
+    by: "unique constraint",
+    name: "items_owner_id_key",
+  });
+  // Several keys are served by an index that starts with all of them, as written.
+  expect(lookup(['"sku"', '"org_id" DESC'])).toEqual({
+    by: "index",
+    name: "items_wide_idx",
+  });
+  expect(lookup(['"sku"', '"org_id"'])).toBeUndefined();
+  expect(lookup(['"org_id"', '"sku"'])).toBeUndefined();
+  // Never a unique index, a partial one or one with INCLUDE columns.
+  expect(lookup(['"org_id"'], { unique: true })).toBeUndefined();
+  expect(lookup(['"org_id"'], { where: '"sku" IS NOT NULL' })).toBeUndefined();
+  expect(lookup(['"org_id"'], { include: ['"sku"'] })).toBeUndefined();
 });

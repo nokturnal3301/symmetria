@@ -4,8 +4,16 @@ import {
   table,
   index,
   and,
+  or,
+  not,
+  now,
+  today,
   int,
   text,
+  varchar,
+  bool,
+  date,
+  timestamptz,
   uuid,
   numeric,
   customType,
@@ -279,7 +287,7 @@ test("a key declared out of column order keeps its declared order in lookups, fi
   ).toEqual({
     sql: [
       'SELECT "records"."tenant_id" AS "tenantId", "records"."external_id" AS "externalId", "records"."title" AS "title"',
-      'FROM "records" AS "records"',
+      'FROM "records"',
       'WHERE "records"."external_id" = $1 AND "records"."tenant_id" = $2',
     ].join("\n"),
     parameters: ["r1", "acme"],
@@ -287,10 +295,10 @@ test("a key declared out of column order keeps its declared order in lookups, fi
 
   const firstMatch = (column: string, name: string) =>
     [
-      `(SELECT "__symmetria_path_0_2"."${column}" AS "${name}"`,
-      'FROM "records" AS "__symmetria_path_0_2"',
-      'WHERE ("notes"."tenant_code" = "__symmetria_path_0_2"."tenant_id" AND "notes"."record_id" = "__symmetria_path_0_2"."external_id")',
-      'ORDER BY "__symmetria_path_0_2"."external_id" ASC, "__symmetria_path_0_2"."tenant_id" ASC',
+      `(SELECT "record_2"."${column}" AS "${name}"`,
+      'FROM "records" AS "record_2"',
+      'WHERE ("notes"."tenant_code" = "record_2"."tenant_id" AND "notes"."record_id" = "record_2"."external_id")',
+      'ORDER BY "record_2"."external_id" ASC, "record_2"."tenant_id" ASC',
       "LIMIT 1)",
     ].join("\n");
 
@@ -298,9 +306,9 @@ test("a key declared out of column order keeps its declared order in lookups, fi
     database.notes((note) => ({ title: note.record.title })).toSQL().sql,
   ).toBe(
     [
-      'SELECT "__symmetria_path_0"."title" AS "title"',
-      'FROM "notes" AS "notes"',
-      `LEFT JOIN "records" AS "__symmetria_path_0" ON ("__symmetria_path_0"."external_id" = ${firstMatch("external_id", "externalId")} AND "__symmetria_path_0"."tenant_id" = ${firstMatch("tenant_id", "tenantId")})`,
+      'SELECT "record"."title" AS "title"',
+      'FROM "notes"',
+      `LEFT JOIN "records" AS "record" ON ("record"."external_id" = ${firstMatch("external_id", "externalId")} AND "record"."tenant_id" = ${firstMatch("tenant_id", "tenantId")})`,
     ].join("\n"),
   );
 
@@ -312,10 +320,10 @@ test("a key declared out of column order keeps its declared order in lookups, fi
       .toSQL(),
   ).toEqual({
     sql: [
-      'UPDATE "records" AS "records" SET "title" = $1',
+      'UPDATE "records" SET "title" = $1',
       'WHERE EXISTS (SELECT 1 AS "present"',
-      'FROM "tenants" AS "__symmetria_path_0"',
-      'WHERE "records"."tenant_id" = "__symmetria_path_0"."code" AND "__symmetria_path_0"."title" = $2)',
+      'FROM "tenants" AS "tenant"',
+      'WHERE "records"."tenant_id" = "tenant"."code" AND "tenant"."title" = $2)',
     ].join("\n"),
     parameters: ["x", "Acme"],
   });
@@ -367,4 +375,110 @@ test("cyclic local callbacks can anchor key types and validate the declarations"
   expect(() =>
     schema.keys({ users: identifier })({ users: { id: text } }),
   ).toThrow(/does not match/);
+});
+
+test("String methods, boolean columns, now() and today() compile to DDL in indexes and checks", () => {
+  const columns = {
+    id: int.auto,
+    email: text,
+    name: varchar(40).nullable,
+    active: bool.default(true),
+    dueOn: date.nullable,
+    createdAt: timestamptz.now,
+  };
+  const statements = (model: { $snapshot: () => never }): string[] =>
+    createSchemaSQL(model.$snapshot()).map(({ sql }) => sql);
+  const indexed = statements(
+    schema({
+      users: table(columns).indexes(({ id, email, name, active }) => ({
+        lowerEmail: index(email.toLowerCase()).unique,
+        upper: index(email.toUpperCase()),
+        trimmed: index(name.trim(), email.trimStart().trimEnd()),
+        joined: index(email.concat(":", name)),
+        replaced: index(email.replaceAll("@", " at ")),
+        internal: index(id).where(email.endsWith("@example.com")),
+        percent: index(email).where(email.includes("50%_\\")),
+        named: index(name).where(name.startsWith("a", { ignoreCase: true })),
+        own: index(id).where(email.startsWith(name)),
+        live: index(email).where(active),
+        dead: index(id).where(not(active)),
+      })),
+    }) as never,
+  );
+  const escaped = String.raw`replace(replace(replace("name", E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_')`;
+
+  expect(indexed.filter((sql) => sql.includes("INDEX")).sort()).toEqual(
+    [
+      `CREATE UNIQUE INDEX "users_lower_email_idx" ON "users" USING btree ((lower("email")))`,
+      `CREATE INDEX "users_upper_idx" ON "users" USING btree ((upper("email")))`,
+      `CREATE INDEX "users_trimmed_idx" ON "users" USING btree ((btrim("name")), (rtrim((ltrim("email")))))`,
+      `CREATE INDEX "users_joined_idx" ON "users" USING btree ((("email" || E':' || "name")))`,
+      `CREATE INDEX "users_replaced_idx" ON "users" USING btree ((replace("email", E'@', E' at ')))`,
+      `CREATE INDEX "users_internal_idx" ON "users" USING btree ("id") WHERE "email" LIKE E'%@example.com'`,
+      String.raw`CREATE INDEX "users_percent_idx" ON "users" USING btree ("email") WHERE "email" LIKE E'%50\\%\\_\\\\%'`,
+      `CREATE INDEX "users_named_idx" ON "users" USING btree ("name") WHERE "name" ILIKE E'a%'`,
+      `CREATE INDEX "users_own_idx" ON "users" USING btree ("id") WHERE "email" LIKE (${escaped} || '%')`,
+      `CREATE INDEX "users_live_idx" ON "users" USING btree ("email") WHERE "active"`,
+      `CREATE INDEX "users_dead_idx" ON "users" USING btree ("id") WHERE NOT ("active" = TRUE)`,
+    ].sort(),
+  );
+
+  const [checked] = statements(
+    schema({
+      users: table(columns).checks(
+        ({ email, name, active, dueOn, createdAt }) => ({
+          lower: email.toLowerCase().is(email),
+          at: email.includes("@"),
+          trimmed: name.trim().is(name),
+          live: active,
+          either: or(active, not(email.includes("%"))),
+          future: dueOn.atLeast(today()),
+          soon: dueOn.below(today().plus("1 year")),
+          past: createdAt.atMost(now().plus("1 day")),
+        }),
+      ),
+    }) as never,
+  );
+
+  expect(checked).toContain(
+    `CONSTRAINT "users_lower_check" CHECK ((lower("email")) = "email")`,
+  );
+  expect(checked).toContain(
+    `CONSTRAINT "users_at_check" CHECK ("email" LIKE E'%@%')`,
+  );
+  expect(checked).toContain(
+    `CONSTRAINT "users_trimmed_check" CHECK ((btrim("name")) = "name")`,
+  );
+  expect(checked).toContain(`CONSTRAINT "users_live_check" CHECK ("active")`);
+  expect(checked).toContain(
+    String.raw`CONSTRAINT "users_either_check" CHECK (("active" = TRUE OR NOT ("email" LIKE E'%\\%%')))`,
+  );
+  expect(checked).toContain(
+    `CONSTRAINT "users_future_check" CHECK ("due_on" >= (CURRENT_DATE))`,
+  );
+  expect(checked).toContain(
+    `CONSTRAINT "users_soon_check" CHECK ("due_on" < (((CURRENT_DATE) + E'1 year'::text::interval)::date))`,
+  );
+  expect(checked).toContain(
+    `CONSTRAINT "users_past_check" CHECK ("created_at" <= ((now()) + E'1 day'::text::interval))`,
+  );
+
+  // An index keeps what was true when a row was written, so it cannot read the time.
+  const clock =
+    "symmetria: an index cannot read now() or today(): PostgreSQL requires the expressions and the condition of an index to be immutable, and the time moves; compare with the time in the query instead";
+
+  expect(() =>
+    schema({
+      users: table(columns).indexes(({ id, createdAt }) => ({
+        recent: index(id).where(createdAt.above(now().minus("7 days"))),
+      })),
+    }).$snapshot(),
+  ).toThrow(clock);
+  expect(() =>
+    schema({
+      users: table(columns).indexes(({ dueOn }) => ({
+        today: index(sql<boolean>`${dueOn} = ${today()}`),
+      })),
+    }).$snapshot(),
+  ).toThrow(clock);
 });

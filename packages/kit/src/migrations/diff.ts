@@ -16,6 +16,7 @@ import {
   typeConversion,
   utcConversion,
   widens,
+  widensByRewrite,
 } from "./conversions";
 import {
   CAUTION_NOTE,
@@ -25,6 +26,7 @@ import {
   jsonNullMessage,
 } from "./sql-lint";
 import { defaultKey } from "./default-values";
+import { leadingColumn, servedBy, servingText } from "./index-cover";
 import type { CompiledQuery, SchemaSnapshot } from "symmetria";
 import {
   columnSQL,
@@ -104,7 +106,20 @@ type ColumnPair = {
   before: MigrationColumn;
   after: MigrationColumn;
   typeChanged: boolean;
+  /**
+   * The type change only makes room (see widens) and no USING conversion is
+   * given for it: PostgreSQL carries the column's default, indexes, keys and
+   * foreign keys through `ALTER COLUMN … TYPE`, so none of them is dropped.
+   */
+  widened: boolean;
 };
+
+/**
+ * A type change that converts values (anything but a widening): what is built
+ * on the column is dropped before it and built again after it.
+ */
+const converted = (column: ColumnPair): boolean =>
+  column.typeChanged && !column.widened;
 
 type TablePair = {
   before: MigrationTable;
@@ -113,6 +128,13 @@ type TablePair = {
   primaryChanged: boolean;
   primaryRenamed: boolean;
   affected: string[];
+  /**
+   * Quoted names of the columns widened into another integer type (see
+   * widensByRewrite): an index key that is such a column by itself stays as
+   * it is, an expression that names one is built again, so the catalog holds
+   * the text the schema declares.
+   */
+  recast: string[];
   renamed: <Definition>(definition: Definition) => Definition;
   types: ReadonlyMap<string, string>;
 };
@@ -192,7 +214,34 @@ const escapedJSON = (value: string): string =>
   JSON.stringify(value).slice(1, -1);
 
 /** What comparing a table's previous and next checks and indexes needs to know. */
-export type DefinitionScope = Pick<TablePair, "affected" | "renamed" | "types">;
+export type DefinitionScope = Pick<
+  TablePair,
+  "affected" | "renamed" | "types"
+> &
+  Partial<Pick<TablePair, "recast">>;
+
+/** An index key or included column that is a column by itself, ordered or not. */
+const PLAIN_KEY =
+  /^"(?:[^"]|"")+"(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?$/i;
+
+/**
+ * The expressions of a check or an index: its condition, and the index keys
+ * that are more than a column by itself.
+ */
+const expressionsOf = (definition: unknown): string => {
+  const entry = definition as Record<string, unknown>;
+  const computed = (keys: unknown): unknown[] =>
+    Array.isArray(keys)
+      ? keys.filter((key) => typeof key !== "string" || !PLAIN_KEY.test(key))
+      : [];
+
+  return canonicalJSON([
+    entry.expression ?? null,
+    entry.where ?? null,
+    computed(entry.keys),
+    computed(entry.include),
+  ]);
+};
 
 /**
  * Applies column renames (quoted old name to quoted new name) to every
@@ -213,7 +262,9 @@ export const renamedDefinitions =
 
 /**
  * A definition survives when only renamed columns changed and no column it
- * uses is retyped or dropped. Not a `bm25` index over a renamed column:
+ * uses is retyped or dropped; a column widened into another integer type may
+ * be an index key by itself, but not part of an expression (see
+ * TablePair.recast). Not a `bm25` index over a renamed column:
  * pg_search keeps the column names inside the index, and under the old name
  * every search fails, after a renamed key column every read and write of the
  * table too, until the index is built again.
@@ -228,9 +279,11 @@ export const changedDefinition = (
   }
 
   const text = canonicalJSON(previous);
+  const expressions = pair.recast?.length ? expressionsOf(previous) : "";
 
   return (
     pair.affected.some((name) => text.includes(escapedJSON(name))) ||
+    !!pair.recast?.some((name) => expressions.includes(escapedJSON(name))) ||
     ((previous as { method?: unknown }).method === "bm25" &&
       canonicalJSON(pair.renamed(previous)) !== text) ||
     !equal(
@@ -356,10 +409,26 @@ const direction = (
     };
   };
 
+  /** The names a rename could have meant, for the message that refuses it. */
+  const listed = (names: Iterable<string>): string => {
+    const all = [...names];
+
+    return all.length
+      ? `${all
+          .slice(0, 12)
+          .map((name) => `"${name}"`)
+          .join(", ")}${all.length > 12 ? ` and ${all.length - 12} more` : ""}`
+      : "none";
+  };
+
   for (const [previous, next] of tableNames) {
     if (!beforeTables.has(previous) || !afterTables.has(next)) {
       throw new Error(
-        `symmetria: invalid table rename "${previous}" -> "${next}"`,
+        `symmetria: invalid table rename "${previous}" -> "${next}": ${
+          beforeTables.has(previous)
+            ? `the schema has no table "${next}" to rename it to (it has ${listed(afterTables.keys())})`
+            : `the latest snapshot has no table "${previous}" (it has ${listed(beforeTables.keys())})`
+        }; a rename goes from the name in the latest snapshot to the name in the schema, both as SQL names`,
       );
     }
 
@@ -558,8 +627,16 @@ const direction = (
         !previous.columns.some((column) => column.name === previousName) ||
         !next.columns.some((column) => column.name === nextName)
       ) {
+        const known = previous.columns.some(
+          (column) => column.name === previousName,
+        );
+
         throw new Error(
-          `symmetria: invalid column rename "${next.name}.${previousName}" -> "${nextName}"`,
+          `symmetria: invalid column rename "${next.name}.${previousName}" -> "${nextName}": ${
+            known
+              ? `the schema has no column "${nextName}" in "${next.name}" to rename it to (it has ${listed(next.columns.map((column) => column.name))})`
+              : `the latest snapshot has no column "${previousName}" in "${previous.name}" (it has ${listed(previous.columns.map((column) => column.name))})`
+          }; a rename goes from the name in the latest snapshot to the name in the schema, both as SQL names`,
         );
       }
 
@@ -583,15 +660,24 @@ const direction = (
           candidate.name === (columnNames.get(column.name) ?? column.name),
       );
 
-      return target
-        ? [
-            {
-              before: column,
-              after: target,
-              typeChanged: typeChanged(column, target),
-            },
-          ]
-        : [];
+      if (!target) {
+        return [];
+      }
+
+      const changed = typeChanged(column, target);
+
+      return [
+        {
+          before: column,
+          after: target,
+          typeChanged: changed,
+          // A USING expression computes new values: the careful way.
+          widened:
+            changed &&
+            casts.get(next.name)?.get(target.name) === undefined &&
+            widens(column, target),
+        },
+      ];
     });
     const retyped = matched
       .filter((pair) => pair.typeChanged)
@@ -622,19 +708,17 @@ const direction = (
       ) ||
       columns.some(
         (column) =>
-          column.typeChanged &&
-          previous.primaryKey.includes(column.before.name),
+          converted(column) && previous.primaryKey.includes(column.before.name),
       );
     // A widened column keeps its indexes and checks: PostgreSQL changes its
-    // declaration in place, and rebuilding an index of a large table for it
-    // would hold a lock for nothing.
+    // declaration in place or rebuilds them itself while it rewrites the
+    // table, and dropping an index of a large table to build it again would
+    // leave queries without it in between.
     const affected = previous.columns
       .filter(
         (column) =>
           !columns.some(
-            (pair) =>
-              pair.before.name === column.name &&
-              (!pair.typeChanged || widens(pair.before, pair.after)),
+            (pair) => pair.before.name === column.name && !converted(pair),
           ),
       )
       .map((column) => quoteIdentifier(column.name));
@@ -659,6 +743,12 @@ const direction = (
         previous.name !== next.name &&
         previous.primaryKey.length > 0,
       affected,
+      recast: columns
+        .filter(
+          (column) =>
+            column.widened && widensByRewrite(column.before, column.after),
+        )
+        .map((column) => quoteIdentifier(column.before.name)),
       types: new Map(
         next.columns.map((column) => [column.name, column.sqlType]),
       ),
@@ -668,7 +758,9 @@ const direction = (
 
   for (const name of renames.columns.keys()) {
     if (!pairs.some((pair) => pair.after.name === name)) {
-      throw new Error(`symmetria: unknown column-rename table "${name}"`);
+      throw new Error(
+        `symmetria: unknown column-rename table "${name}": column renames are keyed by the table's SQL name in the schema (its new name when the table is renamed too), and no table of that name is in both the latest snapshot and the schema; the tables in both are ${listed(pairs.map((pair) => pair.after.name))}`,
+      );
     }
   }
 
@@ -769,10 +861,7 @@ const direction = (
     }
 
     for (const column of pair.columns) {
-      if (
-        column.before.unique &&
-        (!column.after.unique || column.typeChanged)
-      ) {
+      if (column.before.unique && (!column.after.unique || converted(column))) {
         changedKeys.add(referenceKey(pair.before.name, column.before.name));
       }
     }
@@ -800,7 +889,7 @@ const direction = (
   }
 
   const uniqueChanged = (column: ColumnPair): boolean =>
-    column.typeChanged || column.before.unique !== column.after.unique;
+    converted(column) || column.before.unique !== column.after.unique;
 
   // Down SQL retypes a renamed column before renaming it back: the reverse of
   // up's rename-then-retype, so a `using` down expression sees the name up gave it.
@@ -859,10 +948,18 @@ const direction = (
             referenceKey(column.references.table, column.references.column),
           );
 
+        // DROP TABLE removes the table's own foreign keys. One is dropped
+        // first only when the table it references goes too (PostgreSQL
+        // refuses to drop a table a key still points at) or when the key it
+        // references changes, which happens before the tables are dropped.
+        if (!pair && (column.references.table === table.name || keyKept)) {
+          continue;
+        }
+
         if (
           !pair ||
           !match ||
-          match.typeChanged ||
+          converted(match) ||
           !equal(renamed, match.after.references) ||
           !keyKept
         ) {
@@ -896,16 +993,91 @@ const direction = (
     }
   }
 
+  type PreviousIndex = MigrationTable["indexes"][number];
+
+  /** The indexes of a table that this migration builds: new ones, and changed ones again. */
+  const builtIndexes = (pair: TablePair): PreviousIndex[] =>
+    pair.after.indexes.filter((definition) => {
+      const previous = previousOf(indexMatches.get(pair), definition);
+
+      return previous === undefined || droppedIndexes.has(previous);
+    });
+
+  // Every name a relation has once the migration is done: an index of such a
+  // name is dropped before the name is given again.
+  const nextRelations = new Set(
+    after.tables.flatMap((table) => [
+      table.name,
+      ...table.indexes.map((definition) => definition.sqlName),
+      ...(table.primaryKey.length ? [objectName(table.name, "pkey")] : []),
+      ...table.columns
+        .filter((column) => column.unique)
+        .map((column) => objectName(table.name, column.name, "key")),
+    ]),
+  );
+
+  /**
+   * Whether an index that is no longer declared is dropped only after the
+   * indexes of this migration are built: one of them leads with the same
+   * column, so it takes over the lookups by that column, and built first
+   * they are never without an index (the two statements of an --online
+   * migration commit apart). So a junction's index on its second key is
+   * replaced by the one on both keys, and back in a rollback. Only an index
+   * that nothing else in the migration needs gone first: not a unique one
+   * (foreign keys may rest on it), not one over a column that is dropped or
+   * converted, not one whose name is given again.
+   */
+  const replacedLater = (
+    pair: TablePair,
+    definition: PreviousIndex,
+  ): boolean => {
+    if (
+      definition.unique ||
+      indexMatches.get(pair)?.has(definition.sqlName) ||
+      nextRelations.has(definition.sqlName)
+    ) {
+      return false;
+    }
+
+    const text = canonicalJSON(definition);
+
+    if (pair.affected.some((name) => text.includes(escapedJSON(name)))) {
+      return false;
+    }
+
+    const leading = leadingColumn(pair.renamed(definition));
+
+    return (
+      leading !== undefined &&
+      builtIndexes(pair).some((built) => leadingColumn(built) === leading)
+    );
+  };
+
+  const dropIndex = (pair: TablePair, definition: PreviousIndex): void => {
+    // What still serves its lookups: the saved SQL then says it is not missed.
+    const serving = servedBy(pair.renamed(definition), pair.after);
+
+    pushDrop(
+      `DROP INDEX ${online ? "CONCURRENTLY " : ""}${quoteIdentifier(definition.sqlName)}`,
+      definition.unique
+        ? `unique index "${definition.sqlName}" is no longer declared; dropping it loses no data, and the database stops refusing duplicates.`
+        : serving
+          ? `index "${definition.sqlName}" is no longer declared; dropping it loses no data, and lookups that used it use ${servingText(serving)}, which starts with the same ${definition.keys.length === 1 ? "column" : "columns"}.`
+          : `index "${definition.sqlName}" is no longer declared; dropping it loses no data, but queries that used it can get slower.`,
+      definition.sqlName,
+    );
+  };
+
+  const replacedIndexes: { pair: TablePair; definition: PreviousIndex }[] = [];
+
   for (const pair of pairs) {
     for (const definition of pair.before.indexes) {
       if (droppedIndexes.has(definition.sqlName)) {
-        pushDrop(
-          `DROP INDEX ${online ? "CONCURRENTLY " : ""}${quoteIdentifier(definition.sqlName)}`,
-          definition.unique
-            ? `unique index "${definition.sqlName}" is no longer declared; dropping it loses no data, and the database stops refusing duplicates.`
-            : `index "${definition.sqlName}" is no longer declared; dropping it loses no data, but queries that used it can get slower.`,
-          definition.sqlName,
-        );
+        if (replacedLater(pair, definition)) {
+          replacedIndexes.push({ pair, definition });
+        } else {
+          dropIndex(pair, definition);
+        }
       }
     }
 
@@ -1155,6 +1327,24 @@ const direction = (
       statements.push(`${alter} ADD COLUMN ${columnSQL(column)}`);
     }
 
+    // The table's widened columns change type in one statement: PostgreSQL
+    // rewrites the table at most once for all of them, and converts their
+    // defaults and rebuilds their indexes, keys and foreign keys itself (see
+    // widens). No USING: the implicit cast is what makes it so. A column that
+    // down SQL renames back afterwards still has the name up gave it.
+    const widened = pair.columns.filter((column) => column.widened);
+
+    if (widened.length) {
+      statements.push(
+        `${alter} ${widened
+          .map(
+            (column) =>
+              `ALTER COLUMN ${quoteIdentifier(renamedAfterRetype(column) ? column.before.name : column.after.name)} TYPE ${columnTypeSQL(column.after)}`,
+          )
+          .join(", ")}`,
+      );
+    }
+
     for (const column of pair.columns) {
       const previous = column.before;
       const next = column.after;
@@ -1167,15 +1357,16 @@ const direction = (
       }
 
       // SET DEFAULT replaces a default in place; dropping it first would leave
-      // a window without one when each statement commits (--online).
+      // a window without one when each statement commits (--online). A
+      // widened column keeps its default through the type change.
       if (
         previous.default !== undefined &&
-        (column.typeChanged || next.identity || next.default === undefined)
+        (converted(column) || next.identity || next.default === undefined)
       ) {
         statements.push(`${prefix} DROP DEFAULT`);
       }
 
-      if (column.typeChanged) {
+      if (converted(column)) {
         // An explicit ::varchar(n) cuts long values; without USING, PostgreSQL's
         // assignment cast rejects them instead.
         const supplied = casts.get(pair.after.name)?.get(next.name);
@@ -1204,7 +1395,9 @@ const direction = (
               ? "NULL"
               : typeof atUtc === "function"
                 ? atUtc(quoteIdentifier(current), columnTypeSQL(next))
-                : `${quoteIdentifier(current)}${previous.enumeration || next.enumeration ? "::text" : ""}::${columnTypeSQL(next)}`);
+                : // An enum converts through its label; into plain text that
+                  // is the whole conversion.
+                  `${quoteIdentifier(current)}${(previous.enumeration || next.enumeration) && columnTypeSQL(next) !== "text" ? "::text" : ""}::${columnTypeSQL(next)}`);
 
         // An array has no AT TIME ZONE, a timetz takes the session's offset
         // and USING takes no subquery, so the cast itself runs with the zone
@@ -1222,13 +1415,14 @@ const direction = (
         if (atUtc === "session") {
           statements.push("RESET TIME ZONE");
         }
+      }
 
-        if (renameLater) {
-          statements.push(
-            `${alter} RENAME COLUMN ${quoteIdentifier(previous.name)} TO ${quoteIdentifier(next.name)}`,
-          );
-          prefix = `${alter} ALTER COLUMN ${quoteIdentifier(next.name)}`;
-        }
+      // After the type change, whichever way it was made.
+      if (renameLater) {
+        statements.push(
+          `${alter} RENAME COLUMN ${quoteIdentifier(previous.name)} TO ${quoteIdentifier(next.name)}`,
+        );
+        prefix = `${alter} ALTER COLUMN ${quoteIdentifier(next.name)}`;
       }
 
       if (previous.notNull !== next.notNull) {
@@ -1281,7 +1475,7 @@ const direction = (
 
       if (
         next.default !== undefined &&
-        (column.typeChanged ||
+        (converted(column) ||
           (previous.default !== next.default &&
             // Two spellings of one value (a pulled default) are no change.
             (previous.default === undefined ||
@@ -1416,6 +1610,11 @@ const direction = (
         );
       }
     }
+  }
+
+  // The indexes whose lookups one of those takes over (see replacedLater).
+  for (const { pair, definition } of replacedIndexes) {
+    dropIndex(pair, definition);
   }
 
   for (const table of after.tables) {

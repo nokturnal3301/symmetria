@@ -20,6 +20,9 @@ import {
 import type { ManyThrough, Marker, Slot } from "./slots";
 import type { Inherited, Omittable, Writable } from "./infer";
 import type { LinkOptions, LinkMetadata, Link } from "./links";
+import type { IsUnion } from "../query/expressions/column-types";
+
+export type { IsUnion };
 
 export type TableReferences<
   TableNames extends string,
@@ -59,13 +62,68 @@ export type InputDefinitions = Record<
   string,
   Record<string, Exclude<ColumnInput, undefined> | LinkMetadata>
 >;
-export type MatchingTable<Definition, Columns> = {
-  [Name in keyof Definition & string]: [Definition[Name]] extends [Columns]
+/**
+ * The schema names of the tables among `Names` whose columns are `Columns`. A
+ * table declared with `table()` has no name of its own, so a reference finds
+ * its target by its columns; tables with the same columns all match.
+ */
+type TablesWithColumns<
+  Definition,
+  Columns,
+  Names extends StringKeys<Definition>,
+> = {
+  [Name in Names]: [Definition[Name]] extends [Columns]
     ? [Columns] extends [Definition[Name]]
       ? Name
       : never
     : never;
-}[keyof Definition & string];
+}[Names];
+export type MatchingTable<Definition, Columns> = TablesWithColumns<
+  Definition,
+  Columns,
+  StringKeys<Definition>
+>;
+/**
+ * The tables that declare each slot name, as `[slot, table, columns]`, read
+ * from the whole schema once.
+ */
+export type SlotTables<Definition> = {
+  [Entry in {
+    [Name in keyof Definition & string]: {
+      [Key in SlotKeys<Definition[Name]>]: [Key, Name, Definition[Name]];
+    }[SlotKeys<Definition[Name]>];
+  }[keyof Definition & string] as Entry[0]]: Entry;
+};
+/** The slot of the target a reference claims: `one(users.posts)` and `link()` carry its name in their flags. */
+export type ClaimedSlot<Columns, Flags> = Flags extends
+  | { inverse: infer Key extends keyof Columns & string }
+  | { through: infer Key extends keyof Columns & string }
+  ? Columns[Key] extends Slot
+    ? Key
+    : never
+  : never;
+/**
+ * The table whose slot a claim names. Only the tables that declare a slot of
+ * that name are compared, so a schema of many tables is not compared with
+ * itself for every reference. Nothing here asks for `keyof Definition`:
+ * TypeScript computes it anew each time, once per table of the schema.
+ */
+export type SlotTable<Definition, Columns, Key extends string> =
+  SlotTables<Definition> extends { [SlotName in Key]: infer Candidate }
+    ? Candidate extends [unknown, infer Name, infer Declared]
+      ? [Declared] extends [Columns]
+        ? [Columns] extends [Declared]
+          ? Name
+          : never
+        : never
+      : never
+    : never;
+/** The table a reference points at: by the slot it claims, otherwise by its columns alone. */
+export type ReferencedTable<Definition, Columns, Flags> = [
+  ClaimedSlot<Columns, Flags>,
+] extends [never]
+  ? MatchingTable<Definition, Columns>
+  : SlotTable<Definition, Columns, ClaimedSlot<Columns, Flags>>;
 /** Condition relations declared with `.relations()`, read from the table's phantom key. */
 export type ConditionDeclarations<Columns> = Columns extends {
   readonly [TABLE_RELATIONS]: infer Declarations;
@@ -99,37 +157,34 @@ export type NormalizedConditions<Definition, Columns> = Columns extends {
 export type SlotKeys<Columns> = {
   [Key in keyof Columns & string]: Columns[Key] extends Slot ? Key : never;
 }[keyof Columns & string];
-/** Slots of `Columns` that a reference or a many-to-many declaration in any table claims by name. */
-export type ClaimedSlots<Definition, Columns> = {
-  [Name in keyof Definition]: {
-    [Key in keyof Definition[Name]]: Definition[Name][Key] extends ReferenceBuilder<
-      infer Target,
-      infer Flags
-    >
-      ? [Target] extends [Columns]
-        ? [Columns] extends [Target]
-          ?
-              | (Flags extends { inverse: infer Inverse extends string }
-                  ? Inverse
-                  : never)
-              | (Flags extends { through: infer Through extends string }
-                  ? Through
-                  : never)
-          : never
-        : never
-      : Definition[Name][Key] extends ManyThrough<
-            infer Target,
-            infer SlotKey,
-            unknown
-          >
-        ? [Target] extends [Columns]
-          ? [Columns] extends [Target]
-            ? SlotKey
-            : never
-          : never
-        : never;
-  }[keyof Definition[Name]];
-}[keyof Definition];
+/**
+ * The slots each table has claimed by a reference or a many-to-many
+ * declaration of any table, by table name. Read from the whole schema once: a
+ * scan per self-reference would grow with the square of the schema.
+ */
+export type ClaimedSlots<Definition> = {
+  [ClaimEntry in {
+    [Name in keyof Definition]: {
+      [Key in keyof Definition[Name]]: Definition[Name][Key] extends ReferenceBuilder<
+        infer Target,
+        infer Flags
+      >
+        ? [ClaimedSlot<Target, Flags>] extends [never]
+          ? never
+          : [
+              SlotTable<Definition, Target, ClaimedSlot<Target, Flags>>,
+              ClaimedSlot<Target, Flags>,
+            ]
+        : Definition[Name][Key] extends ManyThrough<
+              infer Target,
+              infer SlotKey,
+              unknown
+            >
+          ? [SlotTable<Definition, Target, SlotKey>, SlotKey]
+          : never;
+    }[keyof Definition[Name]];
+  }[keyof Definition] as ClaimEntry[0] & string]: ClaimEntry[1];
+};
 /**
  * `maybe(self.children)`: the property name cannot be read from `self`, so the
  * claim takes the table's one slot that nothing else claims.
@@ -141,7 +196,9 @@ export type SelfSlotFlags<
 > = Flags extends { selfSlot: true }
   ? Exclude<
       SlotKeys<Definition[Name]>,
-      ClaimedSlots<Definition, Definition[Name]>
+      Name extends keyof ClaimedSlots<Definition>
+        ? ClaimedSlots<Definition>[Name]
+        : never
     > extends infer Key extends string
     ? [Key] extends [never]
       ? Flags
@@ -165,26 +222,23 @@ export type ThroughEntries<Definition> = {
       ? {
           source: Name;
           key: Key;
-          target: MatchingTable<Definition, Target>;
+          target: SlotTable<Definition, Target, SlotKey>;
           slot: SlotKey;
           extra: Extra;
         }
       : never;
   }[keyof Definition[Name] & string];
 }[keyof Definition & string];
-export type ThroughEntry = {
-  source: string;
-  key: string;
-  target: string;
-  slot: string;
-  extra: unknown;
-};
 /**
  * The junction of `posts.tags: many(tags.posts)` is `postsTags`: a reference
  * to each table, keyed by the name the other side knows its rows by.
+ *
+ * It takes the schema, not its many-to-many declarations: TypeScript walks a
+ * type's arguments each time the type is carried into another one, and the
+ * declarations of a large schema are a long union to walk.
  */
-export type AutoJunctions<Entries extends ThroughEntry> = {
-  [Entry in Entries as `${Entry["source"]}${Capitalize<Entry["key"]>}`]: JunctionColumns<
+export type AutoJunctions<Definition> = {
+  [Entry in ThroughEntries<Definition> as `${Entry["source"]}${Capitalize<Entry["key"]>}`]: JunctionColumns<
     {
       [Key in Entry["slot"]]: LinkMetadata<
         Entry["source"],
@@ -204,13 +258,20 @@ export type NormalizeDefinitions<Definition extends InputDefinitions> =
     : NormalizedTables<Definition> &
         ([ThroughEntries<Definition>] extends [never]
           ? unknown
-          : AutoJunctions<ThroughEntries<Definition>>);
+          : AutoJunctions<Definition>);
+/**
+ * The keys of a table body that become columns: every key but the slots and
+ * the many-to-many declarations. A union computed once per table: a key
+ * filter in the mapped type itself (`as`) runs again for every `keyof`.
+ */
+type BodyColumnKeys<Columns> = {
+  [Key in keyof Columns & string]: Columns[Key] extends Marker ? never : Key;
+}[keyof Columns & string];
 export type NormalizedTables<Definition extends InputDefinitions> = {
   [Name in keyof Definition]: {
-    [ColumnName in keyof Definition[Name] &
-      string as Definition[Name][ColumnName] extends Marker
-      ? never
-      : ColumnName]: Definition[Name][ColumnName] extends Column | LinkMetadata
+    [ColumnName in BodyColumnKeys<
+      Definition[Name]
+    >]: Definition[Name][ColumnName] extends Column | LinkMetadata
       ? Definition[Name][ColumnName]
       : Definition[Name][ColumnName] extends SelfReference<infer Flags>
         ? LinkMetadata<Name & string, SelfSlotFlags<Definition, Name, Flags>>
@@ -218,7 +279,10 @@ export type NormalizedTables<Definition extends InputDefinitions> = {
               infer TargetColumns,
               infer Flags
             >
-          ? LinkMetadata<MatchingTable<Definition, TargetColumns>, Flags>
+          ? LinkMetadata<
+              ReferencedTable<Definition, TargetColumns, Flags>,
+              Flags
+            >
           : Definition[Name][ColumnName] extends
                 | Table<infer TargetColumns>
                 | (() => Table<infer TargetColumns>)
@@ -245,7 +309,8 @@ export type ReferenceTarget<Reference> =
     : never;
 export type ReferenceOptions<Reference> =
   Reference extends LinkMetadata<string, infer Options> ? Options : {};
-export type ColumnMetadata<Definition> =
+/** The metadata of a column declaration. */
+export type MetadataOf<Definition> =
   Definition extends Column<infer Metadata> ? Metadata : never;
 // A conditional (not a plain union alias) so editors print the resolved value
 // type, such as `"cart" | "paid"`, instead of `ColumnValue<Column<…>>`.
@@ -265,7 +330,7 @@ export type ColumnWriteValue<Definition> =
 export type PrimaryKeyValue<
   Definition extends SchemaDefinitions,
   TableName extends StringKeys<Definition>,
-> = ColumnMetadata<
+> = MetadataOf<
   Definition[TableName][PrimaryKeyNames<Definition[TableName]>[number] &
     keyof Definition[TableName]]
 >["valueType"];
@@ -273,7 +338,7 @@ export type PrimaryKeyValue<
 /** The value a reference column stores: the target's primary key or its `by()` column. */
 export type ReferencedValue<Definition extends SchemaDefinitions, Reference> =
   ReferenceOptions<Reference> extends { by: infer By extends string }
-    ? ColumnMetadata<
+    ? MetadataOf<
         Definition[ReferenceTarget<Reference> & StringKeys<Definition>][By &
           keyof Definition[ReferenceTarget<Reference> & StringKeys<Definition>]]
       >["valueType"]
@@ -300,8 +365,14 @@ export type ThroughBy<
     >
   : undefined;
 
-/** The row a read returns; with `Write`, the values a write accepts (a jsonb(schema)'s input). */
-export type Row<
+/**
+ * The row a read returns; with `Write`, the values a write accepts (a
+ * jsonb(schema)'s input). Declared as TableRow and exported as Row: `Row` is
+ * a type parameter in many modules, and the bundled declarations rename a
+ * type that shares its name with one, by adding a number to it; that name
+ * is what errors and hovers would then print.
+ */
+export type TableRow<
   Definition extends SchemaDefinitions,
   TableName extends StringKeys<Definition>,
   Write extends boolean = false,
@@ -326,14 +397,16 @@ export type Row<
   }
 >;
 
+export type { TableRow as Row };
+
 export type OptionalColumnNames<Columns> = {
   [ColumnName in StringKeys<Columns>]: Columns[ColumnName] extends LinkMetadata
     ? ReferenceOptions<Columns[ColumnName]> extends { nullable: true }
       ? `${ColumnName}Id`
       : never
-    : ColumnMetadata<Columns[ColumnName]>["hasDefault"] extends true
+    : MetadataOf<Columns[ColumnName]>["hasDefault"] extends true
       ? ColumnName
-      : ColumnMetadata<Columns[ColumnName]>["notNull"] extends false
+      : MetadataOf<Columns[ColumnName]>["notNull"] extends false
         ? ColumnName
         : never;
 }[StringKeys<Columns>];
@@ -353,18 +426,18 @@ export type Insert<
   TableName extends StringKeys<Definition>,
 > = Writable<
   Omit<
-    Row<Definition, TableName, true>,
+    TableRow<Definition, TableName, true>,
     | OptionalColumnNames<Definition[TableName]>
     | GeneratedColumns<Definition[TableName]>
   > &
     Omittable<
       Pick<
-        Row<Definition, TableName, true>,
+        TableRow<Definition, TableName, true>,
         Exclude<
           OptionalColumnNames<Definition[TableName]>,
           GeneratedColumns<Definition[TableName]>
         > &
-          keyof Row<Definition, TableName, true>
+          keyof TableRow<Definition, TableName, true>
       >
     > & { [ColumnName in GeneratedColumns<Definition[TableName]>]?: undefined }
 > &
@@ -383,11 +456,13 @@ type SearchEmbeddings<Columns> = Columns extends {
     }
   : {};
 
-export type IsUnion<Member, EntireUnion = Member> = Member extends EntireUnion
-  ? [EntireUnion] extends [Member]
-    ? false
-    : true
-  : never;
+/**
+ * References schema() cannot resolve, as `[why, "<table>.<column>"]`. `missing`:
+ * no table of the schema has the columns the reference points at. `ambiguous`:
+ * several tables have those columns and nothing tells them apart. A claim of a
+ * slot (`one(statuses.tasks)`) is never ambiguous: each of those tables
+ * declares the slot and gets one of the claims.
+ */
 export type DirectReferenceErrors<Definition extends InputDefinitions> = {
   [Name in keyof Definition & string]: {
     [ColumnName in keyof Definition[Name] &
@@ -395,28 +470,62 @@ export type DirectReferenceErrors<Definition extends InputDefinitions> = {
       | Column
       | LinkMetadata
       | SelfReference<ReferenceFlags>
-      | Marker
+      | Slot
       ? never
-      : NormalizedTables<Definition>[Name][ColumnName &
-            keyof NormalizedTables<Definition>[Name]] extends LinkMetadata<
-            infer Target
+      : Definition[Name][ColumnName] extends ManyThrough<
+            infer Target,
+            infer SlotKey,
+            unknown
           >
-        ? [Target] extends [never]
-          ? `${Name}.${ColumnName}`
-          : IsUnion<Target> extends true
-            ? `${Name}.${ColumnName}`
-            : never
-        : never;
+        ? [SlotTable<Definition, Target, SlotKey>] extends [never]
+          ? ["missing", `${Name}.${ColumnName}`]
+          : never
+        : NormalizedTables<Definition>[Name][ColumnName &
+              keyof NormalizedTables<Definition>[Name]] extends LinkMetadata<
+              infer Target
+            >
+          ? [Target] extends [never]
+            ? ["missing", `${Name}.${ColumnName}`]
+            : IsUnion<Target> extends true
+              ? Definition[Name][ColumnName] extends ReferenceBuilder<
+                  infer TargetColumns,
+                  infer Flags
+                >
+                ? [ClaimedSlot<TargetColumns, Flags>] extends [never]
+                  ? ["ambiguous", `${Name}.${ColumnName}`]
+                  : never
+                : ["ambiguous", `${Name}.${ColumnName}`]
+              : never
+          : never;
   }[keyof Definition[Name] & string];
 }[keyof Definition & string];
+/** The names of the errors of one kind. */
+type ErrorNames<Errors, Kind extends string> = Errors extends [Kind, infer Name]
+  ? Name
+  : never;
+/**
+ * One required property per mistake: its name is the sentence TypeScript
+ * prints. The template spells the names out, where the bare union would
+ * print as the type that computed it.
+ */
+type ErrorProperty<Message extends string, Names> = [Names] extends [never]
+  ? unknown
+  : { readonly [Sentence in Message]: `${Names & string}` };
 export type ValidateDirectReferences<Definition extends InputDefinitions> =
   Definition extends SchemaDefinitions
     ? unknown
-    : [DirectReferenceErrors<Definition>] extends [never]
-      ? unknown
-      : {
-          readonly "Ambiguous or missing table reference; use a keyed callback or branded primary keys": DirectReferenceErrors<Definition>;
-        };
+    : DirectReferenceErrors<Definition> extends infer Errors
+      ? [Errors] extends [never]
+        ? unknown
+        : ErrorProperty<
+            "A reference points at a table that is not in this schema; pass that table to schema() as well",
+            ErrorNames<Errors, "missing">
+          > &
+            ErrorProperty<
+              "Ambiguous table reference: several tables have the same columns; claim a slot with one(<table>.<slot>), use a keyed callback or branded primary keys",
+              ErrorNames<Errors, "ambiguous">
+            >
+      : never;
 /** Only junction() declarations expose M:N through relations. */
 export type IsJunctionTable<Columns> = Columns extends {
   readonly [TABLE_JUNCTION]: true;
@@ -621,41 +730,143 @@ export type RelationGraph<Definition extends SchemaDefinitions> =
     }
   >;
 
-export type AmbiguousRelationNames<Relations extends RelationMap> = {
+type UnionToIntersection<Union> = (
+  Union extends unknown
+    ? (value: Union) => void
+    : never
+) extends (value: infer Intersection) => void
+  ? Intersection
+  : never;
+type LastOf<Union> =
+  UnionToIntersection<
+    Union extends unknown ? () => Union : never
+  > extends () => infer Last
+    ? Last
+    : never;
+/** A tuple with one element per member of a union: its length counts them. */
+type Counted<Union, Count extends readonly unknown[] = []> = [Union] extends [
+  never,
+]
+  ? Count
+  : Counted<Exclude<Union, LastOf<Union>>, [...Count, unknown]>;
+/**
+ * Whether a relation name stands for one relation. A name is declared once per
+ * table that carries it; tables with the same columns carry it together (a
+ * reference cannot say which of them it means), so the declarations are
+ * counted against those tables. `twice`: more declarations than tables.
+ * `missing`: fewer, so one of the tables has a slot nothing claims.
+ */
+type RelationNameState<Edge> = [Edge] extends [{ owner: infer Owner }]
+  ? IsUnion<Edge> extends true
+    ? [Counted<Edge>, Counted<Owner>] extends [
+        infer Edges extends readonly unknown[],
+        infer Owners extends readonly unknown[],
+      ]
+      ? Edges["length"] extends Owners["length"]
+        ? never
+        : Edges extends [...Owners, ...unknown[]]
+          ? "twice"
+          : "missing"
+      : never
+    : IsUnion<Owner> extends true
+      ? "missing"
+      : never
+  : never;
+/** Relation names that do not stand for one relation, as `[why, table, name]`. */
+export type RelationNameErrors<Relations extends RelationMap> = {
   [TableName in StringKeys<Relations>]: {
-    [RelationName in StringKeys<Relations[TableName]>]: IsUnion<
-      Relations[TableName][RelationName]
-    > extends true
-      ? `${TableName}.${RelationName}`
-      : never;
+    [RelationName in StringKeys<Relations[TableName]>]: [
+      RelationNameState<Relations[TableName][RelationName]>,
+    ] extends [never]
+      ? never
+      : [
+          RelationNameState<Relations[TableName][RelationName]>,
+          TableName,
+          RelationName,
+        ];
   }[StringKeys<Relations[TableName]>];
 }[StringKeys<Relations>];
+/** `<table>.<name>` of the relation names used twice: `Slots` picks the declared slots among them or leaves them out. */
+type NamesUsedTwice<Errors, Declared, Slots extends boolean> = Errors extends [
+  "twice",
+  infer TableName extends string,
+  infer Name extends string,
+]
+  ? (
+      TableName extends keyof Declared
+        ? Name extends SlotKeys<Declared[TableName]>
+          ? true
+          : false
+        : false
+    ) extends Slots
+    ? `${TableName}.${Name}`
+    : never
+  : never;
 
-export type ValidateSchema<Definition extends SchemaDefinitions> = [
-  AmbiguousRelationNames<RelationGraph<Definition>>,
-] extends [never]
-  ? unknown
-  : {
-      readonly "Name ambiguous inverse relations with .inverse()": AmbiguousRelationNames<
-        RelationGraph<Definition>
-      >;
-    };
+/**
+ * `Declared` is the schema as written, before its slots are lowered to
+ * relations: with it a name used twice is reported as the slot it is.
+ */
+export type ValidateSchema<
+  Definition extends SchemaDefinitions,
+  Declared = {},
+> =
+  RelationNameErrors<RelationGraph<Definition>> extends infer Errors
+    ? [Errors] extends [never]
+      ? unknown
+      : ErrorProperty<
+          "A slot is claimed twice; each reference needs a slot of its own, such as edited: many for maybe(<table>.edited)",
+          NamesUsedTwice<Errors, Declared, true>
+        > &
+          ErrorProperty<
+            "Name ambiguous inverse relations with .inverse()",
+            NamesUsedTwice<Errors, Declared, false>
+          >
+    : never;
 
-/** Slots no table claims: `${table}.${slot}`. */
-export type UnclaimedSlots<Definition extends InputDefinitions> = {
-  [Name in keyof Definition & string]: {
-    [Key in SlotKeys<Definition[Name]>]: Key extends keyof RelationGraph<
-      NormalizeDefinitions<Definition>
-    >[Name & StringKeys<NormalizeDefinitions<Definition>>]
-      ? never
-      : `${Name}.${Key}`;
-  }[SlotKeys<Definition[Name]>];
-}[keyof Definition & string];
+/**
+ * Slots no table claims, as `<table>.<slot>`. Tables with the same columns
+ * share the claims of a slot: when there are fewer claims than tables, every
+ * one of them is listed, since the types cannot tell which was left out.
+ */
+export type UnclaimedSlots<
+  Definition extends InputDefinitions,
+  Relations extends RelationMap = RelationGraph<
+    NormalizeDefinitions<Definition>
+  >,
+> =
+  | {
+      [Name in keyof Definition & string]: Relations extends {
+        [TableName in Name]: infer Declared;
+      }
+        ? Exclude<
+            SlotKeys<Definition[Name]>,
+            keyof Declared
+          > extends infer Key extends string
+          ? Key extends unknown
+            ? `${Name}.${Key}`
+            : never
+          : never
+        : never;
+    }[keyof Definition & string]
+  | (RelationNameErrors<Relations> extends infer Errors
+      ? Errors extends [
+          "missing",
+          infer TableName extends string,
+          infer Name extends string,
+        ]
+        ? // Not a slot: the reference is reported as ambiguous instead.
+          TableName extends keyof Definition
+          ? Name extends SlotKeys<Definition[TableName]>
+            ? `${TableName}.${Name}`
+            : never
+          : never
+        : never
+      : never);
 export type ValidateSlots<Definition extends InputDefinitions> =
   Definition extends SchemaDefinitions
     ? unknown
-    : [UnclaimedSlots<Definition>] extends [never]
-      ? unknown
-      : {
-          readonly "A slot is never claimed; on the other table write one(<table>.<slot>), maybe(...) or many(...)": UnclaimedSlots<Definition>;
-        };
+    : ErrorProperty<
+        "A slot is never claimed; on the other table write one(<table>.<slot>), maybe(...) or many(...)",
+        UnclaimedSlots<Definition>
+      >;

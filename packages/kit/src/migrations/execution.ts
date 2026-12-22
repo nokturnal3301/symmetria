@@ -173,6 +173,18 @@ export class MigrationExecutionError extends Error {
   readonly sqlState: string | undefined;
   /** PostgreSQL's DETAIL, such as which key value was duplicated. */
   readonly detail: string | undefined;
+  /**
+   * What the failure left of the run, set by the migrator: the migrations
+   * whose statements ran in the failed transaction and were rolled back with
+   * it (the failing one last), and those the run had committed before, which
+   * stay applied (or reverted, for a rollback). Absent for a
+   * `transaction: "none"` migration, whose statements commit one by one, and
+   * when the error does not come from a migrator.
+   */
+  outcome?: {
+    readonly rolledBack: readonly string[];
+    readonly completed: readonly string[];
+  };
   constructor(
     migration: string,
     direction: "up" | "down",

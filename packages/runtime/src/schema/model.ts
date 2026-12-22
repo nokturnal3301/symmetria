@@ -6,6 +6,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { extendBuilder } from "../query/expressions/callable";
 import {
+  FOREIGN_DATABASE_METHODS,
+  foreignMethods,
+} from "../query/expressions/idioms";
+import {
   COLUMN_CODEC,
   isColumn,
   type ColumnMetadata as ColumnTypeMetadata,
@@ -38,10 +42,15 @@ import {
   type TableScopes,
 } from "../query/select";
 import { endStreams } from "../query/select/query";
-import { NO_SCOPES, narrowedScope } from "../query/select/registry";
+import {
+  NO_SCOPES,
+  narrowedScope,
+  scopeWrittenAs,
+} from "../query/select/registry";
 import type { SchemaCodecs } from "../query/codecs";
 import { collectDataErrors } from "../query/codecs/deferred";
 import type { SchemaTables } from "../query/select/registry";
+import type { TableMembers } from "../query/select/tables";
 import {
   createIndexQuery,
   type IndexDefinition,
@@ -55,6 +64,7 @@ import {
 } from "../query/plan/types";
 import { SCHEMA_BIND } from "./binding";
 import { computedFields, type ComputedCallback } from "./computed";
+import { declareRowsHidden, declareRowsVisible } from "./row-security";
 import {
   createMissing,
   createReindex,
@@ -92,7 +102,7 @@ import type {
   TableDefinition,
   NormalizeDefinitions,
   RelationGraph,
-  ColumnMetadata,
+  MetadataOf,
   ValidateDirectReferences,
   ValidateSchema,
   ValidateSlots,
@@ -253,6 +263,7 @@ const mergeScopes = (
       );
     const previous = scopes[tableName];
 
+    scopeWrittenAs(scope, callback);
     merged[tableName] = previous ? narrowedScope(previous, scope) : scope;
     added.push(tableName);
   }
@@ -332,20 +343,27 @@ const searchesOf = (
   return declared;
 };
 
-/** A table of a bound database: its query table, with an insert() that also takes related rows. */
-const createTableHandle = (
+/**
+ * What a table of a bound database has beside its query table's members: its
+ * SQL name, an insert() that also takes related rows and, for a table with
+ * searches, search() over `queryTable` and writes that wait for embeddings.
+ */
+const tableMembers = (
   { snapshot, codecs, schemaTables, relationNames }: SchemaRuntime,
   tableName: string,
-  queryTable: object,
+  /** The query table's members: its plain insert() and upsert(). */
+  members: TableMembers,
+  /** The query table itself, which a table with searches reads through. */
+  queryTable: object | undefined,
   runTransaction: Parameters<typeof createNestedInsert>[3],
   scoped: boolean,
   /** The handle belongs to a transaction or one of its savepoints. */
   transaction: TransactionDriver | undefined,
-): object => {
+): TableMembers => {
   const tableSnapshot = schemaTables.tablesByName.get(tableName)!;
   const relations = relationNames.get(tableName)!;
 
-  const searches = tableSearches.get(tableSnapshot) ?? [];
+  const searches = queryTable ? (tableSearches.get(tableSnapshot) ?? []) : [];
   const embedded = embeddingColumns.get(tableSnapshot) ?? [];
   // In a transaction, a write or a search that waits for a model takes its
   // place in the transaction's order when it starts: a savepoint, which holds
@@ -399,10 +417,10 @@ const createTableHandle = (
     };
   };
 
-  const insert = embedding((queryTable as { insert: Write }).insert);
-  return extendBuilder(queryTable, {
+  const insert = embedding(members.insert as Write);
+  return {
     $name: tableSnapshot.sqlName,
-    ...(searches.length
+    ...(queryTable && searches.length
       ? {
           search: Object.assign(
             createSearch(
@@ -423,7 +441,7 @@ const createTableHandle = (
       : {}),
     ...(embedded.length
       ? {
-          upsert: embedding((queryTable as { upsert: Write }).upsert),
+          upsert: embedding(members.upsert as Write),
         }
       : {}),
     insert: (
@@ -466,8 +484,33 @@ const createTableHandle = (
           )
         : insert(input);
     },
-  });
+  };
 };
+
+/** Whether a table's handle needs its query table as an object of its own. */
+const readsThroughQueryTable = (
+  { schemaTables }: SchemaRuntime,
+  tableName: string,
+): boolean => {
+  const tableSnapshot = schemaTables.tablesByName.get(tableName)!;
+
+  return (
+    !!tableSearches.get(tableSnapshot)?.length ||
+    !!embeddingColumns.get(tableSnapshot)?.length
+  );
+};
+
+/**
+ * What every bound database inherits: `db.select()`, `db.insert(posts)`,
+ * `db.selectFrom("posts")` and the other entry points Drizzle, Kysely and
+ * Prisma taught, each of which throws what to write instead. A table of the
+ * same name is the database's own member and comes first.
+ */
+const foreignDatabase = foreignMethods(
+  Object.prototype,
+  () => "db",
+  FOREIGN_DATABASE_METHODS,
+);
 
 /** A database object over one executor: the schema itself, a transaction, a savepoint or a `$scope()`. */
 const bindDatabase = (
@@ -517,6 +560,13 @@ const bindDatabase = (
     callback: (database: Record<string, unknown>) => PromiseLike<Result>,
     options?: TransactionOptions,
   ): Promise<Result> => {
+    // `$transaction([a, b])` is Prisma's list of queries.
+    if (typeof callback !== "function") {
+      throw new Error(
+        `symmetria: $transaction() takes a callback${Array.isArray(callback) ? ", not a list of queries" : ""}: await db.$transaction(async (tx) => { await tx.posts.insert(…); return tx.posts.count(); }), with every statement run on tx. For several reads in one statement use db.$batch((db) => ({ … }))`,
+      );
+    }
+
     const run = async (connection: TransactionDriver) =>
       callback(
         bindDatabase(
@@ -576,14 +626,40 @@ const bindDatabase = (
     let handle = tableHandles.get(tableName);
 
     if (!handle) {
-      const table = createTableHandle(
-        runtime,
-        tableName,
-        queryTables.table(tableName),
-        runTransaction,
-        !!scopes[tableName],
-        transactionDriver,
-      );
+      let table: object;
+
+      if (readsThroughQueryTable(runtime, tableName)) {
+        // search(), reindex() and missing() read through the query table,
+        // which is therefore a handle of its own with this one around it.
+        const queryTable = queryTables.table(tableName);
+
+        table = extendBuilder(
+          queryTable,
+          tableMembers(
+            runtime,
+            tableName,
+            queryTable as TableMembers,
+            queryTable,
+            runTransaction,
+            !!scopes[tableName],
+            transactionDriver,
+          ),
+        );
+      } else {
+        // Any other table is made in one step, with every member its own.
+        table = queryTables.table(tableName, (members) => ({
+          ...members,
+          ...tableMembers(
+            runtime,
+            tableName,
+            members,
+            undefined,
+            runTransaction,
+            !!scopes[tableName],
+            transactionDriver,
+          ),
+        }));
+      }
 
       handle = profile ? profile.trackBuilder(table) : table;
       tableHandles.set(tableName, handle);
@@ -592,7 +668,7 @@ const bindDatabase = (
     return handle;
   };
 
-  const database = Object.create(Object.prototype, runtime.tableAccessors);
+  const database = Object.create(foreignDatabase, runtime.tableAccessors);
 
   Object.defineProperty(database, TABLE_HANDLE, { value: tableHandle });
 
@@ -693,6 +769,16 @@ const bindDatabase = (
   );
 };
 
+/**
+ * Assembles tables into a schema: resolves their relations and returns an
+ * object whose properties are the tables, ready to build queries and print
+ * SQL without a connection. `createDatabase()` adds the connection.
+ * Options: `casing`, `rowSecurity`, `extensions`, `indexes`.
+ *
+ * @example
+ * const appSchema = schema({ users, tags, posts });
+ * appSchema.posts({ where: { state: "draft" } }).toSQL(); // no connection needed
+ */
 const createSchema = <
   const TableNames extends string,
   const KeyValues extends Record<TableNames, unknown>,
@@ -724,9 +810,13 @@ const createSchema = <
       | ((
           references: TableReferences<TableNames, KeyValues, Shapes>,
         ) => Definition[TableName] | Table<Definition[TableName]>);
-  } & ValidateSchema<NormalizeDefinitions<NoInfer<Definition>>> &
-    ValidateDirectReferences<NoInfer<Definition>> &
-    ValidateSlots<NoInfer<Definition>>,
+    // One NoInfer around the checks: the types they normalize are then the
+    // very ones the returned database has, computed once.
+  } & NoInfer<
+      ValidateSchema<NormalizeDefinitions<Definition>, Definition> &
+        ValidateDirectReferences<Definition> &
+        ValidateSlots<Definition>
+    >,
   options: SchemaOptions<
     NoInfer<QueryRows<NormalizeDefinitions<Definition>>>,
     Indexes
@@ -1002,6 +1092,13 @@ const createSchema = <
     throw new Error('symmetria: casing must be "snake_case" or "preserve"');
   }
 
+  if (
+    options.rowSecurity !== undefined &&
+    typeof options.rowSecurity !== "boolean"
+  ) {
+    throw new Error("symmetria: rowSecurity must be true or false");
+  }
+
   const snapshot = assembleSchema(
     tableHandles,
     overrides,
@@ -1086,6 +1183,12 @@ const createSchema = <
   );
   indexJunctionSecondKeys(snapshot, codecs);
 
+  if (options.rowSecurity === false) {
+    declareRowsVisible(snapshot.tables);
+  } else if (options.rowSecurity === true) {
+    declareRowsHidden(snapshot.tables);
+  }
+
   return bindDatabase(
     schemaRuntime(snapshot, codecs),
     options.executor ?? options.driver?.execute,
@@ -1099,7 +1202,7 @@ const createSchema = <
 };
 
 type KeyValuesOf<Keys extends Record<string, Column<ColumnTypeMetadata>>> = {
-  [Name in keyof Keys]: ColumnMetadata<Keys[Name]>["valueType"];
+  [Name in keyof Keys]: MetadataOf<Keys[Name]>["valueType"];
 };
 
 /** Anchor key types before checking mutually recursive table callbacks. */
@@ -1116,7 +1219,7 @@ const withKeys =
         | ((
             references: TableReferences<keyof Keys & string, KeyValuesOf<Keys>>,
           ) => Definition[Name] | Table<Definition[Name]>);
-    } & ValidateSchema<NoInfer<Definition>>,
+    } & NoInfer<ValidateSchema<Definition>>,
     options: SchemaOptions<NoInfer<QueryRows<Definition>>, Indexes> = {},
   ): Database<Definition, RelationGraph<Definition>, Indexes> => {
     for (const [name, key] of Object.entries(keys)) {
@@ -1180,4 +1283,15 @@ const withKeys =
     ) as unknown as Database<Definition, RelationGraph<Definition>, Indexes>;
   };
 
+/**
+ * Assembles tables into a schema: resolves their relations and returns an
+ * object whose properties are the tables, ready to build queries and print
+ * SQL without a connection. `createDatabase()` adds the connection.
+ * Options: `casing`, `rowSecurity`, `extensions`, `indexes`.
+ *
+ * @example
+ * import { postgres } from "symmetria/pg";
+ * const appSchema = schema({ users, tags, posts });
+ * const db = createDatabase({ schema: appSchema, driver: postgres({ url: process.env.DATABASE_URL! }) });
+ */
 export const schema = Object.assign(createSchema, { keys: withKeys });

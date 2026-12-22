@@ -195,9 +195,10 @@ test("many(slot) creates the junction table", () => {
     ["tags_id", "tags", "cascade"],
     ["added_at", undefined, undefined],
   ]);
-  expect(junctionTable.indexes?.map((entry) => entry.sqlName)).toEqual([
-    "posts_tags_tags_id_idx",
-  ]);
+  // Reads from the other side have the same index the primary key gives this one.
+  expect(
+    junctionTable.indexes?.map((entry) => [entry.sqlName, entry.keys]),
+  ).toEqual([["posts_tags_tags_id_posts_id_idx", ['"tags_id"', '"posts_id"']]]);
 
   // Each side is named by its declaration.
   const relation = (name: string, key: string) =>

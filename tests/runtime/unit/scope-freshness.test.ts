@@ -11,9 +11,13 @@ import {
   prepare,
   and,
   or,
+  exists,
+  one,
+  many,
   sql,
   type CompiledQuery,
 } from "../../../packages/runtime/src";
+import { ReadableNames } from "../../../packages/runtime/src/query/compile/aliases";
 
 const posts = table({ id: int.auto, tenantId: int, title: text.unique });
 
@@ -480,7 +484,7 @@ test("a $scope() filter that holds for every row fails closed, at $scope() and a
       .$scope({ posts: (post) => post.tenantId.notIn(blocked) })
       .posts((post) => ({ id: post.id }))
       .toSQL().sql,
-  ).toBe('SELECT "posts"."id" AS "id"\nFROM "posts" AS "posts"\nWHERE TRUE');
+  ).toBe('SELECT "posts"."id" AS "id"\nFROM "posts"\nWHERE TRUE');
 
   request.tenant = 1;
   const scoped = database.$scope(optional as never);
@@ -524,7 +528,191 @@ test("a $scope() filter that holds for every row fails closed, at $scope() and a
       .posts((post) => ({ id: post.id }))
       .toSQL(),
   ).toEqual({
-    sql: 'SELECT "posts"."id" AS "id"\nFROM "posts" AS "posts"\nWHERE ("posts"."tenant_id" = $1 AND TRUE)',
+    sql: 'SELECT "posts"."id" AS "id"\nFROM "posts"\nWHERE ("posts"."tenant_id" = $1 AND TRUE)',
     parameters: [1],
   });
+});
+
+test("relation aggregates grouped for every parent bind the current $scope() of the relation", async () => {
+  const authors = table({ id: int.auto, name: text });
+  const articles = table({
+    id: int.auto,
+    tenantId: int,
+    title: text.unique,
+    author: authors,
+  });
+  const statements: { sql: string; parameters: readonly unknown[] }[] = [];
+  const state = { tenants: [1] };
+  const scoped = schema(
+    { authors, articles },
+    {
+      executor: async (query) => {
+        statements.push(query);
+
+        return [];
+      },
+    },
+  ).$scope({ articles: (article) => article.tenantId.in(state.tenants) });
+  const last = () => statements.at(-1)!;
+  // Every author is returned, so the articles are grouped in one subquery:
+  // the scope all their aggregates share is its WHERE, and the filter of
+  // one of them selects its rows there.
+  const totals = scoped.authors((author) => ({
+    id: author.id,
+    articles: author.articles.count(),
+    drafts: author.articles({ where: { title: "Draft" } }).count(),
+  }));
+  const prepared = prepare({ title: text }, (parameters) =>
+    scoped.authors((author) => ({
+      id: author.id,
+      articles: author.articles.count(),
+      titled: author
+        .articles({ where: (article) => article.title.is(parameters.title) })
+        .count(),
+    })),
+  );
+  const grouped = (tenants: string) =>
+    `LEFT JOIN (SELECT "articles"."author_id" AS "__symmetria_key", COUNT(*) AS "count", COUNT((CASE ("articles"."title" = $1) WHEN TRUE THEN 1 END)) AS "count_1"\nFROM "articles"\nWHERE ${tenants}\nGROUP BY "articles"."author_id") AS "__symmetria_grouped_0" ON "__symmetria_grouped_0"."__symmetria_key" = "authors"."id"`;
+
+  await totals;
+  expect(last().sql).toEndWith(grouped('"articles"."tenant_id" IN ($2)'));
+  expect(last().parameters).toEqual(["Draft", 1]);
+  // The same SQL with the tenant current at the call.
+  state.tenants = [7];
+  await totals;
+  expect(last().parameters).toEqual(["Draft", 7]);
+  await prepared({ title: "T" });
+  expect(last().parameters).toEqual(["T", 7]);
+  // A longer list is other SQL: the statement is compiled again, with the
+  // current values in the subquery it groups.
+  state.tenants = [4, 5];
+  await totals;
+  expect(last().sql).toEndWith(grouped('"articles"."tenant_id" IN ($2, $3)'));
+  expect(last().parameters).toEqual(["Draft", 4, 5]);
+  await prepared({ title: "T" });
+  expect(last().parameters).toEqual(["T", 4, 5]);
+  state.tenants = [];
+  await totals;
+  expect(last().sql).toEndWith(grouped("FALSE"));
+  expect(last().parameters).toEqual(["Draft"]);
+  state.tenants = [9];
+  await prepared({ title: "T" });
+  expect(last().sql).toEndWith(grouped('"articles"."tenant_id" IN ($2)'));
+  expect(last().parameters).toEqual(["T", 9]);
+});
+
+test("a $scope() filter that reads a relation in a subquery is bound in place, not compiled again", async () => {
+  // The filter is "posts of authors who are members of a group of the
+  // current tenant". A write renders it twice, in WHERE and in the check of
+  // RETURNING, and each execution runs the callback again: its sources are
+  // other objects then, and take the names the compiled statement gave.
+  const users = table({
+    id: int.auto,
+    name: text,
+    posts: many,
+    memberships: many,
+  });
+  const groups = table({ id: int.auto, tenant: int, members: many });
+  const memberships = table({
+    id: int.auto,
+    user: one(users.memberships),
+    group: one(groups.members),
+  });
+  const posts = table({
+    id: int.auto,
+    title: text.unique,
+    views: int.default(0),
+    author: one(users.posts),
+  });
+  const statements: CompiledQuery[] = [];
+  const model = schema(
+    { users, groups, memberships, posts },
+    {
+      executor: async (query) => {
+        statements.push(query);
+
+        return { rows: [], affectedRows: 0 };
+      },
+    },
+  );
+  let tenant = 1;
+  const scoped = model.$scope({
+    posts: (post) =>
+      exists(
+        model.memberships((membership) => ({ id: membership.id }), {
+          where: (membership) => [
+            membership.group.tenant.is(tenant),
+            membership.userId.is(post.authorId),
+          ],
+        }),
+      ),
+  });
+  // Every compilation of a statement with such sources starts here.
+  const compile = ReadableNames.of;
+  let compilations = 0;
+
+  ReadableNames.of = (...values) => {
+    compilations += 1;
+
+    return compile(...values);
+  };
+
+  try {
+    for (const prepared of [
+      prepare({ id: int }, (parameters) =>
+        scoped.posts.update((post) => ({ views: post.views.plus(1) }), {
+          where: { id: parameters.id },
+        }),
+      ),
+      prepare({ id: int }, (parameters) =>
+        scoped.posts.upsert(
+          { title: "t", authorId: parameters.id },
+          { by: "title" },
+        ),
+      ),
+      prepare({ id: int }, (parameters) =>
+        scoped.posts.delete({ where: { id: parameters.id } }),
+      ),
+      prepare({ id: int }, (parameters) =>
+        scoped.users(
+          (user) => ({
+            id: user.id,
+            written: user.posts.count(),
+            latest: user.posts((post) => ({ id: post.id }), {
+              orderBy: { id: "desc" },
+              limit: 3,
+            }),
+          }),
+          { where: { id: parameters.id } },
+        ),
+      ),
+    ]) {
+      tenant = 11;
+      await prepared({ id: 101 });
+
+      const { sql: text_, parameters } = statements.at(-1)!;
+      const compiled = compilations;
+
+      expect(compiled).toBeGreaterThan(0);
+      expect(parameters).toContain(11);
+      // Both places of a write name the group's JOIN alike.
+      expect(text_).toContain('INNER JOIN "groups" AS "group" ON');
+      expect(text_).not.toContain("__symmetria_path");
+
+      // The same text at every execution, with the tenant of that moment.
+      for (tenant = 21; tenant < 25; tenant += 1) {
+        await prepared({ id: tenant * 10 });
+        expect(statements.at(-1)!.sql).toBe(text_);
+        expect(statements.at(-1)!.parameters).toEqual(
+          parameters.map((value) =>
+            value === 11 ? tenant : value === 101 ? tenant * 10 : value,
+          ),
+        );
+      }
+
+      expect(compilations).toBe(compiled);
+    }
+  } finally {
+    ReadableNames.of = compile;
+  }
 });

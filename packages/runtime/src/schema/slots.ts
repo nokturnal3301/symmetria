@@ -88,7 +88,14 @@ export type SelfSlots = { readonly [slot: string]: SelfSlotReference };
 export interface ManyThrough<TargetColumns, SlotKey extends string, Extra> {
   readonly [THROUGH]: { target: TargetColumns; slot: SlotKey; extra: Extra };
   readonly kind: "through";
-  /** Columns of the junction row itself, such as `addedAt: timestamptz.now`. */
+  /**
+   * Columns of the junction row itself, such as `addedAt: timestamptz.now`.
+   *
+   * @example
+   * const tags = table({ id: int.auto, posts: many });
+   * const posts = table({ id: int.auto, tags: many(tags.posts).with({ addedAt: timestamptz.now }) });
+   * schema({ tags, posts });
+   */
   readonly with: <const Columns extends Record<string, Column<ColumnMetadata>>>(
     columns: Columns,
   ) => ManyThrough<TargetColumns, SlotKey, Extra & Columns>;
@@ -103,7 +110,7 @@ export interface ManyThrough<TargetColumns, SlotKey extends string, Extra> {
 /** What a table body holds besides columns and references. */
 export type Marker = Slot | ManyThrough<any, string, any>;
 
-type SlotVariants<Kind extends "many" | "one"> = Slot<Kind> & {
+export type SlotVariants<Kind extends "many" | "one"> = Slot<Kind> & {
   /** Deleting the parent deletes the rows that reference it. */
   readonly cascade: Slot<Kind>;
   /** Deleting the parent is refused while rows reference it (the default). */
@@ -112,7 +119,7 @@ type SlotVariants<Kind extends "many" | "one"> = Slot<Kind> & {
   readonly setNull: Slot<Kind>;
 };
 
-type ManySlot = SlotVariants<"many"> &
+export type ManySlot = SlotVariants<"many"> &
   (<TargetColumns, Key extends string>(
     slot: SlotReference<TargetColumns, Key, "many">,
   ) => ManyThrough<TargetColumns, Key, {}>);
@@ -142,7 +149,12 @@ export type RelationChain<
   readonly restrict: RelationChain<Columns, Flags>;
   /** No index on the foreign key. */
   readonly noIndex: RelationChain<Columns, Flags>;
+  /** Makes the key unique: at most one row per referenced row, a one-to-one. */
   readonly unique: RelationChain<Columns, Flags & { unique: true }>;
+  /**
+   * The foreign key's `ON UPDATE` action: `.onUpdate.cascade`, `.restrict`
+   * or `.noAction`.
+   */
   readonly onUpdate: OnUpdateRelation<RelationChain<Columns, Flags>>;
   /** Reference a unique column instead of the primary key. */
   readonly by: <const Name extends ReferenceableColumnNames<Columns>>(
@@ -159,18 +171,19 @@ export type RelationChain<
       }
     : {});
 
-type SelfRelationChain<Flags extends ReferenceFlags> = SelfReference<Flags> & {
-  readonly cascade: SelfRelationChain<Flags>;
-  readonly restrict: SelfRelationChain<Flags>;
-  readonly noIndex: SelfRelationChain<Flags>;
-  readonly unique: SelfRelationChain<Flags & { unique: true }>;
-  readonly onUpdate: OnUpdateRelation<SelfRelationChain<Flags>>;
-  readonly column: (
-    sqlName: string,
-  ) => SelfRelationChain<Flags & { column: string }>;
-} & (Flags extends { nullable: true }
-    ? { readonly setNull: SelfRelationChain<Flags> }
-    : {});
+export type SelfRelationChain<Flags extends ReferenceFlags> =
+  SelfReference<Flags> & {
+    readonly cascade: SelfRelationChain<Flags>;
+    readonly restrict: SelfRelationChain<Flags>;
+    readonly noIndex: SelfRelationChain<Flags>;
+    readonly unique: SelfRelationChain<Flags & { unique: true }>;
+    readonly onUpdate: OnUpdateRelation<SelfRelationChain<Flags>>;
+    readonly column: (
+      sqlName: string,
+    ) => SelfRelationChain<Flags & { column: string }>;
+  } & (Flags extends { nullable: true }
+      ? { readonly setNull: SelfRelationChain<Flags> }
+      : {});
 
 /** A keyed link from a schema callback, after `.index` and, for `maybe()`, `.nullable`. */
 type ClaimedLink<
@@ -183,8 +196,18 @@ type ClaimedLink<
   : Reference["index"];
 
 /** `one()` and `maybe()`: what they accept and the foreign key each form declares. */
-type Claim<Nullable extends boolean> = {
-  /** Claims a slot of another table: `one(users.posts)`. */
+export type Claim<Nullable extends boolean> = {
+  /**
+   * Claims a slot of another table: the foreign key lives here and the slot
+   * is the reverse side. `one()` is required (NOT NULL), `maybe()` optional.
+   * The key column comes with it (`authorId`): do not declare it, and there
+   * is no `references()`.
+   *
+   * @example
+   * const users = table({ id: int.auto, posts: many, edited: many });
+   * const posts = table({ id: int.auto, author: one(users.posts), editor: maybe(users.edited) });
+   * schema({ users, posts });
+   */
   <Columns, Key extends string, Kind extends "many" | "one">(
     slot: SlotReference<Columns, Key, Kind>,
   ): RelationChain<Columns, ClaimFlags<Nullable> & SlotFlags<Key, Kind>>;
@@ -202,7 +225,7 @@ type Claim<Nullable extends boolean> = {
   ): SelfRelationChain<ClaimFlags<Nullable> & { selfSlot: true }>;
 };
 
-type OneSlot = SlotVariants<"one"> & Claim<false>;
+export type OneSlot = SlotVariants<"one"> & Claim<false>;
 
 export const isSlot = (value: unknown): value is { [SLOT]: SlotState } =>
   (typeof value === "object" || typeof value === "function") &&
@@ -309,6 +332,11 @@ const through = (
  * (`posts: many`) that the child claims with `one(users.posts)`. Called with
  * another table's slot, it is a many-to-many relation
  * (`tags: many(tags.posts)`) and schema() creates the junction table.
+ *
+ * @example
+ * const tags = table({ id: int.auto, label: text.unique, posts: many });
+ * const posts = table({ id: int.auto, tags: many(tags.posts) });
+ * schema({ tags, posts }); // the junction table is a table too: postsTags
  */
 export const many: ManySlot = Object.freeze(
   Object.defineProperties((slot: unknown) => {
@@ -326,6 +354,11 @@ export const many: ManySlot = Object.freeze(
  * A required reference: `author: one(users.posts)` is a NOT NULL foreign key
  * with an index, `post.author`, and `user.posts` on the other side. Bare, it
  * is the slot of a one-to-one (`profile: one`).
+ *
+ * @example
+ * const users = table({ id: int.auto, posts: many });
+ * const posts = table({ id: int.auto, author: one(users.posts).cascade });
+ * schema({ users, posts });
  */
 export const one: OneSlot = Object.freeze(
   Object.defineProperties(
@@ -334,12 +367,26 @@ export const one: OneSlot = Object.freeze(
   ),
 ) as never;
 
-/** An optional reference: `editor: maybe(users.edited)` is a nullable foreign key with an index. */
+/**
+ * An optional reference: `editor: maybe(users.edited)` is a nullable foreign key with an index.
+ *
+ * @example
+ * const users = table({ id: int.auto, edited: many });
+ * const posts = table({ id: int.auto, editor: maybe(users.edited) });
+ * schema({ users, posts });
+ */
 export const maybe: Claim<true> = ((target: unknown) =>
   claim("maybe", target)) as never;
 
 type LinkTables = {
-  /** The junction of two slots: `link(posts.tags, tags.posts, { addedAt: timestamptz.now })`. */
+  /**
+   * The junction of two slots: `link(posts.tags, tags.posts, { addedAt: timestamptz.now })`.
+   *
+   * @example
+   * const users = table({ id: int.auto, following: many, followers: many });
+   * const follows = link(users.following, users.followers);
+   * schema({ users, follows });
+   */
   <
     FirstColumns,
     FirstKey extends string,

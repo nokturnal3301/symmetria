@@ -1,6 +1,7 @@
 /**
  * Driver-neutral plan and executor contracts shared by the query builder, compiler and adapters.
  */
+import { SymmetriaError } from "../../errors";
 import type {
   ColumnSnapshot,
   SchemaSnapshot,
@@ -148,12 +149,27 @@ export type SessionDriver = {
 export type TableBinding = {
   readonly table: TableSnapshot;
   readonly alias: string;
+  /**
+   * What a statement calls a source that Symmetria named itself (a relation
+   * path, a nested relation, a junction): the plan knows it by `alias`, a
+   * reserved name, and the compiler writes this one where nothing else in
+   * the statement could be meant by it (see `compile/aliases.ts`).
+   */
+  readonly readable?: string | undefined;
   /** Explicit aliases remain unique within a query's named scope. */
   readonly explicitAlias?: boolean;
   readonly codecs: Readonly<Record<string, RuntimeCodec>>;
   /** Original projections retain result conversion metadata across aliases and CTEs. */
   readonly projection?: Readonly<Record<string, ExpressionDescription>>;
   readonly derived?: SelectPlan;
+  /**
+   * SELECTs appended to `derived` with UNION ALL, each in parentheses with
+   * its own ORDER BY and LIMIT (the branches of a cursor page). They return
+   * the columns of `derived` and read nothing it does not read: the same
+   * tables, CTEs and `$scope()` filters, so a walk of `derived` stands for
+   * them all.
+   */
+  readonly unionAll?: readonly SelectPlan[];
   readonly cte?: CommonTableExpression;
   readonly cteReference?: { readonly name: string; readonly identity: object };
 };
@@ -283,6 +299,35 @@ export const mergeBindings = (
   return bindings;
 };
 
+/**
+ * Relation paths of more than one step as the query wrote them
+ * (`project.org`), by the source the plan made for each under a reserved
+ * name. A path of one step, and a nested relation, is written as its
+ * readable name is.
+ */
+const writtenSources = new WeakMap<TableBinding, string>();
+
+/** Records how a query wrote a path that continues another; `owner` is the source it continues. */
+export const writtenSource = (
+  binding: TableBinding,
+  owner: TableBinding,
+  relation: string,
+): void => {
+  writtenSources.set(binding, `${sourceName(owner)}.${relation}`);
+};
+
+/**
+ * A source as an error names it: a relation path as the query wrote it
+ * (`author`, `project.org`), never the reserved name the plan knows it by
+ * (`__symmetria_path_0`).
+ */
+export const sourceName = (binding: TableBinding): string =>
+  writtenSources.get(binding) ??
+  binding.readable ??
+  (binding.alias.startsWith("__symmetria_")
+    ? binding.table.name
+    : binding.alias);
+
 export const containsBinding = (
   bindings: SelectPlan["bindings"],
   binding: TableBinding,
@@ -338,8 +383,9 @@ export const normalizeResult = (
   const affectedRows = statedCount(result);
 
   if (affectedRows === undefined && write) {
-    throw new Error(
+    throw new SymmetriaError(
       "symmetria: the executor's result does not say how many rows the write changed (the statement ran); return { rows, affectedRows } from the executor, or a node-postgres result or Bun.SQL array as they are, instead of the array of rows alone",
+      "SYMMETRIA_EXECUTOR_RESULT",
     );
   }
 

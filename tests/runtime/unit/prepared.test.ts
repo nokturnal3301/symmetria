@@ -1298,11 +1298,14 @@ test("in() of a prepared parameter, a column or a number says it takes a list or
       where: (user) => user.id.notIn(user.id as never),
     }),
   ).toThrow(/^symmetria: notIn\(\) takes an array of values/);
+  // A value alone is a list that was not written as one.
   expect(() =>
     database.users((user) => ({ id: user.id }), {
       where: (user) => user.id.in(5 as never),
     }),
-  ).toThrow("not a number");
+  ).toThrow(
+    "symmetria: in() takes one list: write in([5]), not in(5); for one value is(5) says the same",
+  );
 
   // One parameter per item binds as a list of that length.
   const listed = prepare({ first: int, second: int }, (parameters) =>

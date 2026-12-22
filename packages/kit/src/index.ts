@@ -36,6 +36,7 @@ export {
 export {
   lintMigration,
   formatLintFindings,
+  formatReviewedFindings,
   type LintFinding,
   type LintLevel,
 } from "./migrations/lint";
@@ -54,12 +55,24 @@ export {
 export { recoverMigrationFiles } from "./migrations/publication";
 export {
   detectDrift,
+  inspectDrift,
   formatDriftFindings,
   normalizeSqlType,
   type DriftFinding,
   type DriftKind,
   type DriftOptions,
+  type DriftReport,
 } from "./migrations/drift";
+export {
+  declaredVisible,
+  rowSecurityFindings,
+  type RowSecurity,
+} from "./migrations/row-security";
+export {
+  formatUnmanaged,
+  type UnmanagedMatch,
+  type UnmanagedObject,
+} from "./migrations/unmanaged";
 export {
   migrator,
   type MigratorOptions,

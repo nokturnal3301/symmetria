@@ -44,7 +44,7 @@ import {
 } from "../query/select";
 import {
   readColumn,
-  type Predicate,
+  type Condition,
   type SelectedColumn,
   type ExpressionValue,
   type TraitedRow,
@@ -132,6 +132,28 @@ export type ReferenceInput = {
 // ---------------------------------------------------------------------------
 // Type level
 // ---------------------------------------------------------------------------
+
+/**
+ * The facts a table keeps beside its columns, each under a symbol. They have
+ * names so that TypeScript can write a table's type into a declaration file:
+ * a property keyed by a symbol cannot be written from another module, the
+ * name of a type can. Type aliases, not interfaces: a table's columns must
+ * stay assignable to a record of columns, which an interface is not.
+ */
+export type TablePrimaryKey<Names extends readonly string[]> = {
+  readonly [TABLE_PRIMARY_KEY]: Names;
+};
+export type TableUniqueKeys<Keys> = { readonly [TABLE_UNIQUE_KEYS]: Keys };
+export type TableRelations<Declarations> = {
+  readonly [TABLE_RELATIONS]: Declarations;
+};
+export type TableSearches<Searches> = { readonly [TABLE_SEARCH]: Searches };
+export type JunctionTable = { readonly [TABLE_JUNCTION]: true };
+/** A table's columns without the primary key `.primaryKey()` replaces. */
+export type WithoutPrimaryKey<Columns> = Omit<
+  Columns,
+  typeof TABLE_PRIMARY_KEY
+>;
 
 declare const REFERENCE: unique symbol;
 declare const SELF: unique symbol;
@@ -261,12 +283,23 @@ type ReferenceChain<Columns, Flags extends ReferenceFlags> = ReferenceBuilder<
   Columns,
   Flags
 > & {
+  /** The reference is optional: a nullable foreign key. */
   readonly nullable: ReferenceChain<Columns, Flags & { nullable: true }>;
+  /** At most one row may reference each target row: a one-to-one. */
   readonly unique: ReferenceChain<Columns, Flags & { unique: true }>;
+  /** An index on the foreign key. */
   readonly index: ReferenceChain<Columns, Flags & { index: true }>;
+  /**
+   * What deleting the referenced row does to this one: `.onDelete.cascade`,
+   * `.restrict` (the default), `.setNull` or `.noAction`.
+   */
   readonly onDelete: OnDeleteChain<Columns, Flags>;
   /** `ON UPDATE` action, for example `.onUpdate.cascade` as Prisma declares it. */
   readonly onUpdate: OnUpdateChain<Columns, Flags>;
+  /**
+   * The name of the reverse side on the referenced table:
+   * `users.nullable.inverse("edited")` gives `user.edited`.
+   */
   readonly inverse: <const Name extends string>(
     name: Name,
   ) => ReferenceChain<Columns, Flags & { inverse: Name }>;
@@ -333,11 +366,11 @@ export interface ConditionRelation<
 type ConditionRelationBuilder<TargetScope, Target> = {
   /** A to-one relation; always optional (LEFT JOIN) because no key guarantees a match. */
   readonly one: (
-    predicate: (target: TargetScope) => Predicate,
+    predicate: (target: TargetScope) => Condition,
   ) => ConditionRelation<Target, false, undefined>;
   /** A to-many relation. */
   readonly many: (
-    predicate: (target: TargetScope) => Predicate,
+    predicate: (target: TargetScope) => Condition,
   ) => ConditionRelation<Target, true, undefined>;
 };
 
@@ -393,6 +426,15 @@ type ColumnReferences<Columns> = {
 
 export type TableHandle<Columns> = Table<Columns> &
   ColumnReferences<Columns> & {
+    /**
+     * Named SQL expressions that read like columns and are not stored:
+     * selected, filtered and returned, never written.
+     *
+     * @example
+     * table({ id: int.auto, first: text, last: text }).computed(({ first, last }) => ({
+     *   full: first.concat(" ", last),
+     * }));
+     */
     readonly computed: <const Selection extends Record<string, SelectedColumn>>(
       callback: (columns: TableIndexColumns<Columns>) => Selection,
     ) => TableHandle<
@@ -410,8 +452,21 @@ export type TableHandle<Columns> = Table<Columns> &
     /**
      * The table's SQL name when the schema key should not decide it, such as
      * `"User"` for a table created by Prisma.
+     *
+     * @example
+     * table({ id: int.auto, email: text.unique }).named("User");
      */
     readonly named: (sqlName: string) => TableHandle<Columns>;
+    /**
+     * Relations joined by a condition in place of a foreign key, for tables
+     * that relate through plain columns. They add nothing to the database.
+     *
+     * @example
+     * const users = table({ id: int.auto, name: text });
+     * table({ id: int.auto, authorName: text }).relations((post, { to }) => ({
+     *   author: to(users).one((user) => post.authorName.is(user.name)),
+     * }));
+     */
     readonly relations: <
       const Declarations extends Record<
         string,
@@ -422,14 +477,25 @@ export type TableHandle<Columns> = Table<Columns> &
         columns: TableIndexColumns<Columns>,
         tools: RelationTools,
       ) => Declarations,
-    ) => TableHandle<Columns & { readonly [TABLE_RELATIONS]: Declarations }>;
+    ) => TableHandle<Columns & TableRelations<Declarations>>;
+    /**
+     * The table's indexes by name: `index(...)` over its columns, with
+     * `.unique`, `.where()`, `.using()`. A unique index is also a key, for
+     * `find()`, `by.<name>()` and `upsert`.
+     *
+     * @example
+     * table({ id: int.auto, title: text, createdAt: timestamptz.now }).indexes(({ title, createdAt }) => ({
+     *   newest: index(createdAt.descending),
+     *   slug: index(title).unique,
+     * }));
+     */
     readonly indexes: <
       const Definitions extends Record<string, IndexDefinition>,
     >(
       callback: (columns: TableIndexColumns<Columns>) => Definitions,
     ) => TableHandle<
-      Columns & {
-        readonly [TABLE_UNIQUE_KEYS]: {
+      Columns &
+        TableUniqueKeys<{
           [Name in keyof Definitions as Definitions[Name] extends IndexDefinition<
             infer Names,
             true,
@@ -445,42 +511,60 @@ export type TableHandle<Columns> = Table<Columns> &
           >
             ? Names
             : never;
-        };
-      }
+        }>
     >;
     /**
      * What the table is searched by: words, meaning, or both under one name.
      * `search((chunk) => ({ about: { words: bm25(chunk.content), meaning: voyage4(chunk.content) } }))`
      * creates the indexes and, for a meaning, a hidden column for its embedding.
+     *
+     * @example
+     * import { bm25 } from "symmetria/search";
+     * table({ id: int.auto, body: text }).search(({ body }) => ({ about: { words: bm25(body) } }));
      */
     readonly search: <const Declared extends Record<string, SearchDeclaration>>(
       callback: (
         columns: TableIndexColumns<Columns>,
       ) => Declared & Partial<Record<"where" | "limit" | "candidates", never>>,
     ) => TableHandle<
-      Columns & {
-        readonly [TABLE_SEARCH]: (Columns extends {
-          readonly [TABLE_SEARCH]: infer Earlier;
-        }
-          ? Earlier
-          : {}) & {
-          readonly [Name in keyof Declared]: {
-            readonly words: Declared[Name] extends { words: WordsSearch }
-              ? true
-              : false;
-            readonly meaning: Declared[Name] extends { meaning: MeaningSearch }
-              ? true
-              : false;
-          };
-        };
-      }
+      Columns &
+        TableSearches<
+          (Columns extends {
+            readonly [TABLE_SEARCH]: infer Earlier;
+          }
+            ? Earlier
+            : {}) & {
+            readonly [Name in keyof Declared]: {
+              readonly words: Declared[Name] extends { words: WordsSearch }
+                ? true
+                : false;
+              readonly meaning: Declared[Name] extends {
+                meaning: MeaningSearch;
+              }
+                ? true
+                : false;
+            };
+          }
+        >
     >;
-    /** CHECK constraints: predicates, or boolean expressions such as ``sql<boolean>`${t.price} > 0` ``. */
+    /**
+     * CHECK constraints: predicates, or boolean expressions such as ``sql<boolean>`${t.price} > 0` ``.
+     *
+     * @example
+     * table({ id: int.auto, stock: int }).checks(({ stock }) => ({ inStock: stock.atLeast(0) }));
+     */
     readonly checks: (
       callback: (
         columns: TableIndexColumns<Columns>,
       ) => Record<string, SchemaCondition>,
     ) => TableHandle<Columns>;
+    /**
+     * The primary key when it is not one column called `id`: the listed
+     * columns, in this order.
+     *
+     * @example
+     * table({ tenant: text, sku: text, name: text }).primaryKey(({ tenant, sku }) => [tenant, sku]);
+     */
     readonly primaryKey: Columns extends { readonly [TABLE_JUNCTION]: true }
       ? never
       : <
@@ -491,15 +575,30 @@ export type TableHandle<Columns> = Table<Columns> &
         >(
           callback: (columns: TableIndexColumns<Columns>) => Selection,
         ) => TableHandle<
-          Omit<Columns, typeof TABLE_PRIMARY_KEY> & {
-            readonly [TABLE_PRIMARY_KEY]: SelectedKeyNames<Selection>;
-          }
+          WithoutPrimaryKey<Columns> &
+            TablePrimaryKey<SelectedKeyNames<Selection>>
         >;
+    /**
+     * A reference to this table from another one, with an index on its key:
+     * `author: users.index`. The spelling without slots; `one(users.posts)`
+     * says the same and names both sides.
+     */
     readonly index: ReferenceChain<Columns, { index: true }>;
+    /**
+     * An optional reference to this table from another one:
+     * `editor: users.nullable`. With slots: `maybe(users.edited)`.
+     */
     readonly nullable: ReferenceChain<Columns, { nullable: true }>;
+    /**
+     * A one-to-one reference to this table from another one: `user: users.unique`.
+     */
     readonly unique: ReferenceChain<Columns, { unique: true }>;
     readonly onDelete: OnDeleteChain<Columns, {}>;
     readonly onUpdate: OnUpdateChain<Columns, {}>;
+    /**
+     * A reference to this table that names its reverse side:
+     * `users.inverse("written")` gives `user.written`.
+     */
     readonly inverse: <const Name extends string>(
       name: Name,
     ) => ReferenceChain<Columns, { inverse: Name }>;
@@ -521,10 +620,9 @@ type JunctionReferenceNames<ColumnDefinitions> = {
     : ColumnName;
 }[keyof ColumnDefinitions & string];
 
-export type JunctionColumns<ColumnDefinitions> = ColumnDefinitions & {
-  readonly [TABLE_JUNCTION]: true;
-  readonly [TABLE_PRIMARY_KEY]: readonly `${JunctionReferenceNames<ColumnDefinitions>}Id`[];
-};
+export type JunctionColumns<ColumnDefinitions> = ColumnDefinitions &
+  JunctionTable &
+  TablePrimaryKey<readonly `${JunctionReferenceNames<ColumnDefinitions>}Id`[]>;
 
 /** A junction's primary key is fixed to its two foreign keys, so primaryKey() is unavailable. */
 export type JunctionHandle<ColumnDefinitions> = TableHandle<
@@ -940,13 +1038,35 @@ export const createTable = (init: TableInit): object => {
   });
 };
 
-/** Names come from schema keys; index callbacks run after all references are resolved. */
-export const table = <
+/**
+ * Declares a table: its columns and relations, by name. Its SQL name is
+ * its key in `schema()`; camelCase keys become snake_case. Columns are NOT
+ * NULL unless `.nullable`. Not `table("users", { … })`, and builders are
+ * not called: `int.auto` and `text`, not `int()` and `text()`.
+ *
+ * @example
+ * const users = table({ id: int.auto, email: text.unique, name: text.nullable, posts: many });
+ * const posts = table({ id: int.auto, title: text, author: one(users.posts) });
+ * const appSchema = schema({ users, posts });
+ */
+export const table = function <
   const ColumnDefinitions extends Record<string, ColumnInput | LinkMetadata>,
->(
-  columns: ColumnDefinitions,
-): TableHandle<ColumnDefinitions> =>
-  createTable({
+>(columns: ColumnDefinitions): TableHandle<ColumnDefinitions> {
+  // `table("users", { … })` is Drizzle's signature: read as columns, the
+  // name would be the columns "0", "1", …. What is refused is that first
+  // argument, never a number of arguments: `definitions.map(table)` passes
+  // an index and the list after the columns.
+  if (!columns || typeof columns !== "object" || Array.isArray(columns)) {
+    const name = typeof columns === "string" ? columns : undefined;
+
+    throw new Error(
+      `symmetria: table() takes the columns alone: table({ id: int.auto, … })${
+        name === undefined ? "" : `, not table(${JSON.stringify(name)}, { … })`
+      }. A table is named by its key in schema({ ${name ?? "users"} }); .named(${JSON.stringify(name ?? "users")}) sets another SQL name, and indexes are declared with .indexes(…)`,
+    );
+  }
+
+  return createTable({
     ...tableBody(columns),
     indexCallbacks: [],
     checkCallbacks: [],
@@ -954,10 +1074,17 @@ export const table = <
     relationCallbacks: [],
     junction: false,
   }) as TableHandle<ColumnDefinitions>;
+};
 
 /**
  * Explicit many-to-many link table: exactly two references form a composite primary
  * key and both sides receive through relations. Extra data columns are allowed.
+ *
+ * @example
+ * const people = table({ id: int.auto, name: text });
+ * const teams = table({ id: int.auto, title: text });
+ * const members = junction({ person: people, team: teams });
+ * schema({ people, teams, members });
  */
 export const junction = <
   const ColumnDefinitions extends Record<string, ColumnInput | LinkMetadata>,
@@ -1002,7 +1129,13 @@ export const junction = <
   }) as JunctionHandle<ColumnDefinitions>;
 };
 
-/** Self-reference marker: `parent: self.nullable.onDelete.cascade.inverse("children")`. */
+/**
+ * Self-reference marker: `parent: self.nullable.onDelete.cascade.inverse("children")`.
+ *
+ * @example
+ * const folders = table({ id: int.auto, name: text, parent: maybe(self.children), children: many });
+ * schema({ folders });
+ */
 export const self: SelfChain<{}> & SelfSlots = new Proxy(
   referenceChain("self", {}),
   {

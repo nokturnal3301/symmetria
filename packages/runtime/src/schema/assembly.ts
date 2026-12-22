@@ -32,7 +32,12 @@ import {
   type TableState,
   type Table,
 } from "./table";
-import { applyIndexes, index, type IndexSnapshot } from "./indexes";
+import {
+  applyIndexes,
+  index,
+  lookupIndexed,
+  type IndexSnapshot,
+} from "./indexes";
 import { quoteIdentifier } from "../query/compile";
 import { applyChecks, type CheckSnapshot } from "./checks";
 
@@ -931,35 +936,44 @@ export const assembleSchema = <
     ...(casing === "preserve" ? { casing: "preserve" as const } : {}),
   };
 
+  const snapshotsByName = new Map(
+    tableSnapshots.map((table) => [table.name, table]),
+  );
+
   for (const analyzedTable of analyzedTables) {
-    const indexedColumns = [
-      ...analyzedTable.scalars
+    const tableSnapshot = snapshotsByName.get(analyzedTable.key)!;
+    const indexedScalars = analyzedTable.scalars
+      .filter(
+        (column) =>
+          column.definition.index &&
+          !column.definition.unique &&
+          !(column.definition.primaryKey && analyzedTable.primaryKey),
+      )
+      .map((column) => column.key);
+    // A reference gets an index by itself unless its lookups already have
+    // one: the primary key starts with its column (its only column, or the
+    // first key of a junction or of a composite key), the reference is
+    // unique, or a declared index leads with the column. Asked again after
+    // the table's index callbacks, which declare such indexes.
+    const unindexedReferences = () =>
+      analyzedTable.references
         .filter(
-          (column) =>
-            column.definition.index &&
-            !column.definition.unique &&
-            !(column.definition.primaryKey && analyzedTable.primaryKey),
-        )
-        .map((column) => column.key),
-      ...analyzedTable.references
-        .filter(
-          (reference, position) =>
+          (reference) =>
             reference.flags.index &&
-            !reference.flags.unique &&
-            !(
-              analyzedTable.state.primaryKey?.length === 1 &&
-              analyzedTable.state.primaryKey[0] === `${reference.key}Id`
-            ) &&
-            // A junction's composite primary key already leads with its first foreign key.
-            !(analyzedTable.isJunction && position === 0),
+            !lookupIndexed(
+              tableSnapshot,
+              tableSnapshot.columns.find(
+                (column) => column.name === `${reference.key}Id`,
+              )!,
+            ),
         )
-        .map((reference) => `${reference.key}Id`),
-    ];
+        .map((reference) => `${reference.key}Id`);
 
     if (
       !analyzedTable.state.indexCallbacks.length &&
       !analyzedTable.state.checkCallbacks.length &&
-      !indexedColumns.length
+      !indexedScalars.length &&
+      !unindexedReferences().length
     ) {
       continue;
     }
@@ -993,7 +1007,10 @@ export const assembleSchema = <
       );
     }
 
-    // Automatic indexes are named after the SQL column, like foreign key constraints.
+    const indexedColumns = [...indexedScalars, ...unindexedReferences()];
+
+    // Automatic indexes are named after the SQL column, like foreign key
+    // constraints; that of a junction's second key after both of its keys.
     if (indexedColumns.length) {
       applyIndexes(
         snapshot,

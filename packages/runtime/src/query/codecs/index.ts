@@ -1,4 +1,4 @@
-import { dataError } from "./deferred";
+import { dataError, valueError } from "./deferred";
 import { keyAlias } from "../compile/state";
 import { canonicalType, isBuiltInType } from "./type-names";
 
@@ -666,12 +666,168 @@ const arrayLiteral = (text: string, delimiter = ","): (string | null)[] => {
 const TIMESTAMP_TEXT =
   /^(\d{4,})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?(?:(Z)|([+-])(\d\d)(?::?(\d\d))?(?::?(\d\d))?)?( BC)?$/;
 
+/** The two digits at `at` as a number, or -1 when either is no digit. */
+const twoDigits = (text: string, at: number): number => {
+  const tens = text.charCodeAt(at) - 48;
+  const ones = text.charCodeAt(at + 1) - 48;
+
+  return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9
+    ? tens * 10 + ones
+    : -1;
+};
+
+/**
+ * The texts PostgreSQL prints for nearly every timestamp, read by character
+ * code: a four-digit year from 0100, seconds, any fraction, and no zone, `Z`
+ * or an offset of hours and optionally minutes
+ * (`2026-12-21 22:22:40.47591+00`, `2026-12-21T22:22:40.47591+00:00`).
+ * Undefined means "not this form", never "invalid": the pattern decides
+ * everything else (no seconds, BC, longer years, offsets with seconds, and
+ * years below 100, which `Date.UTC` would read as 19xx).
+ */
+const commonTimestamp = (text: string): Date | undefined => {
+  const length = text.length;
+
+  if (
+    length < 19 ||
+    text.charCodeAt(4) !== 45 ||
+    text.charCodeAt(7) !== 45 ||
+    text.charCodeAt(13) !== 58 ||
+    text.charCodeAt(16) !== 58
+  ) {
+    return undefined;
+  }
+
+  const separator = text.charCodeAt(10);
+
+  // "T" or a space.
+  if (separator !== 84 && separator !== 32) {
+    return undefined;
+  }
+
+  const century = twoDigits(text, 0);
+
+  // Years 0000 to 0099 (most are BC dates) go to the pattern.
+  if (century <= 0) {
+    return undefined;
+  }
+
+  const year = twoDigits(text, 2);
+  const month = twoDigits(text, 5);
+  const day = twoDigits(text, 8);
+  const hours = twoDigits(text, 11);
+  const minutes = twoDigits(text, 14);
+  const seconds = twoDigits(text, 17);
+
+  if ((year | month | day | hours | minutes | seconds) < 0) {
+    return undefined;
+  }
+
+  let position = 19;
+  let milliseconds = 0;
+
+  // "." and the fraction: Date keeps its first three digits.
+  if (position < length && text.charCodeAt(position) === 46) {
+    let digits = 0;
+
+    for (position += 1; position < length; position += 1) {
+      const digit = text.charCodeAt(position) - 48;
+
+      if (digit < 0 || digit > 9) {
+        break;
+      }
+
+      if (digits < 3) {
+        milliseconds = milliseconds * 10 + digit;
+      }
+
+      digits += 1;
+    }
+
+    if (digits === 0) {
+      return undefined;
+    }
+
+    if (digits === 1) {
+      milliseconds *= 100;
+    } else if (digits === 2) {
+      milliseconds *= 10;
+    }
+  }
+
+  const time = Date.UTC(
+    century * 100 + year,
+    month - 1,
+    day,
+    hours,
+    minutes,
+    seconds,
+    milliseconds,
+  );
+
+  if (position === length) {
+    return new Date(time);
+  }
+
+  const sign = text.charCodeAt(position);
+
+  // "Z".
+  if (sign === 90) {
+    return position + 1 === length ? new Date(time) : undefined;
+  }
+
+  // "+" or "-".
+  if (sign !== 43 && sign !== 45) {
+    return undefined;
+  }
+
+  const offsetHours = twoDigits(text, position + 1);
+
+  if (offsetHours < 0) {
+    return undefined;
+  }
+
+  position += 3;
+
+  let offsetMinutes = 0;
+
+  if (position < length) {
+    // ":" between hours and minutes is optional.
+    if (text.charCodeAt(position) === 58) {
+      position += 1;
+    }
+
+    offsetMinutes = twoDigits(text, position);
+
+    if (offsetMinutes < 0) {
+      return undefined;
+    }
+
+    position += 2;
+  }
+
+  if (position !== length) {
+    return undefined;
+  }
+
+  const offset = (offsetHours * 3600 + offsetMinutes * 60) * 1000;
+
+  return new Date(sign === 45 ? time + offset : time - offset);
+};
+
 /**
  * The instant a PostgreSQL timestamp text names; text without an offset is
  * UTC. Undefined for anything else, such as `infinity`. Date's own parser
  * knows neither BC years nor offsets with seconds.
  */
-export const timestampFromText = (text: string): Date | undefined => {
+export const timestampFromText = (text: string): Date | undefined =>
+  commonTimestamp(text) ?? timestampFromPattern(text);
+
+/**
+ * `timestampFromText` by the pattern alone: every form, at about four times
+ * the cost of the common one. Exported for the test that compares the two.
+ */
+export const timestampFromPattern = (text: string): Date | undefined => {
   const parts = TIMESTAMP_TEXT.exec(text);
 
   if (!parts) {
@@ -945,7 +1101,7 @@ export const encodeValue = (value: unknown, codec?: RuntimeCodec): unknown => {
   try {
     return codec.encode(value as never);
   } catch (error) {
-    dataError(error);
+    dataError(valueError(error));
 
     return null;
   }

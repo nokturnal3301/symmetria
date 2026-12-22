@@ -140,9 +140,9 @@ describe.skipIf(!url)("moving from Prisma", () => {
       expect(pulled.source).toContain(
         "user: one(user).unique.cascade.onUpdate.cascade,",
       );
-      expect(pulled.source).toContain(
-        "author: one(user).noIndex.onUpdate.cascade,",
-      );
+      // No `.noIndex`: "posts_authorId_published_idx" leads with the column,
+      // so the schema gives the reference no index of its own either.
+      expect(pulled.source).toContain("author: one(user).onUpdate.cascade,");
       expect(pulled.source).toContain("profile: one,");
       expect(pulled.source).toContain(
         "categoryToPost: ({ category, posts }) =>",

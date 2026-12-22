@@ -81,6 +81,16 @@ const ollamaUrl = (value: string | undefined): string => {
   return `http://${name.includes(":") ? `[${name}]` : name}:${port || DEFAULT_PORT}${path}`;
 };
 
+/**
+ * An embedding model served by a local Ollama, for a table's `.search()`:
+ * no key, and nothing leaves the machine. A model whose length is not
+ * known here needs `{ size }`.
+ *
+ * @example
+ * import { ollama } from "symmetria/ollama";
+ * const model = ollama("bge-m3");
+ * table({ id: int.auto, body: text }).search(({ body }) => ({ about: { meaning: model(body) } }));
+ */
 export const ollama = (model: string, options: OllamaOptions = {}) => {
   const size = options.size ?? SIZES[model.split(":")[0]!];
 

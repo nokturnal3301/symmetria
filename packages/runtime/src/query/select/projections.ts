@@ -17,6 +17,8 @@ import {
   maximum,
   coalesce,
   dateTrunc,
+  now,
+  today,
   sql,
   rowNumber,
   rank,
@@ -52,6 +54,8 @@ export const shapeExpressions = Object.freeze({
   maximum,
   coalesce,
   dateTrunc,
+  now,
+  today,
   sql,
   rowNumber,
   rank,
@@ -69,6 +73,8 @@ export const returningTools = Object.freeze({
   when,
   coalesce,
   dateTrunc,
+  now,
+  today,
   sql,
 });
 export type ReturningTools = typeof returningTools;
@@ -100,6 +106,22 @@ export const returningSelector = (
   if (names.length) {
     throw new Error(
       "symmetria: returning() takes column names, or one callback or shape",
+    );
+  }
+
+  // `returning({ id: true })` (Prisma's select) and `returning(["id"])`.
+  if (typeof selector !== "function") {
+    const columns = Array.isArray(selector)
+      ? selector
+      : selector && typeof selector === "object"
+        ? Object.keys(selector)
+        : [];
+    const listed = columns.every((name) => typeof name === "string")
+      ? columns.map((name) => JSON.stringify(name)).join(", ")
+      : "";
+
+    throw new Error(
+      `symmetria: returning() takes column names as arguments, or one callback: write returning(${listed || '"id", "title"'}), returning() for the whole row, or returning(({ id }) => ({ id })) for expressions; ${Array.isArray(selector) ? "a list" : selector === null ? "null" : `a ${typeof selector === "object" ? "plain object" : typeof selector}`} is not one of them`,
     );
   }
 

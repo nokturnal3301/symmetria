@@ -32,6 +32,7 @@ and reload the page. To use another port, start with
 | [First query](https://nokturnal3301.github.io/symmetria/first-query.html) | [Tutorial](content/first-query.md) and the first [playground sample](src/playground/samples.ts). The build compiles the SQL and parameters.                                                |
 | Guides                                                                    | [Core concepts](../docs/guide.md), [examples](../examples/README.md), [advanced recipes](../docs/advanced.md), [performance](../docs/performance.md) and [switching](../docs/switching.md) |
 | API catalog and chapters                                                  | [Shared reference](../docs/reference.md). [Chapter definitions](src/content.ts) assign headings to pages.                                                                                  |
+| Benchmark results                                                         | [Published report](../benchmarks/report/README.md), written by the benchmark publisher. The build supplies its opening sentence.                                                           |
 | Integrations                                                              | [Framework starters](../starters/README.md) and [VS Code](../vscode/README.md)                                                                                                             |
 
 Link between source files with relative Markdown paths. The build rewrites links
@@ -40,6 +41,70 @@ source-code links to GitHub. Preserve heading text when moving a section:
 `reference.html#…` bookmarks rely on the generated heading IDs. Assign new
 top-level reference sections in `src/content.ts` before building. Add search
 aliases for methods in [`keywords.ts`](src/client/keywords.ts).
+
+The benchmark results start with a sentence that only the site has. Edit it
+under `leads` in [`scripts/guides.ts`](scripts/guides.ts).
+
+## Search engines
+
+Every page gets a title, a description, a canonical address, link preview tags
+and structured data from [`src/seo.ts`](src/seo.ts). A new page needs a title
+there, or the build stops. The description is the page's opening sentences
+unless that file sets one. Two pages can't share a title or a description.
+
+The build also writes:
+
+- `sitemap.xml` with every page and the date of the last commit to its source. A
+  checkout without history dates everything with its only commit, so CI fetches
+  the full history.
+- `robots.txt`, which points to the sitemap. Crawlers only read this file at the
+  root of a host. Under `github.io/symmetria/` nobody requests it; submit the
+  sitemap in Search Console instead. It takes effect on a domain of its own.
+- `404.html`, which GitHub Pages serves for any missing address.
+
+The site's address lives in [`src/site.ts`](src/site.ts). To build for a custom
+domain, run `SITE_URL=https://example.dev/ bun run --cwd site build`, or set the
+repository variable `SITE_URL`. Links in the Markdown sources that use the old
+address keep working. To verify the site in Search Console with the "HTML tag"
+method, set the repository variable `GOOGLE_SITE_VERIFICATION` to the token. The
+home page then carries the tag.
+
+The link preview image and the icons in `public/` are rendered from `art/` with
+`rsvg-convert` (`brew install librsvg`). Geist must be installed for the card's
+text:
+
+```sh
+rsvg-convert -w 1200 -h 630 site/art/social-card.svg -o site/public/social-card.png
+rsvg-convert -w 512 -h 512 site/art/icon.svg -o site/public/icon-512.png
+rsvg-convert -w 192 -h 192 site/art/icon.svg -o site/public/icon-192.png
+rsvg-convert -w 48 -h 48 site/art/icon.svg -o site/public/favicon-48.png
+rsvg-convert -w 180 -h 180 --background-color "#0b0d18" site/art/icon.svg -o site/public/apple-touch-icon.png
+```
+
+## AI agents
+
+The site follows the [llms.txt](https://llmstxt.org) convention. Next to every
+`page.html` the build writes `page.md`: the same source as plain Markdown, with
+absolute links, interactive examples written out as SQL and the code blocks
+untouched. [`scripts/markdown.ts`](scripts/markdown.ts) does the conversion and
+stops the build when a source contains layout HTML it doesn't know how to write
+as Markdown.
+
+[`scripts/llms.ts`](scripts/llms.ts) then writes three files:
+
+| File             | Contents                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------ |
+| `llms.txt`       | A summary, the conventions for writing Symmetria code and a link to every Markdown page.   |
+| `llms-small.txt` | Setup, the core concepts and the everyday parts of the reference. The build caps its size. |
+| `llms-full.txt`  | The whole documentation in reading order, with a table of contents.                        |
+
+The sections of `llms-small.txt` are listed under `essentials` in that script.
+The build stops if one of them no longer exists, if the file outgrows its limit
+or if `llms.txt` links to a page that wasn't built.
+
+When `docs/agents.md` exists, the build publishes it as `agents.md`, links it
+first in `llms.txt` and puts it at the top of the other two files. To try a
+draft from another location, set `AGENT_GUIDE` to its path for one build.
 
 ## Check the preview
 
@@ -103,7 +168,8 @@ static SVG.
 
 ## Source layout
 
-- `scripts/` builds the static site and serves the local preview.
+- `scripts/` builds the static site, checks it and serves the local preview.
+- `art/` holds the sources of the link preview image and the icons.
 - `src/content.ts` lists the guides and their Markdown sources. `src/layout.ts`
   assembles pages from `src/components/`.
 - `src/client/` handles navigation, search, reading controls and themes.
@@ -120,8 +186,15 @@ Run the same site checks as CI from the repository root:
 ```sh
 bunx tsc -p site
 bun run --cwd site build
+bun run --cwd site check
 bun run --cwd vscode build
 ```
+
+`check` reads `site/dist/` without using the network. It follows every local
+link and anchor in the pages, the Markdown files and the llms files, confirms
+that links to this repository point at real files, and checks that each page has
+one main heading, a title, a description and valid structured data, is linked
+from the home page and is listed in the sitemap.
 
 The [Check workflow](../.github/workflows/check.yml) deploys `site/dist/` to
 GitHub Pages after the checks job succeeds on `main`. A push or a manual run of

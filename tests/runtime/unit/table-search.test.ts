@@ -25,6 +25,9 @@ import {
 } from "../../../packages/runtime/src/entries/search";
 import { ollama } from "../../../packages/runtime/src/entries/ollama";
 import { voyage, voyage4 } from "../../../packages/runtime/src/entries/voyage";
+import type { TransactionDriver } from "../../../packages/runtime/src/entries/driver";
+import { callSites } from "../../../packages/runtime/src/call-site";
+import { queryError } from "../../../packages/runtime/src/driver/errors";
 
 /** A model that answers with the length of each text, and records what it was asked. */
 const counting = () => {
@@ -319,7 +322,7 @@ test("whole-row reads and writes leave the embedding out", async () => {
     .insert({ noteId: 1, owner: "u", title: "t", content: "c", about: [1, 2] })
     .returning();
   expect(last().sql).toStartWith(
-    'INSERT INTO "chunks" AS "chunks"\n("note_id", "owner", "title", "content", "about")',
+    'INSERT INTO "chunks"\n("note_id", "owner", "title", "content", "about")',
   );
   expect(last().sql.split("RETURNING")[1]).not.toContain('"about"');
   // By name it is a column like any other.
@@ -482,7 +485,7 @@ test("a model that fails rejects the insert before anything is sent", async () =
         content: "c",
       })
       .execute(),
-  ).rejects.toThrow("custom returned 1 numbers for a text; 2 expected");
+  ).rejects.toThrow("custom returned 1 number for a text; 2 expected");
 });
 
 test("rows the write refuses never reach the model", async () => {
@@ -527,7 +530,7 @@ test("an UPDATE of the text clears the embedding that described it", async () =>
 
   await database.chunks.update({ content: "new" }, { where: { id: 1 } });
   expect(last().sql).toBe(
-    'UPDATE "chunks" AS "chunks" SET "content" = $1, "about" = $2::text::vector\nWHERE "chunks"."id" = $3',
+    'UPDATE "chunks" SET "content" = $1, "about" = $2::text::vector\nWHERE "chunks"."id" = $3',
   );
   expect(last().parameters).toEqual(["new", null, 1]);
   await database.chunks.byId(1).update({ title: "T" });
@@ -554,50 +557,50 @@ test("search() ranks by words and meaning in one statement", async () => {
   expect(sql).toBe(
     [
       'WITH "search_about_meaning_probe" AS (SELECT "chunks"."id" AS "id"',
-      'FROM "chunks" AS "chunks"',
+      'FROM "chunks"',
       'WHERE "chunks"."owner" = $1 AND "chunks"."about" IS NOT NULL',
       "LIMIT 10001),",
       '"search_about_meaning_exact" AS (SELECT "neighbors"."id" AS "id", ROW_NUMBER() OVER (ORDER BY "neighbors"."rank" ASC, "neighbors"."id" ASC) AS "position"',
       'FROM (SELECT "chunks"."id" AS "id", (("chunks"."about" <=> (SELECT $2::text::vector)) + 0) AS "rank"',
-      'FROM "chunks" AS "chunks"',
+      'FROM "chunks"',
       'WHERE (SELECT COUNT(*) AS "matches"',
-      'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") <= $3 AND "chunks"."owner" = $4 AND "chunks"."about" IS NOT NULL',
+      'FROM "search_about_meaning_probe") <= $3 AND "chunks"."owner" = $4 AND "chunks"."about" IS NOT NULL',
       'ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector)) + 0) ASC, "chunks"."id" ASC',
       'LIMIT 40) AS "neighbors"',
       `WHERE ("neighbors"."rank" < 'NaN'::float8) = (TRUE)),`,
       '"search_about_meaning" AS (SELECT "neighbors"."id" AS "id", ROW_NUMBER() OVER (ORDER BY ("neighbors"."rank" + 0) ASC, "neighbors"."id" ASC) AS "position"',
       'FROM (SELECT "id", "rank"',
       'FROM (WITH "__symmetria_prefix" AS MATERIALIZED (SELECT "chunks"."id" AS "id", ("chunks"."about" <=> (SELECT $5::text::vector)) AS "rank"',
-      'FROM "chunks" AS "chunks"',
+      'FROM "chunks"',
       `WHERE (SELECT CASE WHEN current_setting('hnsw.iterative_scan', true) IS NULL THEN '' ELSE set_config('hnsw.iterative_scan', 'strict_order', true) END || CASE WHEN current_setting('hnsw.max_scan_tuples', true) IS NULL THEN '' ELSE set_config('hnsw.max_scan_tuples', '2147483647', true) END || CASE WHEN current_setting('hnsw.scan_mem_multiplier', true) IS NULL THEN '' ELSE set_config('hnsw.scan_mem_multiplier', '1000', true) END) IS NOT NULL AND (SELECT COUNT(*) AS "matches"`,
-      'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") > $6 AND "chunks"."owner" = $7 AND "chunks"."about" IS NOT NULL',
+      'FROM "search_about_meaning_probe") > $6 AND "chunks"."owner" = $7 AND "chunks"."about" IS NOT NULL',
       'ORDER BY ("chunks"."about" <=> (SELECT $5::text::vector)) ASC',
       "LIMIT 40)",
       `SELECT * FROM "__symmetria_prefix" WHERE (SELECT count(*) FROM "__symmetria_prefix" WHERE "rank" < 'NaN'::float8) = 40`,
       'UNION ALL (SELECT "chunks"."id" AS "id", ("chunks"."about" <=> (SELECT $5::text::vector)) AS "rank"',
-      'FROM "chunks" AS "chunks"',
+      'FROM "chunks"',
       'WHERE (SELECT COUNT(*) AS "matches"',
-      'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") > $6 AND "chunks"."owner" = $7 AND "chunks"."about" IS NOT NULL',
+      'FROM "search_about_meaning_probe") > $6 AND "chunks"."owner" = $7 AND "chunks"."about" IS NOT NULL',
       'ORDER BY ("chunks"."about" <=> (SELECT $5::text::vector)) + 0 ASC',
       `LIMIT CASE WHEN (SELECT count(*) FROM "__symmetria_prefix" WHERE "rank" < 'NaN'::float8) = 40 THEN 0 ELSE 40 END`,
       ')) AS "__symmetria_nearest"',
       'ORDER BY "rank" + 0 ASC) AS "neighbors"',
       `WHERE (("neighbors"."rank" + 0) < 'NaN'::float8) = (TRUE)),`,
       '"search_fused" AS (SELECT coalesce("search_about_meaning_exact"."id", "search_about_meaning"."id") AS "id", (coalesce(1.0 / (60 + "search_about_meaning_exact"."position"), 0)) + (coalesce(1.0 / (60 + "search_about_meaning"."position"), 0)) AS "score"',
-      'FROM "search_about_meaning_exact" AS "search_about_meaning_exact"',
-      'FULL JOIN "search_about_meaning" AS "search_about_meaning" ON ("search_about_meaning_exact"."id" = "search_about_meaning"."id")),',
+      'FROM "search_about_meaning_exact"',
+      'FULL JOIN "search_about_meaning" ON ("search_about_meaning_exact"."id" = "search_about_meaning"."id")),',
       `"search_about_words" AS (SELECT "chunks"."id" AS "id", ROW_NUMBER() OVER (ORDER BY ts_rank("chunks"."about_words", (SELECT to_tsquery('simple', $8))) DESC, "chunks"."id" ASC) AS "position", ts_rank("chunks"."about_words", (SELECT to_tsquery('simple', $8))) AS "rank"`,
-      'FROM "chunks" AS "chunks"',
+      'FROM "chunks"',
       `WHERE "chunks"."owner" = $9 AND "chunks"."about_words" @@ to_tsquery('simple', $10)`,
       `ORDER BY ts_rank("chunks"."about_words", (SELECT to_tsquery('simple', $8))) DESC, "chunks"."id" ASC`,
       "LIMIT 40),",
       '"search_fused_2" AS (SELECT coalesce("search_fused"."id", "search_about_words"."id") AS "id", coalesce("search_fused"."score", 0) + (coalesce(1.0 / (60 + "search_about_words"."position"), 0)) AS "score"',
-      'FROM "search_fused" AS "search_fused"',
-      'FULL JOIN "search_about_words" AS "search_about_words" ON ("search_fused"."id" = "search_about_words"."id"))',
-      'SELECT "chunks"."title" AS "title", "__symmetria_path_0"."title" AS "note"',
-      'FROM "search_fused_2" AS "search_fused_2"',
-      'INNER JOIN "chunks" AS "chunks" ON ("chunks"."id" = "search_fused_2"."id")',
-      'INNER JOIN "notes" AS "__symmetria_path_0" ON "chunks"."note_id" = "__symmetria_path_0"."id"',
+      'FROM "search_fused"',
+      'FULL JOIN "search_about_words" ON ("search_fused"."id" = "search_about_words"."id"))',
+      'SELECT "chunks"."title" AS "title", "note"."title" AS "note"',
+      'FROM "search_fused_2"',
+      'INNER JOIN "chunks" ON ("chunks"."id" = "search_fused_2"."id")',
+      'INNER JOIN "notes" AS "note" ON "chunks"."note_id" = "note"."id"',
       'ORDER BY "search_fused_2"."score" DESC, "search_fused_2"."id" ASC',
       "LIMIT 3",
     ].join("\n"),
@@ -722,13 +725,13 @@ test("a table named like one of a search's CTEs keeps its name", async () => {
     "search_about_words_",
     "search_fused_2",
   ]);
-  expect(sql).toContain('FROM "search_fused_2" AS "search_fused_2"\n');
+  expect(sql).toContain('FROM "search_fused_2"\n');
   expect(await run).toEqual([{ id: 1 }]);
   expect(calls).toHaveLength(1);
 
   // The application's own table is still read by its name.
   await database.search_fused({ where: { id: 1 } });
-  expect(calls[1]!.sql).toContain('FROM "search_fused" AS "search_fused"');
+  expect(calls[1]!.sql).toContain('FROM "search_fused"');
 });
 
 test("a filtered search by meaning ranks few rows exactly and many through the index", async () => {
@@ -739,18 +742,16 @@ test("a filtered search by meaning ranks few rows exactly and many through the i
 
   // The filters are counted once, up to the limit of an exact ranking.
   expect(filtered.sql).toContain(
-    'WITH "search_about_meaning_probe" AS (SELECT "chunks"."id" AS "id"\nFROM "chunks" AS "chunks"\nWHERE "chunks"."owner" = $1 AND "chunks"."about" IS NOT NULL\nLIMIT 10001)',
+    'WITH "search_about_meaning_probe" AS (SELECT "chunks"."id" AS "id"\nFROM "chunks"\nWHERE "chunks"."owner" = $1 AND "chunks"."about" IS NOT NULL\nLIMIT 10001)',
   );
   // `+ 0` is an ordering the vector index cannot produce.
   expect(filtered.sql).toContain(
     'ORDER BY (("chunks"."about" <=> (SELECT $2::text::vector)) + 0) ASC, "chunks"."id" ASC',
   );
   expect(filtered.sql).toContain(
-    'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") <= $3 AND',
+    'FROM "search_about_meaning_probe") <= $3 AND',
   );
-  expect(filtered.sql).toContain(
-    'FROM "search_about_meaning_probe" AS "search_about_meaning_probe") > $6 AND',
-  );
+  expect(filtered.sql).toContain('FROM "search_about_meaning_probe") > $6 AND');
   expect(filtered.parameters).toEqual([
     "u",
     "[1,0]",
@@ -938,7 +939,7 @@ test("reindex() embeds the rows that have no embedding, a batch at a time", asyn
 
   expect(updates).toHaveLength(2);
   expect(updates[0]!.sql).toBe(
-    `UPDATE "chunks" AS "chunks" SET "about" = (($1::text::jsonb) ->> ("chunks"."id")::text)::vector(2)\nWHERE ("chunks"."id" IN ($2, $3) AND "chunks"."about" IS NULL AND (to_jsonb(ARRAY[concat("chunks"."title"), concat("chunks"."content")]) = (($4::text::jsonb) -> ("chunks"."id")::text)) = (TRUE))`,
+    `UPDATE "chunks" SET "about" = (($1::text::jsonb) ->> ("chunks"."id")::text)::vector(2)\nWHERE ("chunks"."id" IN ($2, $3) AND "chunks"."about" IS NULL AND (to_jsonb(ARRAY[concat("chunks"."title"), concat("chunks"."content")]) = (($4::text::jsonb) -> ("chunks"."id")::text)) = (TRUE))`,
   );
   expect(updates[0]!.parameters).toEqual([
     JSON.stringify({ 1: "[6,1]", 2: "[1,1]" }),
@@ -1520,4 +1521,61 @@ test("a stored document reads a jsonb column as JSON and keeps a custom type as 
   ).toBe(
     `setweight(to_tsvector('simple', coalesce("meta", '{}')), 'A') || setweight(to_tsvector('simple', coalesce(("floor")::text, '')), 'B') || setweight(to_tsvector('simple', coalesce("mail", '')), 'C')`,
   );
+});
+
+test("a search that fails leads back to the code that asked for it", async () => {
+  // A database error is made in a callback of the event loop, and the
+  // search's statement is sent when it is awaited or once the model answers.
+  const refuse = () =>
+    new Promise<never>((_, reject) => {
+      setTimeout(() => {
+        reject(
+          queryError(
+            Object.assign(new Error("division by zero"), { code: "22012" }),
+          ),
+        );
+      }, 0);
+    });
+  const connection: TransactionDriver = {
+    execute: refuse,
+    transaction: async (callback) => callback(connection),
+  };
+  const database = schema(tables(), {
+    driver: {
+      execute: refuse,
+      transaction: async (callback) => callback(connection),
+      close: async () => {},
+    },
+  });
+  const before = callSites();
+
+  try {
+    callSites(true);
+
+    for (const run of [
+      async function applicationCode() {
+        return await database.chunks.search({ about: "hello" });
+      },
+      async function applicationCode() {
+        return await database.chunks.search({ about: "hello" }).execute();
+      },
+      async function outside() {
+        return await database.$transaction(
+          async function applicationCode(transaction) {
+            return await transaction.chunks.search({ about: "hello" });
+          },
+        );
+      },
+    ]) {
+      const error = await run().then(
+        () => undefined,
+        (failure: Error) => failure,
+      );
+
+      expect(error?.stack!.split("\n")[0]).toBe("QueryError: division by zero");
+      expect(error!.stack).toContain("applicationCode");
+    }
+  } finally {
+    callSites(before);
+  }
 });

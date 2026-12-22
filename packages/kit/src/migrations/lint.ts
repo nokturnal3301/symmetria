@@ -19,7 +19,11 @@ import {
   embeddingChange,
   halfPrecision,
   typeConversion,
+  widens,
+  widensByRewrite,
 } from "./conversions";
+import { columnTypeSQL } from "./ddl";
+import { servedBy, servingText } from "./index-cover";
 import {
   commentText,
   type MigrationColumn,
@@ -139,6 +143,23 @@ export const lintMigration = (
         plan.up.includes(
           `ALTER TABLE ${quoteIdentifier(table)} VALIDATE CONSTRAINT ${statement.slice(prefix.length, -suffix.length)}`,
         ),
+    );
+  };
+
+  /**
+   * Whether the plan changes the column's type without USING, as one action
+   * of the table's statement: for a change that only makes room (see widens
+   * in ./conversions) that is the widening, which keeps the column's default,
+   * indexes and keys. With a USING conversion given for it, it is not.
+   */
+  const widenedInPlan = (table: string, column: MigrationColumn): boolean => {
+    const prefix = `ALTER TABLE ${quoteIdentifier(table)} `;
+    const action = `ALTER COLUMN ${quoteIdentifier(column.name)} TYPE ${columnTypeSQL(column)}`;
+
+    return plan.up.some(
+      (statement) =>
+        statement.startsWith(`${prefix}ALTER COLUMN `) &&
+        `, ${statement.slice(prefix.length)}, `.includes(`, ${action}, `),
     );
   };
 
@@ -356,13 +377,21 @@ export const lintMigration = (
     }
 
     for (const definition of indexes.removed) {
+      // What still serves its lookups (the index a reference no longer gets
+      // by itself, a junction's index on one key): nothing gets slower.
+      const serving = servedBy(scope.renamed(definition), after);
+
       report(
         "caution",
         after.name,
         definition.unique
           ? `Unique index "${definition.sqlName}" is dropped; the database stops refusing duplicates.`
-          : `Index "${definition.sqlName}" is dropped; queries that used it can get slower.`,
-        "Dropping the index loses no data; make sure nothing relies on it.",
+          : serving
+            ? `Index "${definition.sqlName}" is dropped; lookups that used it use ${servingText(serving)}, which starts with the same ${definition.keys.length === 1 ? "column" : "columns"}.`
+            : `Index "${definition.sqlName}" is dropped; queries that used it can get slower.`,
+        serving && !definition.unique
+          ? "Dropping the index loses no data; to keep it, declare it: .indexes() on the table, or the indexes option of schema()."
+          : "Dropping the index loses no data; make sure nothing relies on it.",
       );
     }
 
@@ -423,7 +452,7 @@ export const lintMigration = (
           "blocking",
           after.name,
           `Column "${column.name}" is added as NOT NULL without a default; the statement fails when the table has rows.`,
-          "Add a default, or add the column as nullable, backfill it and set NOT NULL in a later migration.",
+          "Add a default, or write the backfill into the generated up.sql where it is marked (an UPDATE of every row, right before SET NOT NULL, with a value that cannot be NULL), which lint then rates a caution; on a large table add the column as nullable and set NOT NULL in a later migration.",
           column.name,
         );
       }
@@ -525,7 +554,7 @@ export const lintMigration = (
           ? `Deduplicate the data first, then add the index.${concurrent ? ` ${concurrentAdvice}` : ""}`
           : concurrent
             ? concurrentAdvice
-            : "For large tables create it separately with $createIndexes({ concurrently: true }).",
+            : "On a large table generate with --online, which builds it with CREATE INDEX CONCURRENTLY while reads and writes go on, or create it separately with $createIndexes({ concurrently: true }).",
       );
     }
 
@@ -633,6 +662,24 @@ export const lintMigration = (
         table.name,
         `Column "${after.name}" changes from ${before.sqlType} to ${after.sqlType}: every stored number is rounded to half precision, about 3 significant digits, and a number beyond ±65504 makes the migration fail.`,
         "Distances barely change at half precision, and embedding models stay far inside the range; PostgreSQL rewrites the table and builds its vector indexes again, so run it in a quiet hour.",
+        after.name,
+      );
+    } else if (
+      retyped &&
+      widens(before, after) &&
+      widenedInPlan(table.name, after)
+    ) {
+      const rewrite = widensByRewrite(before, after);
+
+      report(
+        "caution",
+        table.name,
+        rewrite
+          ? `Column "${after.name}" widens from ${before.sqlType} to ${after.sqlType}: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.`
+          : `Column "${after.name}" widens from ${before.sqlType} to ${after.sqlType}: every value fits, and PostgreSQL changes the declaration in place, without rewriting the table.`,
+        rewrite
+          ? "On a large table run the migration in a quiet hour, or add a new column, backfill it in batches and swap it in a later migration."
+          : "The statement takes a brief lock on the table; nothing has to be prepared.",
         after.name,
       );
     } else if (retyped) {
@@ -753,6 +800,23 @@ export const lintMigration = (
       left.table.localeCompare(right.table),
   );
 };
+
+/**
+ * The findings of statements their author marked reviewed
+ * (`-- symmetria: reviewed: <reason>`), as lint lists them after the others:
+ * what was found and the reason given. Empty when there are none.
+ */
+export const formatReviewedFindings = (
+  findings: readonly (LintFinding & { readonly reviewed?: string })[],
+): string =>
+  findings.length
+    ? `\n\nReviewed in the SQL (${findings.length}), not counted:\n${findings
+        .map(
+          (finding) =>
+            `${"REVIEWED".padEnd(11)} ${commentText(`${finding.table}: ${finding.message}`)}\n            ${commentText(`${finding.level}; reviewed: ${finding.reviewed ?? ""}`)}`,
+        )
+        .join("\n")}`
+    : "";
 
 /** The review generate and lint print: names and labels in it stay on their line. */
 export const formatLintFindings = (findings: readonly LintFinding[]): string =>

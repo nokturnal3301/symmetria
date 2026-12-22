@@ -3,6 +3,7 @@
  * references, indexes, checks and the warnings for what cannot be declared.
  */
 import type { Casing } from "symmetria";
+import type { UnmanagedObject } from "../migrations/unmanaged";
 
 export type PullWarningCode =
   /**
@@ -39,7 +40,8 @@ export type PullWarningCode =
   | "row-security"
   | "function"
   | "sequence"
-  | "other-schema";
+  | "other-schema"
+  | "comment";
 
 export type PullWarning = {
   readonly code: PullWarningCode;
@@ -50,6 +52,12 @@ export type PullWarning = {
   readonly message: string;
   /** SQL that makes the database match what the generated schema declares. */
   readonly fix?: string;
+  /**
+   * The entry `pull` lists for the object, when the schema cannot declare it
+   * and no SQL makes the two match: with it in the config's `unmanaged`,
+   * drift and adopt leave the object as the database has it.
+   */
+  readonly unmanaged?: UnmanagedObject;
 };
 
 export type ColumnType =
@@ -226,4 +234,9 @@ export type PulledSchema = {
   extensions: string[];
   skippedTables: { sqlName: string; reason: string }[];
   warnings: PullWarning[];
+  /**
+   * What the database keeps that the schema cannot declare and drift would
+   * report: the module exports the list for the config's `unmanaged`.
+   */
+  unmanaged: UnmanagedObject[];
 };

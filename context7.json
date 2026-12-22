@@ -1,0 +1,25 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Symmetria",
+  "description": "Type-safe, SQL-first PostgreSQL query builder for TypeScript: schema, relations, nested reads in one statement, and SQL migrations with the Symmetria Kit CLI.",
+  "folders": ["docs", "examples", "packages/runtime", "packages/kit"],
+  "excludeFolders": [
+    "tests",
+    "benchmarks",
+    ".build",
+    "site",
+    "node_modules",
+    "**/dist",
+    "**/src",
+    "docs/assets"
+  ],
+  "excludeFiles": ["CHANGELOG.md", "publishing.md"],
+  "rules": [
+    "Symmetria is not Prisma, Drizzle or Kysely. A read is the table called with the shape you want back, then options: `db.posts(({ title, author }) => ({ title, author }), { where: { id: 1 }, limit: 1 })`. When a call throws, read the error message before guessing again: it names the form to write.",
+    "Filter with methods on columns inside a callback: `where: ({ views }) => views.above(10)`. The methods are `is`, `isNot`, `above`, `below`, `atLeast`, `atMost`, `between`, `in` and `notIn`, and for text `startsWith`, `endsWith` and `includes` instead of hand-built `like` patterns. A boolean column is a condition by itself.",
+    "Join conditions with a list (AND) or with `and()` and `or()`. `||` between two conditions silently sends only the first one, and `===` or `!` on a column build no filter. In the object form, `where: { state: \"draft\", editorId: null }`, a key whose value is `undefined` is skipped.",
+    "`author: one(users.posts)` in a table creates the `authorId` column, so never declare it as well. `author.name` reads one field through a JOIN, a relation returned by its name gives its rows, and `editor(({ id, name }) => ({ id, name }))` returns a nested object that can be `null`.",
+    "Writes are `db.posts.insert({ title: \"Hi\", authorId: 1 }).returning(\"id\")` (one object, a list for a bulk insert), `db.posts.byId(1).update({ title: \"Hi\" })` and `db.posts.delete({ where: { id: post.id } })`. Inside `db.$transaction(...)` send every statement through the callback's `tx`: `db` there runs outside the transaction. Sort what you limit: `limit` without `orderBy` returns any rows.",
+    "`bigint` columns return JavaScript `bigint`, `numeric`, `sum()` and `average()` return decimal strings and `count()` returns a number. Change the schema through migrations: `symmetria generate <name>`, then `symmetria migrate`."
+  ]
+}

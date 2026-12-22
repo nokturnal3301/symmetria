@@ -17,6 +17,12 @@ import {
 import { containsNode } from "../plan/traverse";
 import { sameExpression } from "../plan/equivalence";
 import {
+  namedColumns,
+  searchable,
+  spelled,
+  withoutUnreadJoins,
+} from "../plan/joined-rows";
+import {
   containsBinding,
   mergeBindings,
   numberedAlias,
@@ -24,11 +30,13 @@ import {
   type TableBinding,
 } from "../plan/types";
 import {
+  aliasOf,
   aliasSql,
   keyAlias,
   quoteIdentifier,
   type Bindings,
   type Compilation,
+  type PageCut,
 } from "./state";
 import { outputSql, orderingSql, projectionSql, valueSql } from "./values";
 import { predicateSql } from "./predicates";
@@ -49,25 +57,70 @@ export const tableSql = (
   }
 
   const source = binding.derived;
-  return `${source ? `(${selectSql(compilation, compilation.outputSources?.get(source) ?? source, ancestors)})` : quoteIdentifier(binding.cteReference?.name ?? binding.table.sqlName)} AS ${aliasSql(compilation, binding)}`;
+  const derived = (query: SelectPlan): string =>
+    selectSql(
+      compilation,
+      compilation.outputSources?.get(query) ?? query,
+      ancestors,
+    );
+  // A cursor page's branches: `(SELECT …) UNION ALL (SELECT …)`.
+  const rows =
+    source && binding.unionAll?.length
+      ? [source, ...binding.unionAll]
+          .map((query) => `(${derived(query)})`)
+          .join("\nUNION ALL\n")
+      : source && derived(source);
+
+  const alias = aliasOf(compilation, binding);
+
+  compilation.readable?.declare(alias, binding);
+
+  if (rows) {
+    return `(${rows}) AS ${quoteIdentifier(alias)}`;
+  }
+
+  const name = binding.cteReference?.name ?? binding.table.sqlName;
+
+  // A table read under its own name needs no alias: `FROM "tasks"`.
+  return name === alias && !compilation.reservedAliases
+    ? quoteIdentifier(name)
+    : `${quoteIdentifier(name)} AS ${quoteIdentifier(alias)}`;
 };
 
 export const selectSql = (
   compilation: Compilation,
-  query: SelectPlan,
+  plan: SelectPlan,
   outerBindings: Bindings,
   jsonValues = false,
   jsonOutput = false,
 ): string => {
   // A data error found while building this query or one it embeds.
-  if (query.failure) {
-    throw query.failure.error;
+  if (plan.failure) {
+    throw plan.failure.error;
   }
+
+  // A JOIN that nothing reads and that changes no row is not rendered. A
+  // shape keeps every JOIN, the form earlier versions sent, so page cursors
+  // they issued stay valid; and so does a statement with hand-written SQL,
+  // which may read a JOIN by any name.
+  const query =
+    compilation.shapeOnly || compilation.handwritten
+      ? plan
+      : withoutUnreadJoins(plan);
+  // The statement itself, whose rows nothing else filters or cuts.
+  const statement = plan === compilation.plan;
+
+  if (query !== plan && compilation.singleScan?.has(plan)) {
+    compilation.singleScan.add(query);
+  }
+
+  const names = compilation.readable;
 
   if (
     !query.joins.length &&
     !Object.keys(outerBindings).length &&
-    !compilation.aliasNames.has(query.root)
+    !compilation.aliasNames.has(query.root) &&
+    (names === undefined || query.root.readable === undefined)
   ) {
     return renderSelect(
       compilation,
@@ -75,6 +128,7 @@ export const selectSql = (
       outerBindings,
       jsonValues,
       jsonOutput,
+      statement,
     );
   }
 
@@ -97,11 +151,16 @@ export const selectSql = (
       }
 
       previousAliases.set(binding, compilation.aliasNames.get(binding));
-      let alias = binding.alias;
-      let ordinal = 2;
+      // A readable name is no other source's anywhere in the statement.
+      let alias = names?.name(binding);
 
-      while (occupied.has(alias)) {
-        alias = numberedAlias(binding.alias, ordinal++);
+      if (alias === undefined) {
+        let ordinal = 2;
+        alias = binding.alias;
+
+        while (occupied.has(alias) || names?.isGiven(alias)) {
+          alias = numberedAlias(binding.alias, ordinal++);
+        }
       }
 
       occupied.add(alias);
@@ -114,6 +173,7 @@ export const selectSql = (
       outerBindings,
       jsonValues,
       jsonOutput,
+      statement,
     );
   } finally {
     for (const [binding, alias] of previousAliases) {
@@ -250,10 +310,24 @@ const distanceIndexes = (query: SelectPlan) => {
   };
 };
 
-const carriedLists = new WeakMap<TableBinding["table"], Map<string, string>>();
+/** A table's columns as a page taken first hands them on under one alias. */
+type CarriedColumns = {
+  /** `alias."column" AS "column"` for each column, in the table's order. */
+  readonly items: readonly string[];
+  /** All of them: what earlier versions carried. */
+  readonly all: string;
+  /** Each column's name as hand-written SQL holds it (see `spelled`). */
+  readonly names: readonly string[];
+};
 
-/** Every column of the root under its own name, for a page taken before its nested rows. */
-const carriedColumns = (root: TableBinding, alias: string): string => {
+const NO_COLUMNS: readonly boolean[] = [];
+
+const carriedLists = new WeakMap<
+  TableBinding["table"],
+  Map<string, CarriedColumns>
+>();
+
+const carriedList = (root: TableBinding, alias: string): CarriedColumns => {
   let lists = carriedLists.get(root.table);
 
   if (!lists) {
@@ -263,12 +337,17 @@ const carriedColumns = (root: TableBinding, alias: string): string => {
   let list = lists.get(alias);
 
   if (list === undefined) {
-    list = root.table.columns
-      .map(
-        (column) =>
-          `${alias}.${quoteIdentifier(column.sqlName)} AS ${quoteIdentifier(column.sqlName)}`,
-      )
-      .join(", ");
+    const items = root.table.columns.map((column) => {
+      const name = quoteIdentifier(column.sqlName);
+
+      return `${alias}.${name} AS ${name}`;
+    });
+
+    list = {
+      items,
+      all: items.join(", "),
+      names: root.table.columns.map((column) => spelled(column.sqlName)),
+    };
 
     // A table is read under a handful of aliases; generated ones stay bounded.
     if (lists.size < 64) {
@@ -279,7 +358,70 @@ const carriedColumns = (root: TableBinding, alias: string): string => {
   return list;
 };
 
-const NO_SHARED_AGGREGATES: SharedAggregates = { inner: [], outer: [] };
+/**
+ * The columns of the root that a page taken first hands to the rest of the
+ * statement, each under its own name: the ones the rest reads, so the
+ * statement names no column it would not name without the cut (a role may
+ * hold SELECT on some columns only). The rest is the field list with its
+ * nested queries, the JOINs after the page and the outer ORDER BY, and the
+ * cut has recorded the columns of the root written while those were
+ * rendered: no second pass over the plan or the text.
+ *
+ * Hand-written SQL in the rest can read a column that no one wrote. The cut
+ * holds the sql`` templates rendered there (none in most statements), and
+ * `namedColumns` says what they may read: a column whose name one of them
+ * holds is carried too, and every column where one holds the root's own
+ * name or a name that cannot be searched for, as before.
+ */
+const carriedColumns = (
+  compilation: Compilation,
+  { binding: root, read, written }: PageCut,
+): string => {
+  const alias = aliasSql(compilation, root);
+  const { items, all, names } = carriedList(root, alias);
+  const { columns } = root.table;
+  const named = written
+    ? namedColumns(
+        searchable(written),
+        [root.alias, aliasOf(compilation, root)],
+        names,
+      )
+    : NO_COLUMNS;
+  let list = named ? "" : all;
+
+  if (named) {
+    for (let position = 0; position < columns.length; position++) {
+      if (read.includes(columns[position]!) || named[position]) {
+        list += list ? `, ${items[position]}` : items[position];
+      }
+    }
+  }
+
+  // A derived root can be read by a column it does not declare: the stored
+  // JSON that a validated object's decoder reads beside the object (`carry`
+  // in output.ts adds it to the derived table).
+  if (root.derived || root.cte) {
+    const added: string[] = [];
+
+    for (const column of read) {
+      if (!columns.includes(column) && !added.includes(column.sqlName)) {
+        const name = quoteIdentifier(column.sqlName);
+
+        added.push(column.sqlName);
+        list += `${list ? ", " : ""}${alias}.${name} AS ${name}`;
+      }
+    }
+  }
+
+  // The rest may read no column at all: the page is still its rows.
+  return list || "1";
+};
+
+const NO_SHARED_AGGREGATES: SharedAggregates = {
+  inner: [],
+  outer: [],
+  grouped: [],
+};
 
 const renderSelect = (
   compilation: Compilation,
@@ -287,6 +429,7 @@ const renderSelect = (
   outerBindings: Bindings,
   jsonValues: boolean,
   jsonOutput: boolean,
+  statement: boolean,
 ): string => {
   // A key fixed by WHERE can disappear from the physical order, promoting a
   // later distance to an unwidened index scan. Only a leading distance can
@@ -304,6 +447,20 @@ const renderSelect = (
     plan.ordering[0]?.direction === "ASC" &&
     byDistance(plan.ordering[0]) &&
     !includesNullVectors(compilation, plan);
+  // Whether LIMIT and OFFSET cut the root's rows before the JOINs and the
+  // correlated subqueries. Three plans with JOINs keep them inside, as
+  // before JOINs could follow a page: a shape, so the page cursors earlier
+  // versions issued stay valid; an ordering by a vector distance, whose scan
+  // of the nearest rows and its fallback are built around the whole
+  // statement; and a statement with hand-written SQL, whose filter may name
+  // a joined table's column and would not find it inside the page.
+  const joinsInside =
+    plan.joins.length > 0 &&
+    (compilation.shapeOnly ||
+      compilation.handwritten ||
+      plan.ordering.some(byDistance));
+  const cutsRootFirst = (candidate: SelectPlan): boolean =>
+    !joinsInside && paginatesRootFirst(candidate);
   const indexes = nearestOrder ? distanceIndexes(plan) : undefined;
   const ivfflat = !!indexes?.ivfflat;
   const retry = !!indexes?.retry;
@@ -318,10 +475,7 @@ const renderSelect = (
         !part.expression.ranking));
   const useIndex =
     nearestOrder &&
-    !(
-      retry &&
-      (compilation.singleScan?.has(plan) || paginatesRootFirst(plan))
-    ) &&
+    !(retry && (compilation.singleScan?.has(plan) || cutsRootFirst(plan))) &&
     !plan.selection.some(({ node }) => containsNode(node, needsFullInput)) &&
     !plan.ordering.some(({ expression }) =>
       containsNode(expression.node, needsFullInput),
@@ -382,7 +536,7 @@ const renderSelect = (
               `${outputSql(compilation, expression, field(expression.outputName), jsonValues, jsonOutput)} AS ${quoteIdentifier(keyAlias(expression.outputName))}`,
           )
           .join(", ")}`,
-        `FROM (${renderSelect(compilation, query, outerBindings, false, false)}) AS "__symmetria_distinct"`,
+        `FROM (${renderSelect(compilation, query, outerBindings, false, false, false)}) AS "__symmetria_distinct"`,
         ...(order ? [`ORDER BY ${order}`] : []),
       ].join("\n");
     }
@@ -409,20 +563,28 @@ const renderSelect = (
     (compilation.expressionCaches ??= new Map()).set(bindings, []);
   }
 
+  // Grouped for every parent, a relation's aggregates are one more source
+  // of the statement, whose columns (`count`, `sum`) hand-written SQL could
+  // then mean by a bare name: such a statement keeps them per row.
   const aggregates = compilation.shapeOnly
     ? NO_SHARED_AGGREGATES
-    : sharedAggregates(query);
+    : sharedAggregates(query, statement && !compilation.handwritten);
   const shared = {
     inner: [] as { alias: string; query: SelectPlan }[],
     outer: [] as { alias: string; query: SelectPlan }[],
   };
+  const grouped: { alias: string; key: string; parent: ValueNode }[] = [];
   const lateral = (placement: "inner" | "outer") =>
     shared[placement].map(
       ({ alias, query: aggregate }) =>
         `LEFT JOIN LATERAL (${selectSql(compilation, aggregate, bindings)}) AS ${quoteIdentifier(alias)} ON TRUE`,
     );
 
-  if (aggregates.inner.length || aggregates.outer.length) {
+  if (
+    aggregates.inner.length ||
+    aggregates.outer.length ||
+    aggregates.grouped.length
+  ) {
     const sharedReferences = new Map<ValueNode, string>();
     const occupied = new Set(
       Object.values(bindings).map(
@@ -430,6 +592,25 @@ const renderSelect = (
       ),
     );
     let position = 0;
+
+    aggregates.grouped.forEach((group, ordinal) => {
+      let alias = `__symmetria_grouped_${ordinal}`;
+
+      while (occupied.has(alias)) {
+        alias += "_";
+      }
+
+      occupied.add(alias);
+
+      for (const [node, { column, zero }] of group.references) {
+        const value = `${quoteIdentifier(alias)}.${quoteIdentifier(column)}`;
+
+        // A parent without rows has no group: its COUNT is 0, not NULL.
+        sharedReferences.set(node, zero ? `COALESCE(${value}, 0)` : value);
+      }
+
+      grouped.push({ alias, key: group.key, parent: group.parent });
+    });
 
     for (const placement of ["inner", "outer"] as const) {
       for (const group of aggregates[placement]) {
@@ -478,15 +659,38 @@ const renderSelect = (
     compilation.nearestOrders?.delete(bindings);
   }
 
+  // A page taken first hands on the columns of its root that are written
+  // outside it, from the field list to the end of this SELECT. A shape
+  // keeps the form earlier versions sent, with every column.
+  const rootFirst =
+    !query.rootless && !aggregates.inner.length && cutsRootFirst(query);
+  const cut: PageCut | undefined =
+    rootFirst && !compilation.shapeOnly
+      ? { binding: query.root, inside: false, read: [], written: undefined }
+      : undefined;
+  // Text rendered once and written in two clauses (`expressionCaches`) may
+  // be rendered inside the page and repeated outside it: such a page hands
+  // on whatever its SELECT writes.
+  const inside = !!cut && !compilation.expressionCaches?.has(bindings);
+
+  if (cut) {
+    (compilation.cuts ??= []).push(cut);
+  }
+
   const projection = `SELECT ${query.distinct ? "DISTINCT " : ""}${projectionSql(compilation, query.selection, bindings, jsonValues, terminalJSON, jsonOutput)}`;
   if (query.rootless) {
     return projection;
   }
 
+  if (cut) {
+    cut.inside = inside;
+  }
+
   const source = `FROM ${tableSql(compilation, query.root, outerBindings)}`;
   const fragments: string[] = [];
 
-  if (query.joins.length) {
+  const joined = (): string[] => {
+    const joins: string[] = [];
     let joinedBindings: Bindings = mergeBindings(outerBindings, {
       [query.root.alias]: query.root,
     });
@@ -495,10 +699,25 @@ const renderSelect = (
       joinedBindings = mergeBindings(joinedBindings, {
         [join.binding.alias]: join.binding,
       });
-      fragments.push(
+      joins.push(
         `${join.kind} JOIN ${tableSql(compilation, join.binding)}${join.condition ? ` ON ${predicateSql(compilation, join.condition, joinedBindings)}` : ""}`,
       );
     }
+
+    return joins;
+  };
+
+  // The JOINs of a page that is cut first follow it, joined to its rows.
+  if (!rootFirst) {
+    fragments.push(...joined());
+  }
+
+  // One row per parent, computed in one pass over the relation. The subquery
+  // reads no outer row, so its sources are named without regard to them.
+  for (const [position, { alias, key, parent }] of grouped.entries()) {
+    fragments.push(
+      `LEFT JOIN (${selectSql(compilation, aggregates.grouped[position]!.query, {})}) AS ${quoteIdentifier(alias)} ON ${quoteIdentifier(alias)}.${quoteIdentifier(key)} = ${valueSql(compilation, parent, bindings)}`,
+    );
   }
 
   fragments.push(...lateral("inner"));
@@ -525,9 +744,19 @@ const renderSelect = (
     );
   }
 
+  // The ORDER BY of a page taken first is written inside it and after it.
+  if (cut) {
+    cut.inside = false;
+  }
+
   const orderBy = query.ordering.length
     ? `ORDER BY ${query.ordering.map((ordering) => orderingSql(compilation, ordering, bindings)).join(", ")}`
     : undefined;
+
+  if (cut) {
+    cut.inside = inside;
+  }
+
   const body = fragments.splice(0);
 
   if (orderBy) {
@@ -546,9 +775,7 @@ const renderSelect = (
   // Re-sort the whole prefix before discarding an offset. An out-of-order
   // candidate (or a NaN) before the page can change which rows belong to it.
   const outerOffset =
-    nearest && (relaxed || retry) && !paginatesRootFirst(query)
-      ? offset
-      : undefined;
+    nearest && (relaxed || retry) && !cutsRootFirst(query) ? offset : undefined;
   const take = outerOffset
     ? `(${limit}::bigint + ${outerOffset}::bigint)`
     : limit;
@@ -592,7 +819,7 @@ const renderSelect = (
     fragments.push(lock);
   }
 
-  if (aggregates.inner.length || !paginatesRootFirst(query)) {
+  if (!rootFirst) {
     if (!nearest || (!relaxed && !retry)) {
       return [projection, source, ...body, ...fragments].join("\n");
     }
@@ -680,13 +907,30 @@ const renderSelect = (
     ].join("\n");
   }
 
-  const carried = carriedColumns(query.root, aliasSql(compilation, query.root));
+  // What reads the page from outside it, rendered before the page's own
+  // column list, which names what this reads.
+  if (cut) {
+    cut.inside = false;
+  }
+
+  const after = [...joined(), ...lateral("outer")];
+
+  if (orderBy) {
+    after.push(orderBy);
+  }
+
+  if (cut) {
+    compilation.cuts!.pop();
+  }
+
+  const carried = cut
+    ? carriedColumns(compilation, cut)
+    : carriedList(query.root, aliasSql(compilation, query.root)).all;
   const inner = [`SELECT ${carried}`, source, ...body, ...fragments].join("\n");
 
   return [
     projection,
     `FROM (${inner}) AS ${aliasSql(compilation, query.root)}`,
-    ...lateral("outer"),
-    ...(orderBy ? [orderBy] : []),
+    ...after,
   ].join("\n");
 };

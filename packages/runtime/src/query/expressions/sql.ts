@@ -21,7 +21,7 @@ import {
   type PredicateDescription,
 } from "./nodes";
 import type { QueryColumn } from "./column-types";
-import { valueNode, ColumnHandle, chained } from "./core";
+import { valueNode, ColumnHandle, PredicateHandle, chained } from "./core";
 import type { OptionalPredicate } from "./functions";
 import { readTemplate } from "./raw-text";
 import { QUERY_PLAN } from "../plan/types";
@@ -140,6 +140,8 @@ const interpolation = (value: unknown): ValueNode => {
     }
 
     if (PREDICATE_EXPRESSION in value) {
+      PredicateHandle.read(value);
+
       return freeze({
         kind: "condition",
         predicate: (value as Predicate)[PREDICATE_EXPRESSION],
@@ -262,6 +264,9 @@ export interface SqlTag {
   /**
    * A template typed and decoded like a column, including driver-specific
    * codecs; arithmetic and comparisons treat it as that column's SQL type.
+   *
+   * @example
+   * db.posts(({ title }) => ({ size: sql.of(int)`length(${title})` }));
    */
   of: <Definition extends Column>(
     column: Definition,
@@ -275,6 +280,12 @@ export interface SqlTag {
  * Raw SQL with bound values: an interpolated value is sent as a parameter, and
  * a column, expression, condition or ordering is written as its SQL; only the
  * template's literal text is SQL. `sql<boolean>` is also a condition.
+ *
+ * A template tag only: `sql("…")` throws. Name the result's type:
+ * `sql<number>`, `sql<boolean>`.
+ *
+ * @example
+ * db.posts({ where: ({ title }) => sql<boolean>`${title} ~* ${"^re"}` }); // => ("posts"."title" ~* $1) = (TRUE)
  */
 export const sql: SqlTag = Object.assign(
   <Value = unknown>(

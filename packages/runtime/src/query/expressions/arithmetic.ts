@@ -30,8 +30,12 @@ export const castNode = (node: ValueNode, sqlType: string): ValueNode =>
 const STRING_VALUED =
   /^(?:enum|uuid|date|time|timetz|timestamp|timestamptz|interval|inet|cidr|macaddr8?)(?:\(|\s|$)/;
 const TEXT_TYPE =
-  /^(?:text|varchar|character varying|char|character|bpchar|citext|name)(?:\(|$)/;
+  /^(?:text|varchar|character varying|char|character|bpchar|citext|name)(?:\([^)]*\))?$/;
 
+/**
+ * Whether a SQL type is text: `text`, `varchar(5)`, `char`, `citext`, `name`.
+ * An array of one (`text[]`, `varchar(5)[]`) is a list, not text.
+ */
 export const isTextType = (sqlType: string): boolean => TEXT_TYPE.test(sqlType);
 
 /** Whether an expression reads as a string without being text. */

@@ -304,7 +304,7 @@ export const inspectQueryScreen = async (
           } else if (report.results) {
             const rows = report.results.rows;
             offset = Math.max(0, Math.min(offset, rows.length - 1));
-            status = `${rows.length} rows · ${report.results.durationMs.toFixed(2)} ms including decoding`;
+            status = `${rows.length} ${rows.length === 1 ? "row" : "rows"} · ${report.results.durationMs.toFixed(2)} ms including decoding`;
 
             if (!rows.length) {
               lines = [style("Query returned no rows", "muted")];

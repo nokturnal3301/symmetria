@@ -12,6 +12,10 @@ import { refuseRolledBackCommit, unanswered } from "./errors";
 import type { CompiledQuery, ExecutionResult } from "../query/plan/types";
 import type { QueryProfiler } from "../observability/profiling";
 
+/**
+ * The options of Bun's own `SQL` pool, such as `url` and `max`, and a
+ * `profiler` made with `createProfiler()`.
+ */
 export type PostgresOptions = Omit<
   SQL.PostgresOrMySQLOptions,
   "adapter" | "bigint"
@@ -90,6 +94,16 @@ const unreadableBytea = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code ===
   "ERR_POSTGRES_UNSUPPORTED_BYTEA_FORMAT";
 
+/**
+ * A PostgreSQL connection pool on Bun's built-in `SQL`: nothing else to
+ * install, Bun only. Takes a URL or the pool's options. Pass it to
+ * `createDatabase()`; `db.$close()` closes it.
+ *
+ * @example
+ * import { postgres } from "symmetria/bun";
+ * const driver = postgres({ url: process.env.DATABASE_URL!, max: 10 });
+ * const db = createDatabase({ schema: appSchema, driver });
+ */
 export const postgres = (
   connection: string | PostgresOptions,
 ): PostgresDriver => {

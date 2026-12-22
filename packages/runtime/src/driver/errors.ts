@@ -344,13 +344,46 @@ const CLASSES: Partial<Record<DatabaseErrorKind, typeof QueryError>> = {
 };
 
 /**
- * A driver's database error as its `QueryError` class, with the driver error
- * as the cause; anything that did not come from the database, and an error
- * that is wrapped already, passes through unchanged.
+ * Records the statement a database error answers: its text as `sql` and its
+ * values as `parameters`, which is not enumerable, so a logger that prints an
+ * error's own properties prints no value. The first statement stays: an
+ * error a transaction reports again for a later statement, which never ran,
+ * still names the one that failed.
  */
-export const queryError = (error: unknown): unknown => {
+export const withStatement = <Failure>(
+  error: Failure,
+  query: { readonly sql: string; readonly parameters: readonly unknown[] },
+): Failure => {
+  if (error instanceof QueryError && error.sql === undefined) {
+    Object.defineProperty(error, "sql", {
+      value: query.sql,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(error, "parameters", {
+      value: query.parameters,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  return error;
+};
+
+/**
+ * A driver's database error as its `QueryError` class, with the driver error
+ * as the cause and, when given, the statement that failed; anything that did
+ * not come from the database passes through unchanged, and so does an error
+ * that is wrapped already.
+ */
+export const queryError = (
+  error: unknown,
+  query?: { readonly sql: string; readonly parameters: readonly unknown[] },
+): unknown => {
   if (error instanceof QueryError) {
-    return error;
+    return query ? withStatement(error, query) : error;
   }
 
   const described = databaseError(error);
@@ -360,6 +393,11 @@ export const queryError = (error: unknown): unknown => {
   }
 
   const { message, ...fields } = described;
+  const wrapped = new (CLASSES[fields.kind] ?? QueryError)(
+    message,
+    fields,
+    error,
+  );
 
-  return new (CLASSES[fields.kind] ?? QueryError)(message, fields, error);
+  return query ? withStatement(wrapped, query) : wrapped;
 };

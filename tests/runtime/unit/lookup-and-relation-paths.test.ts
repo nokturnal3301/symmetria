@@ -112,6 +112,79 @@ test("byId() terminals keep their errors and their ordinary path", async () => {
   );
 });
 
+test("byId().first() sends the lookup with LIMIT 1 and takes the row as it comes", async () => {
+  const { database, calls } = recording([ada]);
+  const lookup = database.users.byId(7);
+
+  expect(await lookup.first()).toEqual(ada);
+  expect(await database.users.by.email("ada@example.com").first()).toEqual(ada);
+  expect(await database.users.byId(8).first()).toEqual(ada);
+  // The statement a first() of any query sends: the query and LIMIT 1.
+  expect(calls[0]!.sql).toBe(`${lookup.toSQL().sql}\nLIMIT 1`);
+  expect(calls[2]!.sql).toBe(calls[0]!.sql);
+  expect(calls[1]!.sql).toBe(
+    `${database.users.by.email("x").toSQL().sql}\nLIMIT 1`,
+  );
+  expect(calls.map((call) => call.parameters)).toEqual([
+    [7],
+    ["ada@example.com"],
+    [8],
+  ]);
+  // Every call gets parameters of its own.
+  expect(calls[0]!.parameters).not.toBe(calls[2]!.parameters);
+
+  // one() and maybeOne() keep their LIMIT 2 beside it.
+  await lookup.maybeOne();
+  expect(calls[3]!.sql).toBe(`${lookup.toSQL().sql}\nLIMIT 2`);
+
+  // No row is null; a second row is not an error for first().
+  expect(await recording([]).database.users.byId(7).first()).toBeNull();
+  expect(
+    await recording([ada, { ...ada, id: 8 }])
+      .database.users.byId(7)
+      .first(),
+  ).toEqual(ada);
+
+  // A key the column refuses fails first() as it fails the other terminals.
+  const unchecked = database.users.byId as unknown as (key: unknown) => {
+    first: () => Promise<unknown>;
+    maybeOne: () => Promise<unknown>;
+  };
+  const refused = await unchecked(1.5)
+    .first()
+    .catch((error: unknown) => error);
+  const expected = await unchecked(1.5)
+    .maybeOne()
+    .catch((error: unknown) => error);
+
+  expect(refused).toBeInstanceOf(Error);
+  expect((refused as Error).message).toBe((expected as Error).message);
+  expect((refused as Error).constructor).toBe((expected as Error).constructor);
+  await expect(unchecked(null).first()).rejects.toThrow(
+    'primary key "id" cannot be null or undefined',
+  );
+  expect(calls.length).toBe(4);
+
+  // A shape, options or a scope make it a query of its own, read as before.
+  const shaped = recording([{ name: "Ada" }]);
+
+  expect(
+    await shaped.database.users
+      .byId(7)((user) => ({ name: user.name }))
+      .first(),
+  ).toEqual({ name: "Ada" });
+  expect(shaped.calls[0]!.sql).toBe(
+    'SELECT "users"."name" AS "name"\nFROM "users"\nWHERE "users"."id" = $1\nLIMIT 1',
+  );
+  await shaped.database
+    .$scope({ users: (user) => user.name.is("Ada") })
+    .users.byId(7)
+    .first();
+  expect(shaped.calls[1]!.sql).toContain('"users"."name" = $1');
+  expect(shaped.calls[1]!.sql).toEndWith("LIMIT 1");
+  expect(shaped.calls[1]!.parameters).toEqual(["Ada", 7]);
+});
+
 test("a to-one relation is a path, a shape and its methods alike", () => {
   const { database } = recording();
   const sqlOf = (query: { toSQL: () => CompiledQuery }) => query.toSQL().sql;
@@ -119,7 +192,7 @@ test("a to-one relation is a path, a shape and its methods alike", () => {
   // Path only: one JOIN, nothing else.
   expect(
     sqlOf(database.posts((post) => ({ author: post.author.name }))),
-  ).toContain('INNER JOIN "users" AS "__symmetria_path_0"');
+  ).toContain('INNER JOIN "users" AS "author"');
   // A column named like a method is the method; the column is read in a shape.
   expect(
     sqlOf(database.posts((post) => ({ users: post.author.count() }))),

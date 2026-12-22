@@ -289,7 +289,7 @@ test("a result key named like an internal alias or longer than 63 bytes keeps it
       }))
       .toSQL().sql,
   ).toContain(
-    `(SELECT COALESCE(json_agg("__symmetria_row_"), '[]'::json) FROM (SELECT "__symmetria_aggregate_0"."title" AS "__symmetria_row"`,
+    `(SELECT COALESCE(json_agg("row".*), '[]'::json) FROM (SELECT "posts"."title" AS "__symmetria_row"`,
   );
 
   // A long key is selected under its first bytes and a hash, and read back
@@ -304,7 +304,7 @@ test("a result key named like an internal alias or longer than 63 bytes keeps it
   expect(Buffer.byteLength(alias)).toBeLessThanOrEqual(63);
   expect(alias).toStartWith("利用者の表示名と最初の投稿の");
   expect(text_).toContain(
-    `json_agg(json_build_object('${long}', "__symmetria_row"."${alias}"))`,
+    `json_agg(json_build_object('${long}', "row"."${alias}"))`,
   );
   rows.push({ [alias]: "Ada", posts: [{ [long]: "p1" }] });
   expect(await query).toEqual([{ [long]: "Ada", posts: [{ [long]: "p1" }] }]);
@@ -345,7 +345,7 @@ test("conditional predicates preserve false and zero and enum properties are typ
   ).toContain("WHERE FALSE");
 });
 
-test("JSON paths are parameterized and compared as JSON values", () => {
+test("JSON path keys are written into the statement, and compared values are bound as JSON", () => {
   const model = schema({
     records: {
       id: int,
@@ -358,13 +358,14 @@ test("JSON paths are parameterized and compared as JSON values", () => {
     }),
     { where: (records) => records.metadata.path("tags").contains(["sql"]) },
   );
-  expect(query.toSQL().parameters).toEqual([
-    "settings",
-    "theme",
-    "tags",
-    '["sql"]',
-  ]);
-  expect(query.toSQL().sql).toContain("@> $4::text::jsonb");
+  const tags = `("records"."metadata" #> ARRAY[E'tags'::text])`;
+
+  // A key is a literal, as an index on the path declares it; only the
+  // compared value is a parameter.
+  expect(query.toSQL()).toEqual({
+    sql: `SELECT (("records"."metadata" #> ARRAY[E'settings'::text]) #> ARRAY[E'theme'::text]) AS "theme"\nFROM "records"\nWHERE (${tags} @> $1::text::jsonb OR (${tags} = 'null'::jsonb AND NULL))`,
+    parameters: ['["sql"]'],
+  });
 });
 
 test("whereNotNull narrows only the selected column, including nullable joined rows", () => {
@@ -415,9 +416,7 @@ test("relation aggregates correlate without multiplying root rows", () => {
       { name: string; publishedCount: number; hasPosts: boolean }[]
     >
   >;
-  expect(query.toSQL().sql).toContain(
-    '"users"."id" = "__symmetria_aggregate_0"."author_id"',
-  );
+  expect(query.toSQL().sql).toContain('"users"."id" = "posts"."author_id"');
   expect(query.toSQL().parameters).toEqual(["published"]);
 });
 

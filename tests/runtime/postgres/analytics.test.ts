@@ -20,6 +20,7 @@ import {
   lead,
   prepare,
   type Decimal,
+  type InferSource,
 } from "../../../packages/runtime/src";
 import { testDatabase } from "../../support/postgres";
 
@@ -283,9 +284,7 @@ describe.skipIf(!databaseUrl)("CTEs and windows on PostgreSQL", () => {
     // Relation aggregates: alone (a subquery each), sharing one subquery,
     // inside a nested object and in $batch().
     const [first, second] = own;
-    const perStation = (
-      station: Parameters<Parameters<typeof database.stations>[0]>[0],
-    ) => ({
+    const perStation = (station: InferSource<typeof database.stations>) => ({
       id: station.id,
       level: station.readings.sum.level,
       nested: {

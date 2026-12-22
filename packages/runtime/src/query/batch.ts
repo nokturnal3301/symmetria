@@ -4,6 +4,7 @@
  * rendered, so the batch costs one round trip on any driver, sees one
  * snapshot of the data and works inside a transaction.
  */
+import { callSite, located, type CallSite } from "../call-site";
 import { jsonRowCodec } from "./codecs/json";
 import { compilePlan, executePlan } from "./compile";
 import { batchCollectors } from "./plan/batching";
@@ -392,15 +393,17 @@ const send = async (
   reads: readonly Pending[],
   executor: QueryExecutor | undefined,
   tables: Tables,
+  /** Where `$batch()` was called, for the stack of the statement's failure. */
+  site: CallSite | undefined,
 ): Promise<void> => {
   if (!reads.length) {
     return;
   }
 
   if (reads.length > MAX_READS) {
-    await send(reads.slice(0, MAX_READS), executor, tables);
+    await send(reads.slice(0, MAX_READS), executor, tables, site);
 
-    return send(reads.slice(MAX_READS), executor, tables);
+    return send(reads.slice(MAX_READS), executor, tables, site);
   }
 
   const plan = batchPlan(reads);
@@ -432,31 +435,31 @@ const send = async (
       const merged = mergedCommonTables(reads, tables);
 
       if (merged) {
-        return send(merged, executor, tables);
+        return send(merged, executor, tables, site);
       }
 
       // Nothing known to merge: as a last resort, separate statements.
       const half = Math.ceil(reads.length / 2);
 
-      await send(reads.slice(0, half), executor, tables);
+      await send(reads.slice(0, half), executor, tables, site);
 
-      return send(reads.slice(half), executor, tables);
+      return send(reads.slice(half), executor, tables, site);
     }
 
-    return send(sound, executor, tables);
+    return send(sound, executor, tables, site);
   }
 
   if (parameters > MAX_PARAMETERS && reads.length > 1) {
     const half = Math.ceil(reads.length / 2);
 
-    await send(reads.slice(0, half), executor, tables);
+    await send(reads.slice(0, half), executor, tables, site);
 
-    return send(reads.slice(half), executor, tables);
+    return send(reads.slice(half), executor, tables, site);
   }
 
   try {
     // The plan is compiled already; this call reuses it.
-    const { rows } = await executePlan(plan, executor);
+    const { rows } = await executePlan(plan, executor, site);
 
     reads.forEach((read, position) => {
       const result = rows[0]![`q${position}`] as Record<string, unknown>[];
@@ -478,13 +481,30 @@ export const runBatch = (
   executor: QueryExecutor | undefined,
   build: (collecting: QueryExecutor) => unknown,
   tables: Tables = [],
-): Promise<unknown> =>
-  deferredRead(() => collectBatch(executor, build, tables), executor);
+): Promise<unknown> => {
+  // The batch runs when it is awaited, from no application code: a failure
+  // of its statement leads to where `$batch()` was called.
+  const site = callSite();
+
+  return deferredRead(
+    site
+      ? async () => {
+          try {
+            return await collectBatch(executor, build, tables, site);
+          } catch (error) {
+            throw located(error, site);
+          }
+        }
+      : () => collectBatch(executor, build, tables, undefined),
+    executor,
+  );
+};
 
 const collectBatch = async (
   executor: QueryExecutor | undefined,
   build: (collecting: QueryExecutor) => unknown,
   tables: Tables,
+  site: CallSite | undefined,
 ): Promise<unknown> => {
   const pending: Pending[] = [];
   let open = true;
@@ -574,7 +594,7 @@ const collectBatch = async (
 
   whole.catch(() => {});
 
-  await send(pending, executor, tables);
+  await send(pending, executor, tables, site);
 
   const settled = await whole;
 

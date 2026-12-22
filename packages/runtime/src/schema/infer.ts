@@ -59,12 +59,12 @@ type MarkerNames<Columns> = {
     : never;
 }[keyof Columns & string];
 
-type ReferenceColumnNames<Columns> = Exclude<
+type TableReferenceNames<Columns> = Exclude<
   keyof Columns & string,
   ScalarColumnNames<Columns> | MarkerNames<Columns>
 >;
 
-type ColumnValue<Definition> =
+type TableColumnValue<Definition> =
   ColumnMetadataOf<Definition> extends infer Metadata extends ColumnMetadata
     ? Metadata["notNull"] extends true
       ? Metadata["valueType"]
@@ -72,7 +72,7 @@ type ColumnValue<Definition> =
     : never;
 
 /** What a write accepts: a jsonb(schema)'s input type, otherwise the read type. */
-type ColumnWriteValue<Definition> =
+type TableColumnWriteValue<Definition> =
   ColumnMetadataOf<Definition> extends infer Metadata extends ColumnMetadata
     ? Metadata["notNull"] extends true
       ? ColumnInputType<Metadata>
@@ -80,16 +80,19 @@ type ColumnWriteValue<Definition> =
     : never;
 
 /**
- * The query traits of the columns that have any (float and jsonb columns, a
- * jsonb(schema)'s stored input), so query columns compute and compare like the
- * SQL columns. References and other columns have none.
+ * The query traits of the columns that have any (float, jsonb and date
+ * columns, a jsonb(schema)'s stored input), so query columns compute and
+ * compare like the SQL columns. References and other columns have none.
  */
 export type TableTraits<Columns> = {
   [ColumnName in keyof Columns & string as ReadColumn<
     Columns,
     ColumnName
   > extends Column<infer Metadata>
-    ? Metadata extends { numeric: unknown } | { inputType: unknown }
+    ? Metadata extends
+        | { numeric: unknown }
+        | { inputType: unknown }
+        | { date: true }
       ? ColumnName
       : never
     : never]: MetadataTraits<ColumnMetadataOf<ReadColumn<Columns, ColumnName>>>;
@@ -121,7 +124,7 @@ type PrimaryKeyType<Columns> = ColumnMetadataOf<
   ReadColumn<Columns, PrimaryKeyNames<Columns>[number] & keyof Columns>
 >["valueType"];
 
-type ReferenceTarget<
+type TableReferenceTarget<
   Columns,
   ColumnName extends keyof Columns,
 > = TargetColumnsOf<ReadColumn<Columns, ColumnName>, Columns>;
@@ -131,13 +134,13 @@ type ReferencedType<Columns, ColumnName extends keyof Columns> =
   ReferenceFlagsOf<ReadColumn<Columns, ColumnName>> extends {
     by: infer By extends string;
   }
-    ? ReferenceTarget<Columns, ColumnName>[By &
-        keyof ReferenceTarget<Columns, ColumnName>] extends Column<
+    ? TableReferenceTarget<Columns, ColumnName>[By &
+        keyof TableReferenceTarget<Columns, ColumnName>] extends Column<
         infer Metadata
       >
       ? Metadata["valueType"]
       : unknown
-    : PrimaryKeyType<ReferenceTarget<Columns, ColumnName>>;
+    : PrimaryKeyType<TableReferenceTarget<Columns, ColumnName>>;
 
 // ---------------------------------------------------------------------------
 // Write values
@@ -215,10 +218,10 @@ export type Omittable<Shape> = {
 export type RowOf<Columns, Write extends boolean = false> = Flatten<
   {
     [ColumnName in ScalarColumnNames<Columns>]: Write extends true
-      ? ColumnWriteValue<ReadColumn<Columns, ColumnName>>
-      : ColumnValue<ReadColumn<Columns, ColumnName>>;
+      ? TableColumnWriteValue<ReadColumn<Columns, ColumnName>>
+      : TableColumnValue<ReadColumn<Columns, ColumnName>>;
   } & {
-    [ColumnName in ReferenceColumnNames<Columns> as `${ColumnName}Id`]: ReferenceFlagsOf<
+    [ColumnName in TableReferenceNames<Columns> as `${ColumnName}Id`]: ReferenceFlagsOf<
       ReadColumn<Columns, ColumnName>
     > extends {
       nullable: true;
@@ -274,14 +277,26 @@ export type InsertOf<Columns> = Writable<
     > & { [ColumnName in GeneratedNamesOf<Columns>]?: undefined }
 >;
 
-/** The row type of a schema table (`Infer<typeof db.users>`) or a standalone table (`Infer<typeof users>`). */
+/**
+ * The row type of a schema table (`Infer<typeof db.users>`) or a standalone table (`Infer<typeof users>`).
+ *
+ * @example
+ * import type { Infer } from "symmetria";
+ * type User = Infer<typeof db.users>; // { id: number; email: string; … }
+ */
 export type Infer<Source> = Source extends { readonly $row: infer Row }
   ? Row
   : Source extends Table<infer Columns>
     ? RowOf<Columns>
     : never;
 
-/** The insert input of a schema table or a standalone table. */
+/**
+ * The insert input of a schema table or a standalone table.
+ *
+ * @example
+ * import type { InferInsert } from "symmetria";
+ * const input: InferInsert<typeof db.users> = { email: "ada@x.io", name: "Ada" };
+ */
 export type InferInsert<Source> = Source extends {
   readonly $insert: infer Input;
 }
@@ -290,7 +305,13 @@ export type InferInsert<Source> = Source extends {
     ? InsertOf<Columns>
     : never;
 
-/** The `update()` / `doUpdate()` input: every insert field optional, SQL expressions and `defaultValue` allowed. */
+/**
+ * The `update()` / `doUpdate()` input: every insert field optional, SQL expressions and `defaultValue` allowed.
+ *
+ * @example
+ * import type { InferUpdate } from "symmetria";
+ * const patch: InferUpdate<typeof db.posts> = { title: "Hi", state: "published" };
+ */
 export type InferUpdate<Source> =
   InferInsert<Source> extends infer Input extends Record<string, unknown>
     ? UpdateValues<Input>

@@ -111,6 +111,31 @@ test("discard keeps a hand-edited up.sql unless allowed", () =>
     expect((await discardMigration({ directory, allowEdited: true })).id).toBe(
       "000002_reply",
     );
+
+    // A `-- symmetria: reviewed:` note is no edit of the SQL: a migration
+    // whose only change is such a note, above a statement or at the end of
+    // its line, is discarded like one that was not touched.
+    await generateMigration({ directory, name: "reply", snapshot: version(2) });
+    const up = join(directory, "000002_reply", "up.sql");
+    const generated = await readFile(up, "utf8");
+    const noted = `-- symmetria: reviewed: the table is new\r\n${generated.replace(";", "; -- symmetria: reviewed: checked with ops")}`;
+
+    expect(noted).not.toBe(generated);
+    // With SQL edited as well, it is an edit.
+    await writeFile(up, `${noted}UPDATE "messages" SET "reply" = '';\n`);
+    await expect(discardMigration({ directory })).rejects.toThrow(
+      "000002_reply/up.sql was edited after it was generated",
+    );
+    // So is text that only looks like a note: inside a string it is SQL.
+    await writeFile(
+      up,
+      `${generated}COMMENT ON TABLE "messages" IS '\n-- symmetria: reviewed: not a comment\n';\n`,
+    );
+    await expect(discardMigration({ directory })).rejects.toThrow(
+      "000002_reply/up.sql was edited after it was generated",
+    );
+    await writeFile(up, noted);
+    expect((await discardMigration({ directory })).id).toBe("000002_reply");
   }));
 
 test("a migration removed by hand: discard puts the snapshot back from the journal or Git", () =>

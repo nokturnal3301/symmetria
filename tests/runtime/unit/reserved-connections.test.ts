@@ -25,6 +25,26 @@ import {
   sqlState,
 } from "../../../packages/runtime/src/driver/errors";
 
+import {
+  CheckViolation,
+  DeadlockDetected,
+  ExclusionViolation,
+  ForeignKeyViolation,
+  NotFoundError,
+  NotNullViolation,
+  QueryError,
+  SerializationFailure,
+  UniqueViolation,
+} from "../../../packages/runtime/src/errors";
+import {
+  callSite,
+  callSites,
+  located,
+  withoutCallSite,
+} from "../../../packages/runtime/src/call-site";
+import { violatedColumns } from "../../../packages/runtime/src/query/write/violated-columns";
+import { index, sql, table, text } from "../../../packages/runtime/src";
+
 const statement = (sql: string): CompiledQuery => ({ sql, parameters: [] });
 
 /**
@@ -1040,13 +1060,20 @@ type Sent = {
  * of a server: an Error is thrown, a string is the command tag of an answer
  * without rows, anything else is the rows. `sent` lists what each client was
  * asked, `closed` the clients the pool has ended.
+ *
+ * With `wire`, a client has what the adapter closes a prepared statement
+ * with, as a node-postgres client does: `connection.close()`, listed in
+ * `sent` as `Close <name>`, and `connection.parsedStatements`, the names the
+ * client has prepared (`holds`). Its answers then come without a timer.
  */
 const scriptedNodePostgres = (
   respond: (sent: Sent) => unknown,
-  options: { max?: number; prepare?: boolean } = {},
+  options: { max?: number; prepare?: boolean; wire?: boolean } = {},
 ) => {
+  const { wire, ...poolOptions } = options;
   const sent: Sent[] = [];
   const closed: number[] = [];
+  const holding: Record<string, unknown>[] = [];
   let clients = 0;
 
   class Client extends EventEmitter {
@@ -1054,6 +1081,14 @@ const scriptedNodePostgres = (
     // What the pool reads before it takes a client back.
     readonly _queryable = true;
     readonly _ending = false;
+    readonly connection = wire
+      ? {
+          parsedStatements: (holding[this.id] = {} as Record<string, unknown>),
+          close: ({ name }: { name: string }) => {
+            sent.push({ client: this.id, text: `Close ${name}` });
+          },
+        }
+      : undefined;
 
     connect(done: (error?: Error) => void) {
       queueMicrotask(() => done());
@@ -1079,12 +1114,19 @@ const scriptedNodePostgres = (
       }
 
       // Calls made together are all on their way before any is answered.
-      await new Promise((resolve) => setTimeout(resolve, 1));
+      await (wire
+        ? Promise.resolve()
+        : new Promise((resolve) => setTimeout(resolve, 1)));
 
       const answer = respond(asked);
 
       if (answer instanceof Error) {
         throw answer;
+      }
+
+      // node-postgres counts a name as prepared once the server parsed it.
+      if (this.connection && asked.name) {
+        this.connection.parsedStatements[asked.name] = asked.text;
       }
 
       if (typeof answer === "string") {
@@ -1098,9 +1140,11 @@ const scriptedNodePostgres = (
   }
 
   return {
-    driver: nodePostgres({ prepare: true, max: 3, ...options, Client }),
+    driver: nodePostgres({ prepare: true, max: 3, ...poolOptions, Client }),
     sent,
     closed,
+    /** The names a client has prepared, by node-postgres's own count. */
+    holds: (client: number) => Object.keys(holding[client] ?? {}),
     /** What one client was asked, as the statement's name or its text. */
     asked: (client: number) =>
       sent
@@ -1198,6 +1242,149 @@ test("node-postgres: a stale statement keeps its place among the named ones", as
   expect(await name(7)).toBe("symmetria_500");
   expect(await name(500)).toBeUndefined();
   expect(await name(8)).toBe("symmetria_8");
+
+  await driver.close();
+});
+
+test("node-postgres: when every name is taken, a text that comes again takes the name of one that did not", async () => {
+  const { driver, sent, asked, holds } = scriptedNodePostgres(() => [], {
+    max: 1,
+    wire: true,
+  });
+  const statement = (ordinal: number) => ({
+    sql: `SELECT ${ordinal} WHERE $1`,
+    parameters: [true],
+  });
+  const name = async (ordinal: number) => {
+    await driver.execute(statement(ordinal));
+
+    return sent.at(-1)!.name;
+  };
+
+  for (let ordinal = 0; ordinal < 500; ordinal += 1) {
+    await driver.execute(statement(ordinal));
+  }
+
+  // The first text runs again: it is one to keep.
+  expect(await name(0)).toBe("symmetria_0");
+  // A text new to the pool is sent unnamed, as every one-off text is.
+  expect(await name(500)).toBeUndefined();
+  expect(await name(501)).toBeUndefined();
+  expect(holds(0)).toHaveLength(500);
+  expect(sent.some((entry) => entry.text.startsWith("Close"))).toBe(false);
+
+  // It comes again: the oldest text that did not run again gives its name
+  // up, and the connection closes that statement ahead of this one.
+  expect(await name(500)).toBe("symmetria_500");
+  expect(asked(0).slice(-2)).toEqual(["Close symmetria_1", "symmetria_500"]);
+  expect(holds(0)).toHaveLength(500);
+  expect(holds(0)).not.toContain("symmetria_1");
+  // From then on it is prepared, and so is the text that kept running.
+  expect(await name(500)).toBe("symmetria_500");
+  expect(await name(0)).toBe("symmetria_0");
+  // The text that lost its name is new again: unnamed once, then named.
+  expect(await name(1)).toBeUndefined();
+  expect(await name(1)).toBe("symmetria_501");
+  expect(asked(0).slice(-2)).toEqual(["Close symmetria_2", "symmetria_501"]);
+
+  // However many one-off texts pass, the connection holds 500 statements
+  // and the texts that keep running keep their names.
+  for (let ordinal = 1000; ordinal < 6000; ordinal += 1) {
+    await driver.execute(statement(ordinal));
+
+    if (ordinal % 100 === 0) {
+      await driver.execute(statement(0));
+      await driver.execute(statement(500));
+    }
+  }
+
+  expect(holds(0)).toHaveLength(500);
+  expect(await name(0)).toBe("symmetria_0");
+  expect(await name(500)).toBe("symmetria_500");
+  expect(sent.filter((entry) => entry.text.startsWith("Close"))).toHaveLength(
+    2,
+  );
+
+  await driver.close();
+});
+
+test("node-postgres: each connection closes a name given up where it prepared it, however far behind it is", async () => {
+  const { driver, sent, asked, holds } = scriptedNodePostgres(() => [], {
+    max: 2,
+    wire: true,
+  });
+  const statement = (ordinal: number) => ({
+    sql: `SELECT ${ordinal} WHERE $1`,
+    parameters: [true],
+  });
+  const both = (ordinal: number) =>
+    Promise.all([
+      driver.execute(statement(ordinal)),
+      driver.execute(statement(ordinal)),
+    ]);
+  const twice = async (ordinal: number) => {
+    await driver.execute(statement(ordinal));
+    await driver.execute(statement(ordinal));
+  };
+  const closes = (client: number) =>
+    asked(client).filter((text) => text.startsWith("Close"));
+
+  // Both connections prepare the first two texts; one of them, the rest.
+  await both(0);
+  await both(1);
+
+  for (let ordinal = 2; ordinal < 500; ordinal += 1) {
+    await driver.execute(statement(ordinal));
+  }
+
+  const busy = sent.at(-1)!.client;
+  const idle = 1 - busy;
+
+  expect(holds(idle)).toEqual(["symmetria_0", "symmetria_1"]);
+
+  // Texts that come twice take the names of the texts that ran once; the
+  // first two ran twice and are passed over until those are gone.
+  for (let ordinal = 1000; ordinal < 1498; ordinal += 1) {
+    await twice(ordinal);
+  }
+
+  expect(closes(busy)).toHaveLength(498);
+  expect(closes(busy)).not.toContain("Close symmetria_0");
+  expect(closes(idle)).toEqual([]);
+
+  // The next one takes the first name, which both connections prepared.
+  await twice(1498);
+  expect(asked(busy).slice(-2)).toEqual(["Close symmetria_0", "symmetria_998"]);
+  // The other connection closes it ahead of its next named statement, and
+  // none of the 498 it never prepared.
+  await both(1);
+  expect(asked(idle).slice(-2)).toEqual(["Close symmetria_0", "symmetria_1"]);
+  expect(closes(idle)).toEqual(["Close symmetria_0"]);
+  expect(holds(idle)).toEqual(["symmetria_1"]);
+
+  // Far more names are given up than the pool lists while one connection
+  // runs nothing: it then closes every statement it has whose name is no
+  // longer a text's.
+  await driver.execute(statement(1));
+
+  const waiting = 1 - sent.at(-1)!.client;
+  const held = holds(waiting);
+  const closedBefore = closes(waiting).length;
+
+  expect(held).toContain("symmetria_1");
+
+  for (let ordinal = 2000; ordinal < 4600; ordinal += 1) {
+    await twice(ordinal);
+  }
+
+  expect(holds(waiting)).toEqual(held);
+  expect(holds(1 - waiting)).toHaveLength(500);
+  await both(4599);
+  expect(closes(waiting).slice(closedBefore)).toEqual(
+    held.map((name) => `Close ${name}`),
+  );
+  expect(holds(waiting)).toEqual([sent.at(-1)!.name!]);
+  expect(holds(1 - waiting)).toHaveLength(500);
 
   await driver.close();
 });
@@ -1317,7 +1504,7 @@ test("node-postgres: a connection on which a statement of a transaction failed w
       // node-postgres stops waiting after `query_timeout`, while the
       // statement is with the server, which may run it: BEGIN has then
       // opened a transaction, COMMIT has ended one.
-      const { driver, asked, closed } = scriptedNodePostgres(
+      const { driver, asked, closed, sent } = scriptedNodePostgres(
         (query) =>
           !answered && query.text === late
             ? new Error("Query read timeout")
@@ -1352,7 +1539,11 @@ test("node-postgres: a connection on which a statement of a transaction failed w
       // The pool's next call gets a connection of its own.
       answered = true;
       await driver.execute(statement("SELECT 3"));
-      expect([mark, asked(1)]).toEqual([mark, ["SELECT 3"]]);
+      // By its text: with `prepare`, one read without values has a name too.
+      expect([
+        mark,
+        sent.filter((entry) => entry.client === 1).map((entry) => entry.text),
+      ]).toEqual([mark, ["SELECT 3"]]);
       await driver.close();
     }
   }
@@ -1381,7 +1572,8 @@ test("node-postgres: a pooled connection whose BEGIN the server refused is close
   expect(closed).toEqual([0]);
 
   await driver.transaction((tx) => tx.execute(statement("SELECT 1")));
-  expect(asked(1)).toEqual(["BEGIN", "SELECT 1", "COMMIT"]);
+  // `prepare` is on: the read is sent by its name, also without values.
+  expect(asked(1)).toEqual(["BEGIN", "symmetria_0", "COMMIT"]);
   await driver.close();
 });
 
@@ -1397,7 +1589,8 @@ test("node-postgres: a COMMIT that the server answers with ROLLBACK fails the tr
   ).rejects.toThrow(
     "symmetria: the transaction was rolled back, not committed: a statement in it had failed, and PostgreSQL answers the COMMIT of such a transaction with ROLLBACK",
   );
-  expect(asked(0)).toEqual(["BEGIN", "SELECT 1", "COMMIT", "ROLLBACK"]);
+  // `prepare` is on: the read is sent by its name, also without values.
+  expect(asked(0)).toEqual(["BEGIN", "symmetria_0", "COMMIT", "ROLLBACK"]);
   // Every statement was answered: the connection stays in the pool.
   expect(closed).toEqual([]);
   await driver.close();
@@ -1471,4 +1664,250 @@ test("node-postgres: a named statement gets its JSON parameters as text, and one
   expect(unnamed.sent[0]!.values).toEqual([document, bytes, custom, null]);
   expect(unnamed.sent[0]!.values![0]).toBe(document);
   await unnamed.driver.close();
+});
+
+test("a database error's stack starts with its own class, and its name is an own property", () => {
+  const classes = {
+    "23505": UniqueViolation,
+    "23503": ForeignKeyViolation,
+    "23502": NotNullViolation,
+    "23514": CheckViolation,
+    "23P01": ExclusionViolation,
+    "40001": SerializationFailure,
+    "40P01": DeadlockDetected,
+    "08006": ConnectionError,
+    "22012": QueryError,
+  };
+
+  for (const [state, Class] of Object.entries(classes)) {
+    // As node-postgres reports it (with a `line` of the server's source,
+    // which JavaScriptCore takes for the line of the error) and as Bun.SQL.
+    for (const driverError of [
+      Object.assign(new Error("refused"), { code: state, line: "666" }),
+      Object.assign(new Error("refused"), {
+        code: "ERR_POSTGRES_SERVER_ERROR",
+        errno: state,
+      }),
+    ]) {
+      const error = queryError(driverError) as Error;
+
+      expect(error).toBeInstanceOf(Class);
+      expect(error.constructor).toBe(Class);
+      expect(error.name).toBe(Class.name);
+      expect(error.stack!.split("\n")[0]).toBe(`${Class.name}: refused`);
+      expect(Object.keys(error)).toContain("name");
+      expect(JSON.parse(JSON.stringify(error)).name).toBe(Class.name);
+      expect(String(error)).toBe(`${Class.name}: refused`);
+    }
+  }
+});
+
+test("a database error names the statement it answers, and keeps the first one", async () => {
+  const refused = () =>
+    Object.assign(new Error("duplicate key"), {
+      code: "23505",
+      table: "users",
+      constraint: "users_email_key",
+    });
+  const first = { sql: "INSERT 1", parameters: ["secret"] };
+  const error = queryError(refused(), first) as QueryError;
+
+  expect(error.sql).toBe("INSERT 1");
+  expect(error.parameters).toEqual(["secret"]);
+  expect(Object.keys(error)).toContain("sql");
+  expect(Object.keys(error)).not.toContain("parameters");
+  expect(JSON.stringify(error)).not.toContain("secret");
+  expect(error.message).toBe("duplicate key");
+  // Reported again for a statement that never ran, it still names the first.
+  expect(queryError(error, { sql: "INSERT 2", parameters: [] })).toBe(error);
+  expect(error.sql).toBe("INSERT 1");
+  // Without a statement nothing is claimed.
+  expect((queryError(refused()) as QueryError).sql).toBeUndefined();
+
+  // Through a driver: the pool's own statements, a transaction's, a
+  // savepoint's and a session's.
+  const { driver } = recordingPool(2);
+  const failure = (run: () => Promise<unknown>) =>
+    run().then(
+      () => {
+        throw new Error("expected a failure");
+      },
+      (reason: unknown) => reason as QueryError,
+    );
+  const direct = await failure(() =>
+    driver.execute({ sql: "FAIL", parameters: [1, 2] }),
+  );
+
+  expect(direct).toBeInstanceOf(QueryError);
+  expect(direct.sql).toBe("FAIL");
+  expect(direct.parameters).toEqual([1, 2]);
+
+  const inTransaction = await failure(() =>
+    driver.transaction(async (transaction) => {
+      await transaction.execute(statement("SELECT 1"));
+      await transaction.transaction((savepoint) =>
+        savepoint.execute({ sql: "FAIL", parameters: ["inside"] }),
+      );
+    }),
+  );
+
+  expect(inTransaction.sql).toBe("FAIL");
+  expect(inTransaction.parameters).toEqual(["inside"]);
+  expect(
+    (
+      await failure(() =>
+        driver.session((session) =>
+          session.execute({ sql: "FAIL", parameters: ["session"] }),
+        ),
+      )
+    ).parameters,
+  ).toEqual(["session"]);
+
+  const begin = recordingPool(1, (sql) =>
+    sql === "BEGIN"
+      ? Object.assign(new Error("no"), { code: "25001" })
+      : undefined,
+  );
+
+  expect(
+    (await failure(() => begin.driver.transaction(async () => {}))).sql,
+  ).toBe("BEGIN");
+});
+
+test("a recorded call site replaces a database error's frames and follows Symmetria's own", async () => {
+  const before = callSites();
+
+  try {
+    callSites(true);
+
+    // Async functions, which keep their frames: Bun folds a function that
+    // only returns a call into its caller.
+    const site = await (async function applicationCode() {
+      const recorded = callSite();
+
+      await Promise.resolve();
+
+      return recorded;
+    })();
+
+    expect(site).toBeDefined();
+    // The library's own statements record nothing.
+    expect(withoutCallSite(() => callSite())).toBeUndefined();
+
+    const database = located(
+      queryError(Object.assign(new Error("refused"), { code: "23505" })),
+      site,
+    ) as Error;
+
+    expect(database.stack!.split("\n")[0]).toBe("UniqueViolation: refused");
+    expect(database.stack).toContain("applicationCode");
+    expect(database.stack).not.toContain("queryError");
+    expect(database.stack).not.toContain("callSite");
+
+    // Symmetria's own error keeps its frames; the site's follow, once.
+    const own = await (async function madeDeepInside() {
+      const error = new NotFoundError("symmetria: nothing", "users");
+
+      await Promise.resolve();
+
+      return error;
+    })();
+
+    located(own, site);
+    located(own, site);
+    expect(own.stack).toContain("madeDeepInside");
+    expect(own.stack!.split("applicationCode")).toHaveLength(2);
+
+    // An error the application threw is the application's.
+    const foreign = new Error("mine");
+    const stack = foreign.stack;
+
+    expect(located(foreign, site).stack).toBe(stack);
+    expect(located("text", site)).toBe("text");
+
+    // A site that is only where execution started gives way to the real one.
+    const started = await (async function startedByAnAwait() {
+      const recorded = callSite();
+
+      await Promise.resolve();
+
+      return recorded;
+    })();
+    const twice = queryError(
+      Object.assign(new Error("refused"), { code: "22012" }),
+    ) as Error;
+
+    located(twice, started, undefined, false);
+    expect(twice.stack).toContain("startedByAnAwait");
+    located(twice, site);
+    expect(twice.stack).toContain("applicationCode");
+    expect(twice.stack).not.toContain("startedByAnAwait");
+    located(twice, started);
+    expect(twice.stack).toContain("applicationCode");
+
+    callSites(false);
+    expect(callSite()).toBeUndefined();
+    expect(callSites("auto")).toBe(typeof Bun !== "undefined");
+  } finally {
+    callSites(before);
+  }
+});
+
+test("violated columns are read from the schema by the constraint's name, or not at all", () => {
+  const model = schema({
+    members: table({
+      id: int.auto,
+      email: text.unique,
+      nick: text.named("NICK").nullable,
+      team: int,
+      note: text.nullable,
+    })
+      .indexes(({ team, nick, email }) => ({
+        teamNick: index(team, nick.descending).unique,
+        lowered: index(sql<string>`lower(${email})`).unique,
+        plain: index(team),
+      }))
+      .checks((member) => ({
+        quoted: member.note.isNot('say "team"'),
+        ordered: member.team.atLeast(member.id),
+      })),
+  });
+  const members = model
+    .$snapshot()
+    .tables.find((entry) => entry.name === "members")!;
+  const columns = (kind: string, constraint?: string, column?: string) =>
+    violatedColumns(members, {
+      kind,
+      table: "members",
+      ...(constraint ? { constraint } : {}),
+      ...(column ? { column } : {}),
+    });
+
+  expect(columns("unique", "members_pkey")).toEqual(["id"]);
+  expect(columns("unique", "members_email_key")).toEqual(["email"]);
+  expect(columns("unique", "members_team_nick_idx")).toEqual(["team", "nick"]);
+  // An expression is no column, and an index that is not unique no key.
+  expect(columns("unique", "members_lowered_idx")).toBeUndefined();
+  expect(columns("unique", "members_plain_idx")).toBeUndefined();
+  expect(columns("unique", "made_by_hand")).toBeUndefined();
+  expect(columns("unique")).toBeUndefined();
+  expect(columns("not-null", undefined, "NICK")).toEqual(["nick"]);
+  expect(columns("not-null", undefined, "nowhere")).toBeUndefined();
+  // A quoted word inside a text is no column; two columns are both named.
+  expect(columns("check", "members_quoted_check")).toEqual(["note"]);
+  expect(columns("check", "members_ordered_check")).toEqual(["team", "id"]);
+  expect(columns("check", "members_other_check")).toBeUndefined();
+  expect(columns("exclusion", "members_email_key")).toBeUndefined();
+  expect(columns("foreign-key", "members_team_fkey")).toBeUndefined();
+  // Another table's constraint, even under the same name.
+  expect(
+    violatedColumns(members, {
+      kind: "unique",
+      table: "people",
+      constraint: "members_email_key",
+    }),
+  ).toBeUndefined();
+  expect(
+    violatedColumns(members, { kind: "unique", constraint: "members_pkey" }),
+  ).toBeUndefined();
 });
