@@ -489,7 +489,7 @@ describe.skipIf(!url)("migration engine on PostgreSQL", () => {
           "SELECT c.relname || '.' || a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND a.attnum > 0 AND (c.relname, a.attname) IN (('tasks', 'id'), ('tasks', 'priority'), ('tasks', 'rank'), ('tasks', 'ratio'), ('tasks', 'estimate'), ('tasks', 'parent_id'), ('tasks_labels', 'tasks_id'), ('labels', 'code')) ORDER BY 1",
           [namespace],
         );
-      const refused = async (statement: string, state: string) => {
+      const refused = async (statement: string, ...states: string[]) => {
         let code: string | undefined;
 
         try {
@@ -498,7 +498,10 @@ describe.skipIf(!url)("migration engine on PostgreSQL", () => {
           code = sqlState(error);
         }
 
-        expect([statement, code]).toEqual([statement, state]);
+        expect([
+          statement,
+          states.includes(code ?? "") ? "refused" : code,
+        ]).toEqual([statement, "refused"]);
       };
 
       await generateMigration({
@@ -596,7 +599,9 @@ describe.skipIf(!url)("migration engine on PostgreSQL", () => {
         "INSERT INTO tasks (title, rank) VALUES ('unranked', 0)",
         "23514",
       );
-      await refused("DELETE FROM tasks WHERE id = 1", "23503");
+      // A row that is still referenced: 23503, or 23001 from PostgreSQL 18 for
+      // a key that restricts the delete.
+      await refused("DELETE FROM tasks WHERE id = 1", "23503", "23001");
       await rows(
         "INSERT INTO tasks_labels (tasks_id, labels_id) VALUES (4, 2)",
       );
