@@ -98,6 +98,20 @@ export const readTableDetails = (options: CatalogOptions) =>
     ORDER BY relation.relname COLLATE "C"`,
   );
 
+/**
+ * The column positions `first` to `last` of an index, as a FROM item with one
+ * column, `position`. For generate_series() over a column's value PostgreSQL
+ * plans a thousand rows. That priced the statement below above jit_above_cost
+ * for a schema with a handful of indexes, so the server compiled it on every
+ * read: tens of milliseconds, and seconds on a slow machine, for a statement
+ * that runs in one. The limit is the most columns an index of this server can
+ * have, so it drops no row, and it is the number of rows the planner then
+ * counts on.
+ */
+const positions = (first: string, last: string): string =>
+  `(SELECT entry FROM generate_series(${first}, ${last}) entry
+          LIMIT current_setting('max_index_keys')::integer) AS series(position)`;
+
 /** Every non-primary-key index with its keys, ordering flags, INCLUDE columns and predicate. */
 export const readIndexDetails = (options: CatalogOptions) =>
   query<IndexDetailRow>(
@@ -105,11 +119,11 @@ export const readIndexDetails = (options: CatalogOptions) =>
     `SELECT relation.relname AS table_name, indexrelation.relname AS index_name,
       index.indisunique AS is_unique, COALESCE((to_jsonb(index)->>'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct, accessmethod.amname AS method,
       ARRAY(SELECT pg_get_indexdef(index.indexrelid, position, true)
-        FROM generate_series(1, index.indnkeyatts) position) AS keys,
+        FROM ${positions("1", "index.indnkeyatts")}) AS keys,
       ARRAY(SELECT index.indoption[position - 1]::integer
-        FROM generate_series(1, index.indnkeyatts) position) AS options,
+        FROM ${positions("1", "index.indnkeyatts")}) AS options,
       ARRAY(SELECT pg_get_indexdef(index.indexrelid, position, true)
-        FROM generate_series(index.indnkeyatts + 1, index.indnatts) position) AS included,
+        FROM ${positions("index.indnkeyatts + 1", "index.indnatts")}) AS included,
       ARRAY(SELECT CASE WHEN opclass.opcdefault THEN NULL ELSE opclass.opcname::text END
         FROM unnest(index.indclass::oid[]) WITH ORDINALITY classes(oid, position)
         JOIN pg_opclass opclass ON opclass.oid = classes.oid ORDER BY position) AS opclasses,
@@ -122,12 +136,12 @@ export const readIndexDetails = (options: CatalogOptions) =>
             FROM pg_attribute keycolumn WHERE keycolumn.attrelid = index.indrelid AND keycolumn.attnum = index.indkey[position - 1])
           WHEN strpos(pg_get_indexdef(index.indexrelid, 0, true), pg_get_indexdef(index.indexrelid, position, true) || ' COLLATE ') > 0 THEN collation_entry.collname::text
           ELSE NULL END
-        FROM generate_series(1, index.indnkeyatts) position
+        FROM ${positions("1", "index.indnkeyatts")}
         LEFT JOIN pg_collation collation_entry ON collation_entry.oid = index.indcollation[position - 1]
         ORDER BY position) AS collations,
       ARRAY(SELECT (SELECT array_to_string(keycolumn.attoptions, ', ') FROM pg_attribute keycolumn
           WHERE keycolumn.attrelid = index.indexrelid AND keycolumn.attnum = position)
-        FROM generate_series(1, index.indnkeyatts) position ORDER BY position) AS opclass_options,
+        FROM ${positions("1", "index.indnkeyatts")} ORDER BY position) AS opclass_options,
       indexrelation.reloptions::text[] AS reloptions,
       pg_get_expr(index.indpred, index.indrelid, true) AS predicate,
       pg_get_indexdef(index.indexrelid) AS definition

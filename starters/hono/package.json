@@ -12,10 +12,10 @@
   "dependencies": {
     "hono": "^5.0.2",
     "pg": "^8.23.1",
-    "symmetria": "4.3.1"
+    "symmetria": "4.3.2"
   },
   "devDependencies": {
-    "symmetria-kit": "4.3.1",
+    "symmetria-kit": "4.3.2",
     "@types/bun": "^1.4.3"
   }
 }

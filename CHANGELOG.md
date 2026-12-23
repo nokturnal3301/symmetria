@@ -6,10 +6,31 @@ crossing a major version, read its upgrade notes before updating.
 
 | Release line | Start here                                                                                      |
 | ------------ | ----------------------------------------------------------------------------------------------- |
-| 4.x          | [4.3.1](#431--2026-12-23) · [Upgrading to 4.3](#upgrading-1) · [Upgrading to 4.0](#upgrading-2) |
+| 4.x          | [4.3.2](#432--2026-12-23) · [Upgrading to 4.3](#upgrading-1) · [Upgrading to 4.0](#upgrading-2) |
 | 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)                                |
 | 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                                           |
 | 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)                                   |
+
+## 4.3.2 — 2026-12-23
+
+Kit reads a schema's indexes without making PostgreSQL compile the statement.
+Nothing changes in `symmetria` itself; update both packages together, as their
+versions are pinned to each other.
+
+### Kit
+
+- **`drift`, `pull`, `adopt` and `verify` no longer have PostgreSQL compile the
+  statement that reads a schema's indexes.** The statement asked for each column
+  position of each index through `generate_series()`, for which PostgreSQL plans
+  a thousand rows. That priced it above `jit_above_cost` for a schema with a
+  handful of indexes, so a server with JIT on, which is the default, compiled
+  the statement every time before running it: 24 ms where the statement itself
+  takes 2 ms on a laptop, and several times that on a small CI machine, for each
+  read of the database. The statement now tells the planner that an index has at
+  most `max_index_keys` columns, which is the server's own limit: it returns the
+  same rows and is priced about thirty times lower. It still passes the
+  threshold where the planner expects more than some 170 indexes in the schema.
+  No setting of the session or the server is changed.
 
 ## 4.3.1 — 2026-12-23
 

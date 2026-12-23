@@ -1131,6 +1131,85 @@ describe.skipIf(!url)("pull", () => {
       ).toEqual([]);
     }));
 
+  test("PostgreSQL prices no statement of pull or drift high enough to compile it with JIT", () =>
+    sandbox(async ({ driver, namespace, run }) => {
+      for (const statement of [
+        `CREATE TABLE authors (id integer PRIMARY KEY, email text NOT NULL, name text COLLATE "C")`,
+        `CREATE TABLE posts (id integer PRIMARY KEY, author_id integer NOT NULL REFERENCES authors (id), title text NOT NULL, body tsvector, tags text[], at timestamptz)`,
+        `CREATE UNIQUE INDEX authors_email_idx ON authors (lower(email)) WHERE email <> ''`,
+        `CREATE INDEX authors_name_idx ON authors (name DESC NULLS LAST, email text_pattern_ops) INCLUDE (id)`,
+        `CREATE INDEX posts_author_id_idx ON posts (author_id, at DESC)`,
+        `CREATE INDEX posts_body_idx ON posts USING gist (body tsvector_ops (siglen = 64))`,
+        `CREATE INDEX posts_tags_idx ON posts USING gin (tags)`,
+        `ALTER TABLE posts ENABLE ROW LEVEL SECURITY`,
+        `CREATE POLICY posts_own ON posts USING (author_id = 1)`,
+      ]) {
+        await run(statement);
+      }
+
+      const sent = new Map<string, readonly unknown[]>();
+      const execute: Driver["execute"] = (query) => {
+        sent.set(query.sql, query.parameters);
+
+        return driver.execute(query);
+      };
+
+      await pullSchema({ execute, metadataSchema: namespace });
+      await detectDrift({
+        execute,
+        snapshot: schema({ authors: { id: int, email: text } }).$snapshot(),
+        schemaName: namespace,
+        metadataSchema: namespace,
+        unmanaged: [
+          { table: "posts", rowSecurity: true, reason: "owner connects" },
+        ],
+      });
+
+      // jit_above_cost as PostgreSQL ships it. A statement priced above it is
+      // compiled before it runs, which takes longer than reading a catalog.
+      const threshold = 100_000;
+      const priced: { cost: number; rows: number; sql: string }[] = [];
+
+      for (const [statement, parameters] of sent) {
+        if (!/^\s*(?:SELECT|WITH)\b/i.test(statement)) {
+          continue;
+        }
+
+        const plan = normalizeResult(
+          await driver.execute({
+            sql: `EXPLAIN (FORMAT JSON) ${statement}`,
+            parameters: [...parameters],
+          }),
+        ).rows[0]?.["QUERY PLAN"];
+        const top = (
+          (typeof plan === "string" ? JSON.parse(plan) : plan) as {
+            Plan: { "Total Cost": number; "Plan Rows": number };
+          }[]
+        )[0]!.Plan;
+
+        priced.push({
+          cost: top["Total Cost"],
+          rows: top["Plan Rows"],
+          sql: statement.replace(/\s+/g, " ").trim().slice(0, 80),
+        });
+      }
+
+      expect(priced.length).toBeGreaterThan(10);
+      expect(priced.filter(({ cost }) => cost >= threshold)).toEqual([]);
+
+      // The statement that reads the indexes asks for each column position of
+      // each index. Its price for one index says whether a schema of fifty
+      // stays under the threshold, whatever the planner guesses of this one.
+      const indexes = priced.filter(({ sql }) =>
+        sql.includes("indexrelation.relname AS index_name"),
+      );
+
+      expect(indexes).toHaveLength(1);
+      expect(
+        (indexes[0]!.cost / Math.max(indexes[0]!.rows, 1)) * 50,
+      ).toBeLessThan(threshold);
+    }));
+
   test("the migration journal is never pulled", () =>
     sandbox(async ({ driver, namespace, run }) => {
       await run(`CREATE TABLE _symmetria_migrations (id text PRIMARY KEY)`);
