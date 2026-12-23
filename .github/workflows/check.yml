@@ -37,6 +37,9 @@ jobs:
           SITE_URL: ${{ vars.SITE_URL }}
           GOOGLE_SITE_VERIFICATION: ${{ vars.GOOGLE_SITE_VERIFICATION }}
       - run: bun run --cwd site check
+        env:
+          # The check reads the address the pages were built for.
+          SITE_URL: ${{ vars.SITE_URL }}
       - run: bun run --cwd vscode build
       - name: Upload documentation and playground
         if:
