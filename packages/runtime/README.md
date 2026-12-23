@@ -8,12 +8,12 @@ you would give to an ORM.
 
 **PostgreSQL 14+ · Node.js 24.11+ or Bun 1.4.4+ · ESM · MIT**
 
-[Playground](https://nokturnal3301.github.io/symmetria/playground.html) ·
-[First query](https://nokturnal3301.github.io/symmetria/first-query.html) ·
-[Query conventions](https://nokturnal3301.github.io/symmetria/guide.html#query-conventions)
-· [API reference](https://nokturnal3301.github.io/symmetria/reference.html) ·
+[Playground](https://symmetria.nokturnal.dev/playground.html) ·
+[First query](https://symmetria.nokturnal.dev/first-query.html) ·
+[Query conventions](https://symmetria.nokturnal.dev/guide.html#query-conventions)
+· [API reference](https://symmetria.nokturnal.dev/reference.html) ·
 [Symmetria Kit](https://www.npmjs.com/package/symmetria-kit) ·
-[Benchmarks](https://nokturnal3301.github.io/symmetria/#performance)
+[Benchmarks](https://symmetria.nokturnal.dev/#performance)
 
 **[Symmetria Kit](https://www.npmjs.com/package/symmetria-kit)** can import an
 existing PostgreSQL database, generate SQL migrations and test a rollback. Use
@@ -26,8 +26,8 @@ each returns the same rows, then times reads and writes on the same dataset.
 
 **[AI coding agents](#ai-coding-agents)** · The package ships a cheat sheet,
 `node_modules/symmetria/AGENTS.md`, and
-[llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) lists every guide
-as plain Markdown.
+[llms.txt](https://symmetria.nokturnal.dev/llms.txt) lists every guide as plain
+Markdown.
 
 ## Install
 
@@ -153,8 +153,8 @@ npx --package symmetria-kit symmetria migrate
 
 On Bun, use `bun add -d symmetria-kit` and `bunx --bun` in place of `npx`. If
 you already have tables,
-[import them with `pull`](https://nokturnal3301.github.io/symmetria/switching.html)
-before generating a migration.
+[import them with `pull`](https://symmetria.nokturnal.dev/switching.html) before
+generating a migration.
 
 ## Write and query
 
@@ -262,7 +262,7 @@ const labels = db.posts(({ title, editor }, { coalesce }) => ({
 
 Neither example post has an editor, so `await reviewed` returns `[]` and
 `await labels` returns both posts with `"Unassigned"`.
-[Switch between the filters](https://nokturnal3301.github.io/symmetria/guide.html#try-visibility)
+[Switch between the filters](https://symmetria.nokturnal.dev/guide.html#try-visibility)
 to compare the SQL and results.
 
 ## Reusable projections and aggregates
@@ -285,7 +285,7 @@ The same projection works at the top level and inside `author`. PostgreSQL sums
 `bigint` values as `numeric`, so Ada's total is the decimal string `"42"`. With
 no matching posts the sum is `null`. Individual `views` stay JavaScript
 `bigint`;
-[encode them as strings for JSON](https://nokturnal3301.github.io/symmetria/guide.html#6-keep-large-values-exact-at-the-json-boundary).
+[encode them as strings for JSON](https://symmetria.nokturnal.dev/guide.html#6-keep-large-values-exact-at-the-json-boundary).
 
 ## Enum mappings
 
@@ -334,11 +334,11 @@ must explicitly call `.all()`.
 
 ## Inspect and profile
 
-| Question                            | Tool                                                                                                                                                                                          |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Which SQL will run?                 | `feed.toSQL()` returns the statement and bound parameters without a connection.                                                                                                               |
-| What did PostgreSQL return?         | `await feed.inspect({ interactive: false })` returns a report. With Kit installed, `await feed.inspect()` opens the terminal inspector.                                                       |
-| Which calls make this request slow? | [Profile a request](https://nokturnal3301.github.io/symmetria/performance.html) or [export OpenTelemetry spans](https://nokturnal3301.github.io/symmetria/api-inspection.html#opentelemetry). |
+| Question                            | Tool                                                                                                                                                                      |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Which SQL will run?                 | `feed.toSQL()` returns the statement and bound parameters without a connection.                                                                                           |
+| What did PostgreSQL return?         | `await feed.inspect({ interactive: false })` returns a report. With Kit installed, `await feed.inspect()` opens the terminal inspector.                                   |
+| Which calls make this request slow? | [Profile a request](https://symmetria.nokturnal.dev/performance.html) or [export OpenTelemetry spans](https://symmetria.nokturnal.dev/api-inspection.html#opentelemetry). |
 
 ## Drivers
 
@@ -351,22 +351,22 @@ Both adapters preserve numeric precision, support transactions and stream
 results through cursors. Use `driver.session()` for work that needs the same
 server connection across statements. A transaction-mode pooler cannot provide
 that guarantee. With PgBouncer, check the
-[prepared statement and pool settings](https://nokturnal3301.github.io/symmetria/api-types.html#transaction-pooling-pgbouncer).
+[prepared statement and pool settings](https://symmetria.nokturnal.dev/api-types.html#transaction-pooling-pgbouncer).
 
 ## Capabilities
 
-| I need to…                                                    | Reference                                                                                                             |
-| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Map existing SQL names or join tables without a foreign key   | [Schemas and relations](https://nokturnal3301.github.io/symmetria/api-schema.html)                                    |
-| Model enums, JSON, constraints and indexes                    | [Columns and indexes](https://nokturnal3301.github.io/symmetria/api-columns.html)                                     |
-| Map every enum label to a result with `.match()`              | [Enum mappings](https://nokturnal3301.github.io/symmetria/api-select.html#enum-mappings)                              |
-| Batch reads, paginate or stream an export                     | [Relations and pagination](https://nokturnal3301.github.io/symmetria/api-reads.html)                                  |
-| Upsert rows, insert a graph or retry a transaction            | [Writes and transactions](https://nokturnal3301.github.io/symmetria/api-writes.html)                                  |
-| Rank or group results in PostgreSQL                           | [Aggregates, windows and CTEs](https://nokturnal3301.github.io/symmetria/api-analytics.html)                          |
-| Search by text, vectors or both                               | [Search and pgvector](https://nokturnal3301.github.io/symmetria/api-search.html)                                      |
-| Handle PostgreSQL failures and rejected values (`ValueError`) | [Error classes](https://nokturnal3301.github.io/symmetria/api-types.html#error-classes)                               |
-| Search text, change its case or join it                       | [Text methods](https://nokturnal3301.github.io/symmetria/api-analytics.html#text-methods)                             |
-| Compare with the database's clock                             | [Current time and intervals](https://nokturnal3301.github.io/symmetria/api-analytics.html#current-time-and-intervals) |
+| I need to…                                                    | Reference                                                                                                   |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Map existing SQL names or join tables without a foreign key   | [Schemas and relations](https://symmetria.nokturnal.dev/api-schema.html)                                    |
+| Model enums, JSON, constraints and indexes                    | [Columns and indexes](https://symmetria.nokturnal.dev/api-columns.html)                                     |
+| Map every enum label to a result with `.match()`              | [Enum mappings](https://symmetria.nokturnal.dev/api-select.html#enum-mappings)                              |
+| Batch reads, paginate or stream an export                     | [Relations and pagination](https://symmetria.nokturnal.dev/api-reads.html)                                  |
+| Upsert rows, insert a graph or retry a transaction            | [Writes and transactions](https://symmetria.nokturnal.dev/api-writes.html)                                  |
+| Rank or group results in PostgreSQL                           | [Aggregates, windows and CTEs](https://symmetria.nokturnal.dev/api-analytics.html)                          |
+| Search by text, vectors or both                               | [Search and pgvector](https://symmetria.nokturnal.dev/api-search.html)                                      |
+| Handle PostgreSQL failures and rejected values (`ValueError`) | [Error classes](https://symmetria.nokturnal.dev/api-types.html#error-classes)                               |
+| Search text, change its case or join it                       | [Text methods](https://symmetria.nokturnal.dev/api-analytics.html#text-methods)                             |
+| Compare with the database's clock                             | [Current time and intervals](https://symmetria.nokturnal.dev/api-analytics.html#current-time-and-intervals) |
 
 ## AI coding agents
 
@@ -374,7 +374,7 @@ A coding agent knows Prisma and Drizzle better than Symmetria and tends to write
 their API. This package ships a cheat sheet for it,
 `node_modules/symmetria/AGENTS.md`: one page of tested code for the installed
 version and the mistakes to avoid
-([read it online](https://nokturnal3301.github.io/symmetria/agents.md)).
+([read it online](https://symmetria.nokturnal.dev/agents.md)).
 
 With [Symmetria Kit](https://www.npmjs.com/package/symmetria-kit),
 `symmetria init` adds a short block of rules to your project's `AGENTS.md` and
@@ -389,12 +389,10 @@ A call in another library's shape, such as `where: { views: { gt: 10 } }` or
 `findMany()`, throws with the Symmetria form in its message.
 
 The documentation is published as text too:
-[llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) links every page
-as Markdown,
-[llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt) holds
+[llms.txt](https://symmetria.nokturnal.dev/llms.txt) links every page as
+Markdown, [llms-small.txt](https://symmetria.nokturnal.dev/llms-small.txt) holds
 the everyday parts in one file and
-[llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt) all of
-it.
+[llms-full.txt](https://symmetria.nokturnal.dev/llms-full.txt) all of it.
 
 ## License
 

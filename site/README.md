@@ -1,9 +1,8 @@
 # Documentation and SQL playground
 
-[Read the docs](https://nokturnal3301.github.io/symmetria/) ·
-[Try the playground](https://nokturnal3301.github.io/symmetria/playground.html)
-·
-[Explore the example schema](https://nokturnal3301.github.io/symmetria/schema.html)
+[Read the docs](https://symmetria.nokturnal.dev/) ·
+[Try the playground](https://symmetria.nokturnal.dev/playground.html) ·
+[Explore the example schema](https://symmetria.nokturnal.dev/schema.html)
 
 The site is built from Markdown in this repository. The homepage and playground
 compile TypeScript to SQL locally in the browser. You don't need PostgreSQL to
@@ -26,14 +25,14 @@ and reload the page. To use another port, start with
 
 ## Editing the documentation
 
-| Page                                                                      | Source                                                                                                                                                                                     |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Introduction                                                              | [Root README](../README.md) starting at the first second-level heading. The build supplies the introductory paragraph.                                                                     |
-| [First query](https://nokturnal3301.github.io/symmetria/first-query.html) | [Tutorial](content/first-query.md) and the first [playground sample](src/playground/samples.ts). The build compiles the SQL and parameters.                                                |
-| Guides                                                                    | [Core concepts](../docs/guide.md), [examples](../examples/README.md), [advanced recipes](../docs/advanced.md), [performance](../docs/performance.md) and [switching](../docs/switching.md) |
-| API catalog and chapters                                                  | [Shared reference](../docs/reference.md). [Chapter definitions](src/content.ts) assign headings to pages.                                                                                  |
-| Benchmark results                                                         | [Published report](../benchmarks/report/README.md), written by the benchmark publisher. The build supplies its opening sentence.                                                           |
-| Integrations                                                              | [Framework starters](../starters/README.md) and [VS Code](../vscode/README.md)                                                                                                             |
+| Page                                                            | Source                                                                                                                                                                                     |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Introduction                                                    | [Root README](../README.md) starting at the first second-level heading. The build supplies the introductory paragraph.                                                                     |
+| [First query](https://symmetria.nokturnal.dev/first-query.html) | [Tutorial](content/first-query.md) and the first [playground sample](src/playground/samples.ts). The build compiles the SQL and parameters.                                                |
+| Guides                                                          | [Core concepts](../docs/guide.md), [examples](../examples/README.md), [advanced recipes](../docs/advanced.md), [performance](../docs/performance.md) and [switching](../docs/switching.md) |
+| API catalog and chapters                                        | [Shared reference](../docs/reference.md). [Chapter definitions](src/content.ts) assign headings to pages.                                                                                  |
+| Benchmark results                                               | [Published report](../benchmarks/report/README.md), written by the benchmark publisher. The build supplies its opening sentence.                                                           |
+| Integrations                                                    | [Framework starters](../starters/README.md) and [VS Code](../vscode/README.md)                                                                                                             |
 
 Link between source files with relative Markdown paths. The build rewrites links
 to local pages, routes reference headings to their chapters and sends
@@ -58,16 +57,18 @@ The build also writes:
   checkout without history dates everything with its only commit, so CI fetches
   the full history.
 - `robots.txt`, which points to the sitemap. Crawlers only read this file at the
-  root of a host. Under `github.io/symmetria/` nobody requests it; submit the
-  sitemap in Search Console instead. It takes effect on a domain of its own.
+  root of a host, which is where the site's own domain serves it. A build for a
+  project path such as `github.io/symmetria/` writes a copy nobody requests;
+  submit the sitemap in Search Console instead.
 - `404.html`, which GitHub Pages serves for any missing address.
 
-The site's address lives in [`src/site.ts`](src/site.ts). To build for a custom
-domain, run `SITE_URL=https://example.dev/ bun run --cwd site build`, or set the
-repository variable `SITE_URL`. Links in the Markdown sources that use the old
-address keep working. To verify the site in Search Console with the "HTML tag"
-method, set the repository variable `GOOGLE_SITE_VERIFICATION` to the token. The
-home page then carries the tag.
+The site's address lives in [`src/site.ts`](src/site.ts). To build for another
+address, run `SITE_URL=https://example.dev/ bun run --cwd site build`, or set
+the repository variable `SITE_URL`. The site was first published at
+`nokturnal3301.github.io/symmetria/`, which now redirects to the domain; links
+in the Markdown sources that still use that address keep working. To verify the
+site in Search Console with the "HTML tag" method, set the repository variable
+`GOOGLE_SITE_VERIFICATION` to the token. The home page then carries the tag.
 
 The link preview image and the icons in `public/` are rendered from `art/` with
 `rsvg-convert` (`brew install librsvg`). Geist must be installed for the card's

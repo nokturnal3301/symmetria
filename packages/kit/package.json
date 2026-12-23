@@ -2,7 +2,7 @@
   "name": "symmetria-kit",
   "version": "4.3.2",
   "description": "PostgreSQL migrations CLI for Symmetria: schema diff, introspection, drift detection, schema browser and query profiler.",
-  "homepage": "https://nokturnal3301.github.io/symmetria/api-migrations.html",
+  "homepage": "https://symmetria.nokturnal.dev/api-migrations.html",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nokturnal3301/symmetria.git",

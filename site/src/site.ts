@@ -1,15 +1,17 @@
 // Build-time only: the browser bundles must not import this module.
-// The Markdown sources link to the first published address. Moving the site
-// to a custom domain is `SITE_URL=https://example.dev/` for one build, or a
-// new value here; the old address keeps resolving to local pages.
-const published = "https://nokturnal3301.github.io/symmetria/";
+// The Markdown sources link to the published address. Building for another
+// one is `SITE_URL=https://example.dev/` for one build, or a new value here.
+// The site was first published under github.io, which now redirects; links
+// to that address keep resolving to local pages.
+const published = "https://symmetria.nokturnal.dev/";
+const firstPublished = "https://nokturnal3301.github.io/symmetria/";
 
 export const siteUrl = new URL(process.env.SITE_URL || published).href.replace(
   /\/?$/,
   "/",
 );
 export const basePath = new URL(siteUrl).pathname;
-export const siteAliases = [...new Set([siteUrl, published])];
+export const siteAliases = [...new Set([siteUrl, published, firstPublished])];
 
 /** Strip a known site address from a URL, or return undefined for others. */
 export function sitePath(url: string) {

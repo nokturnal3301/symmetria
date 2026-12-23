@@ -1,12 +1,12 @@
 > Reading the Markdown source?
-> [Open the tutorial](https://nokturnal3301.github.io/symmetria/first-query.html)
-> to see the TypeScript and SQL the site builds from the
+> [Open the tutorial](https://symmetria.nokturnal.dev/first-query.html) to see
+> the TypeScript and SQL the site builds from the
 > [playground example](../src/playground/samples.ts).
 
 # Your first query
 
 Read up to ten published posts with their authors’ IDs and names. You can
-[try the query in the playground](https://nokturnal3301.github.io/symmetria/playground.html)
+[try the query in the playground](https://symmetria.nokturnal.dev/playground.html)
 before you install anything. It compiles TypeScript into PostgreSQL without
 connecting to a server.
 
@@ -41,7 +41,7 @@ Suppose Ada’s ID is `1`. A post with `author_id = 1` belongs to Ada:
   selects posts whose `author_id` is `1`. There is no `posts` column on `users`.
 
 In the
-[interactive schema](https://nokturnal3301.github.io/symmetria/index.html#show-schema),
+[interactive schema](https://symmetria.nokturnal.dev/index.html#show-schema),
 change `one` to `maybe` next to `author`. The SQL switches from `INNER JOIN` to
 `LEFT JOIN` so posts without an author still appear. Use the `</>` button to see
 the full declaration. This tutorial uses the required author.
@@ -95,8 +95,8 @@ after the relation: the alias `author` refers to the author’s row in `users`.
 | `limit: 10`               | Returns at most ten matching posts, even if more qualify.                               |
 
 > **Try it:** change `published: true` to `published: false` in the
-> [playground](https://nokturnal3301.github.io/symmetria/playground.html) and
-> press **Compile SQL**. The parameter changes, but the SQL still says `$1`. Now
+> [playground](https://symmetria.nokturnal.dev/playground.html) and press
+> **Compile SQL**. The parameter changes, but the SQL still says `$1`. Now
 > change `10` to `3` and compile again: this time the SQL itself changes to
 > `LIMIT 3`.
 
@@ -157,8 +157,8 @@ and close it when the server shuts down.
 
 Start from `users` to get one row per user, including those who haven’t written
 any posts. Try this in the
-[playground](https://nokturnal3301.github.io/symmetria/playground.html?example=1)
-by replacing the query below the table declarations:
+[playground](https://symmetria.nokturnal.dev/playground.html?example=1) by
+replacing the query below the table declarations:
 
 ```ts
 const query = db.users(({ name, posts }) => ({

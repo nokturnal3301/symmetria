@@ -313,6 +313,6 @@ symmetria adopt # and adopt, which records that migration as applied
 
 Do not guess from another library. Read the message of the error you got, print `query.toSQL()`,
 read this page in the installed package (`node_modules/symmetria/AGENTS.md`), or search the whole
-documentation in one file, <https://nokturnal3301.github.io/symmetria/llms-full.txt>.
+documentation in one file, <https://symmetria.nokturnal.dev/llms-full.txt>.
 
 <!-- prettier-ignore-end -->

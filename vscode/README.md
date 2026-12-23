@@ -2,8 +2,7 @@
 
 Inspect the PostgreSQL statement and bound parameters for a TypeScript query
 without opening a database connection. The extension uses the same compiler as
-the
-[browser playground](https://nokturnal3301.github.io/symmetria/playground.html).
+the [browser playground](https://symmetria.nokturnal.dev/playground.html).
 
 ## Install the extension
 

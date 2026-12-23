@@ -18,7 +18,7 @@ same terminal.
 
 - **Explore a database.** Import tables with `pull`, follow foreign keys in
   `inspect` and share a
-  [searchable schema map](https://nokturnal3301.github.io/symmetria/schema.html).
+  [searchable schema map](https://symmetria.nokturnal.dev/schema.html).
 - **Rehearse a release.** Review the SQL with `migrate --plan`, test an upgrade
   and rollback with `verify` and spot unexpected database changes with `drift`.
 - **Investigate a slow request.** Use `profile` to find the queries taking the
@@ -161,8 +161,8 @@ npx --package symmetria-kit symmetria status
 `adopt` verifies the live schema and records the baseline without executing its
 SQL. Run it on each matching existing database. Use `migrate` for a new database
 and for subsequent changes. See the
-[switching guide](https://nokturnal3301.github.io/symmetria/switching.html) and
-[import warnings](https://nokturnal3301.github.io/symmetria/api-deployment.html#review-pull-warnings).
+[switching guide](https://symmetria.nokturnal.dev/switching.html) and
+[import warnings](https://symmetria.nokturnal.dev/api-deployment.html#review-pull-warnings).
 
 ## Commands
 
@@ -254,9 +254,9 @@ below also work in package scripts and CI.
 | `--profile-token <token>` | Override `SYMMETRIA_PROFILE_TOKEN` for `profile` or `advise`.                 |
 
 See the
-[CLI reference](https://nokturnal3301.github.io/symmetria/api-migrations.html#cli-flags)
+[CLI reference](https://symmetria.nokturnal.dev/api-migrations.html#cli-flags)
 for config names and
-[exit codes](https://nokturnal3301.github.io/symmetria/api-migrations.html#json-output-and-exit-codes).
+[exit codes](https://symmetria.nokturnal.dev/api-migrations.html#json-output-and-exit-codes).
 
 ## Deployment controls
 
@@ -312,7 +312,7 @@ where a later failure can leave earlier statements applied.
 
 `repair` checks the state you restored. It does not undo partial SQL for you.
 See
-[online migrations and recovery](https://nokturnal3301.github.io/symmetria/api-deployment.html#online-ddl-and-recovery)
+[online migrations and recovery](https://symmetria.nokturnal.dev/api-deployment.html#online-ddl-and-recovery)
 for choosing a snapshot or verification server.
 
 <picture>
@@ -356,9 +356,9 @@ of the project are skipped with a note. None of this stops `init` from creating
 the project. The rules point to the cheat sheet of the installed version,
 `node_modules/symmetria/AGENTS.md`; `node_modules/symmetria-kit/AGENTS.md`
 covers the migration commands. The documentation is also published as text for
-agents: [llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt),
-[llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt) and
-[llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt).
+agents: [llms.txt](https://symmetria.nokturnal.dev/llms.txt),
+[llms-small.txt](https://symmetria.nokturnal.dev/llms-small.txt) and
+[llms-full.txt](https://symmetria.nokturnal.dev/llms-full.txt).
 
 ## Schema diagrams
 
@@ -371,7 +371,7 @@ npx --package symmetria-kit symmetria graph schema.md
 Open `schema.html` directly to search columns and follow foreign keys in either
 direction. The Markdown file contains a Mermaid diagram GitHub can render.
 Without a filename `graph` prints Mermaid to the terminal.
-[Explore an example](https://nokturnal3301.github.io/symmetria/schema.html).
+[Explore an example](https://symmetria.nokturnal.dev/schema.html).
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/nokturnal3301/symmetria/main/docs/assets/kit-schema.png">
@@ -427,8 +427,8 @@ the read.
 ### Trace a request
 
 For a whole request,
-[start the profiler](https://nokturnal3301.github.io/symmetria/performance.html)
-and set `SYMMETRIA_PROFILE_TOKEN` in the CLI terminal to the token returned by
+[start the profiler](https://symmetria.nokturnal.dev/performance.html) and set
+`SYMMETRIA_PROFILE_TOKEN` in the CLI terminal to the token returned by
 `profiler.serve()`.
 
 ```sh
@@ -471,7 +471,7 @@ try {
 `pullSchema()` returns TypeScript and warnings without writing files.
 `loadMigrationState()` returns the SQL chain, current snapshot and optional undo
 record. See the
-[migration APIs](https://nokturnal3301.github.io/symmetria/api-deployment.html#migration-apis-and-test-databases)
+[migration APIs](https://symmetria.nokturnal.dev/api-deployment.html#migration-apis-and-test-databases)
 for generation, verification and drift checks.
 
 ## Isolated test databases

@@ -7,7 +7,7 @@ marked for Node.js.
 ## Compare queries in the browser
 
 In the
-[interactive schema](https://nokturnal3301.github.io/symmetria/index.html#show-schema),
+[interactive schema](https://symmetria.nokturnal.dev/index.html#show-schema),
 select `authorId` to see where PostgreSQL reads `author_id`. Select `author` to
 see the join to `users`. Switch to **Nested read** to follow the same link in
 reverse, from a user to their posts.
@@ -15,13 +15,13 @@ reverse, from a user to their posts.
 Switch between three versions of a query and watch which of four sample posts
 match. Open **Inspect SQL and parameters** to see what changed.
 
-| Question                                   | Interactive example                                                                            |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| Does a minimum of zero count as a filter?  | [Optional filters](https://nokturnal3301.github.io/symmetria/api-reads.html#try-filters)       |
-| How do I hide a name but keep the post?    | [Filter a field or a row](https://nokturnal3301.github.io/symmetria/guide.html#try-visibility) |
-| What happens to posts without an editor?   | [Left and inner joins](https://nokturnal3301.github.io/symmetria/guide.html#try-joins)         |
-| Does the order of the words matter?        | [Text search](https://nokturnal3301.github.io/symmetria/api-search.html#try-search)            |
-| Is a missing key different from JSON null? | [JSON comparisons](https://nokturnal3301.github.io/symmetria/api-columns.html#try-json)        |
+| Question                                   | Interactive example                                                                  |
+| ------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Does a minimum of zero count as a filter?  | [Optional filters](https://symmetria.nokturnal.dev/api-reads.html#try-filters)       |
+| How do I hide a name but keep the post?    | [Filter a field or a row](https://symmetria.nokturnal.dev/guide.html#try-visibility) |
+| What happens to posts without an editor?   | [Left and inner joins](https://symmetria.nokturnal.dev/guide.html#try-joins)         |
+| Does the order of the words matter?        | [Text search](https://symmetria.nokturnal.dev/api-search.html#try-search)            |
+| Is a missing key different from JSON null? | [JSON comparisons](https://symmetria.nokturnal.dev/api-columns.html#try-json)        |
 
 ## Run the examples locally
 

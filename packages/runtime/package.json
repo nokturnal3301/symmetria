@@ -2,7 +2,7 @@
   "name": "symmetria",
   "version": "4.3.2",
   "description": "Type-safe, SQL-first PostgreSQL query builder and ORM alternative for TypeScript: schema, relations, nested reads, migrations. Node.js and Bun.",
-  "homepage": "https://nokturnal3301.github.io/symmetria/",
+  "homepage": "https://symmetria.nokturnal.dev/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nokturnal3301/symmetria.git",

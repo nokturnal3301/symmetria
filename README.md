@@ -12,9 +12,9 @@
 
 <p align="center">
   <a href="#get-started">Get started</a> ·
-  <a href="https://nokturnal3301.github.io/symmetria/playground.html">Playground</a> ·
-  <a href="https://nokturnal3301.github.io/symmetria/">Documentation</a> ·
-  <a href="https://nokturnal3301.github.io/symmetria/reference.html">API reference</a> ·
+  <a href="https://symmetria.nokturnal.dev/playground.html">Playground</a> ·
+  <a href="https://symmetria.nokturnal.dev/">Documentation</a> ·
+  <a href="https://symmetria.nokturnal.dev/reference.html">API reference</a> ·
   <a href="examples/README.md">Examples</a>
 </p>
 
@@ -36,14 +36,14 @@ each and their tags.
 
 **[AI coding agents](#ai-coding-agents)** · `symmetria init` writes Symmetria's
 rules into `AGENTS.md`, the package ships a cheat sheet, and
-[llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) lists every guide
-as plain Markdown.
+[llms.txt](https://symmetria.nokturnal.dev/llms.txt) lists every guide as plain
+Markdown.
 
 ## Schema and query
 
 One user can write many posts. Each post has one author. Start with the same two
 tables as the
-[playground](https://nokturnal3301.github.io/symmetria/playground.html?example=1):
+[playground](https://symmetria.nokturnal.dev/playground.html?example=1):
 
 ```ts
 import { schema, table, int, text, many, one, bool, bigint } from "symmetria";
@@ -128,11 +128,10 @@ nested array, including `views: bigint`.
 
 ## Get started
 
-Try the
-[nested read](https://nokturnal3301.github.io/symmetria/playground.html?example=1)
+Try the [nested read](https://symmetria.nokturnal.dev/playground.html?example=1)
 without installing anything. The
-[first query tutorial](https://nokturnal3301.github.io/symmetria/first-query.html)
-walks through the generated SQL for a join.
+[first query tutorial](https://symmetria.nokturnal.dev/first-query.html) walks
+through the generated SQL for a join.
 
 For a local project, use **PostgreSQL 14+** and **Node.js 24.11+ or Bun
 1.4.4+**. In an ESM project, install the runtime, PostgreSQL driver and Kit with
@@ -439,7 +438,7 @@ live trace or a saved PostgreSQL plan.
 </details>
 
 Use `symmetria graph schema.html` to share a
-[searchable offline map](https://nokturnal3301.github.io/symmetria/schema.html).
+[searchable offline map](https://symmetria.nokturnal.dev/schema.html).
 
 ### Migrations you can read
 
@@ -516,13 +515,12 @@ their API. Four things keep it on track:
   `where: { views: { gt: 10 } }` or `findMany()`, throws with the Symmetria form
   in its message.
 - **The documentation as text.**
-  [llms.txt](https://nokturnal3301.github.io/symmetria/llms.txt) links every
-  page as Markdown.
-  [llms-small.txt](https://nokturnal3301.github.io/symmetria/llms-small.txt)
+  [llms.txt](https://symmetria.nokturnal.dev/llms.txt) links every page as
+  Markdown. [llms-small.txt](https://symmetria.nokturnal.dev/llms-small.txt)
   holds setup, the core concepts and the everyday reference in one file of about
   28,000 tokens, and
-  [llms-full.txt](https://nokturnal3301.github.io/symmetria/llms-full.txt) the
-  whole documentation.
+  [llms-full.txt](https://symmetria.nokturnal.dev/llms-full.txt) the whole
+  documentation.
 
 ## Search, vectors and tables without keys
 

@@ -4,9 +4,9 @@
 [Advanced recipes](advanced.md) · [Runnable examples](../examples/README.md)
 
 Start with [installation](../README.md#get-started) or
-[compile your first query](https://nokturnal3301.github.io/symmetria/first-query.html).
+[compile your first query](https://symmetria.nokturnal.dev/first-query.html).
 Use the links below to jump within this file, or
-[search the reference by task](https://nokturnal3301.github.io/symmetria/reference.html).
+[search the reference by task](https://symmetria.nokturnal.dev/reference.html).
 
 | Task                           | Sections                                                                                                                                                                                                                                                           |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -6937,9 +6937,9 @@ for execution, `--plan` and lint alike.
 ### Schema diagrams
 
 Use `symmetria graph schema.html` to generate a searchable, standalone browser.
-[Open the example schema](https://nokturnal3301.github.io/symmetria/schema.html)
-and click a relation to focus on that table and its neighbours. `--compact`
-collapses the initial column lists. Use `--force` to replace an existing file.
+[Open the example schema](https://symmetria.nokturnal.dev/schema.html) and click
+a relation to focus on that table and its neighbours. `--compact` collapses the
+initial column lists. Use `--force` to replace an existing file.
 
 `symmetria graph [file]` renders the declared schema, or the latest migration
 snapshot when the config declares none, as a Mermaid `erDiagram`. Without a file
