@@ -5,6 +5,7 @@ import {
   schema,
   table,
   customType,
+  bigint,
   int,
   text,
   bool,
@@ -629,6 +630,150 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
     }
   });
 
+  test("a default written as NULL with a type has no drift where PostgreSQL stores none", async () => {
+    // PostgreSQL keeps no default that is the constant NULL of the column's
+    // own type (NULL::integer), and keeps one that needs a conversion
+    // (NULL::numeric(10, 2), NULL::integer for a bigint).
+    const model = schema({
+      items: table({
+        id: int.auto,
+        amount: int.nullable.default(sql`NULL::integer`),
+        note: text.nullable.default(sql`CAST(NULL AS text)`),
+        price: numeric(10, 2).nullable.default(sql`NULL::numeric(10, 2)`),
+        total: bigint.nullable.default(sql`NULL::integer`),
+        kept: int.nullable.default(sql`nullif(1, 2)`),
+      }),
+    });
+    const fixture = await testDatabase({ url: databaseUrl!, schema: model });
+    const drift = () =>
+      detectDrift({
+        execute: fixture.driver.execute,
+        snapshot: model.$snapshot(),
+        schemaName: fixture.namespace,
+      });
+    const stored = async () =>
+      normalizeResult(
+        await fixture.driver.execute({
+          sql: `SELECT a.attname AS name FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = 'items'::regclass AND a.attidentity = '' ORDER BY 1`,
+          parameters: [],
+        }),
+      ).rows.map((row) => row.name);
+
+    try {
+      expect(await stored()).toEqual(["kept", "price", "total"]);
+      expect(await drift()).toEqual([]);
+      // A default the database really lacks is still reported.
+      await fixture.driver.execute({
+        sql: `ALTER TABLE "items" ALTER COLUMN "kept" DROP DEFAULT`,
+        parameters: [],
+      });
+      expect(await drift()).toEqual([
+        {
+          kind: "default-mismatch",
+          table: "items",
+          column: "kept",
+          expected: "nullif(1, 2)",
+        },
+      ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("a declared default PostgreSQL cannot read is reported where the database has none, not thrown", async () => {
+    // The database is behind the schema: the columns have no default yet,
+    // and the sequence one default calls does not exist. Asking PostgreSQL
+    // whether such a default is a typed NULL failed the whole comparison
+    // with its error (42P01, 22008, 22012). So did one that only begins
+    // like a typed NULL, and a NULL of a type PostgreSQL refuses (22012,
+    // 22023). A NULL of another type than the column's is a default
+    // PostgreSQL stores, with its cast: missing, it is reported as well.
+    const applied = schema({
+      orders: table({
+        id: int.auto,
+        number: int.nullable,
+        day: date.nullable,
+        share: int.nullable,
+        open: bool.nullable,
+        code: text.nullable,
+        label: text.nullable,
+        wide: int.nullable,
+        plain: int.nullable,
+      }),
+    });
+    const declared = schema({
+      orders: table({
+        id: int.auto,
+        number: int.nullable.default(sql`nextval('order_numbers')`),
+        day: date.nullable.default(sql`'2024-13-45'`),
+        share: int.nullable.default(sql`1/0`),
+        open: bool.nullable.default(
+          sql`NULL::integer IS NOT DISTINCT FROM mod(1, 0)`,
+        ),
+        code: text.nullable.default(sql`NULL::varchar(0)`),
+        label: text.nullable.default(sql`NULL::integer::text`),
+        wide: int.nullable.default(sql`NULL::bigint`),
+        plain: int.nullable.default(sql`(NULL)::int4`),
+      }),
+    });
+    const fixture = await testDatabase({ url: databaseUrl!, schema: applied });
+
+    try {
+      expect(
+        await detectDrift({
+          execute: fixture.driver.execute,
+          snapshot: declared.$snapshot(),
+          schemaName: fixture.namespace,
+        }),
+      ).toEqual([
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "number",
+          expected: "nextval('order_numbers')",
+        },
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "day",
+          expected: "'2024-13-45'",
+        },
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "share",
+          expected: "1/0",
+        },
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "open",
+          expected: "NULL::integer IS NOT DISTINCT FROM mod(1, 0)",
+        },
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "code",
+          expected: "NULL::varchar(0)",
+        },
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "label",
+          expected: "NULL::integer::text",
+        },
+        {
+          kind: "default-mismatch",
+          table: "orders",
+          column: "wide",
+          expected: "NULL::bigint",
+        },
+      ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("DEFAULT CURRENT_TIMESTAMP is .now, and another default is still drift", async () => {
     const model = schema({
       events: { id: int.auto, at: timestamptz.now, later: timestamptz.now },
@@ -658,6 +803,55 @@ describe.skipIf(!databaseUrl)("PostgreSQL drift definitions", () => {
           expected: "now()",
           actual: "clock_timestamp()",
         },
+      ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("the partitions of a table are not extra tables; an undeclared table and an INHERITS child are", async () => {
+    // `pull` declares a partitioned table by its parent alone. Before, every
+    // partition was an extra table: `drift --strict` failed after each new
+    // partition, and `adopt` refused the database.
+    const model = schema({
+      marker: { id: int },
+      events: table({ id: int, at: int }).primaryKey((entry) => [
+        entry.id,
+        entry.at,
+      ]),
+    });
+    const fixture = await testDatabase({
+      url: databaseUrl!,
+      schema: schema({ marker: { id: int } }),
+    });
+    const run = (statement: string) =>
+      fixture.driver.execute({ sql: statement, parameters: [] });
+    const drift = () =>
+      detectDrift({
+        execute: fixture.driver.execute,
+        snapshot: model.$snapshot(),
+        schemaName: fixture.namespace,
+      });
+
+    try {
+      for (const statement of [
+        `CREATE TABLE events (id integer NOT NULL, at integer NOT NULL, CONSTRAINT events_pkey PRIMARY KEY (id, at)) PARTITION BY RANGE (at)`,
+        `CREATE TABLE events_low PARTITION OF events FOR VALUES FROM (0) TO (100)`,
+        // A partition that is partitioned again, and a default one.
+        `CREATE TABLE events_high PARTITION OF events FOR VALUES FROM (100) TO (200) PARTITION BY RANGE (at)`,
+        `CREATE TABLE events_high_a PARTITION OF events_high FOR VALUES FROM (100) TO (150)`,
+        `CREATE TABLE events_rest PARTITION OF events DEFAULT`,
+      ]) {
+        await run(statement);
+      }
+
+      expect(await drift()).toEqual([]);
+
+      await run(`CREATE TABLE notes (id integer)`);
+      await run(`CREATE TABLE notes_child () INHERITS (notes)`);
+      expect(await drift()).toEqual([
+        { kind: "extra-table", table: "notes" },
+        { kind: "extra-table", table: "notes_child" },
       ]);
     } finally {
       await fixture.close();

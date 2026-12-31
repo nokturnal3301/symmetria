@@ -7,8 +7,9 @@
  */
 import { normalizeResult } from "symmetria/internal";
 import {
+  applicationRelation as filter,
+  notExtensionMember,
   readCatalog,
-  readExtensions,
   type CatalogOptions,
 } from "../migrations/catalog";
 
@@ -70,8 +71,42 @@ const query = async <Row>(
     }),
   ).rows as Row[];
 
-const filter =
-  "namespace.nspname = COALESCE($1, current_schema()) AND NOT (namespace.nspname = $2 AND relation.relname = $3)";
+/**
+ * A database can host many unrelated applications, and even extensions
+ * installed only on one database of the server (pg_cron). Replay only what
+ * the pulled tables need. Columns and indexes depend on their types and
+ * operator classes; defaults, generated expressions and checks have their
+ * own dependencies. A type's automatically created array belongs to the
+ * extension through its element type.
+ */
+const tableExtensions = async (
+  options: CatalogOptions,
+  tables: string[],
+): Promise<{ name: string; schema: string }[]> =>
+  normalizeResult(
+    await options.execute({
+      sql: `WITH tables AS (
+      SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = COALESCE($1, current_schema()) AND c.relname = ANY($2::text[])
+    ), objects AS (
+      SELECT 'pg_class'::regclass AS classid, oid AS objid FROM tables
+      UNION ALL SELECT 'pg_class'::regclass, indexrelid FROM pg_index JOIN tables ON indrelid = tables.oid
+      UNION ALL SELECT 'pg_attrdef'::regclass, a.oid FROM pg_attrdef a JOIN tables ON adrelid = tables.oid
+      UNION ALL SELECT 'pg_constraint'::regclass, c.oid FROM pg_constraint c JOIN tables ON conrelid = tables.oid
+    ), used AS (
+      SELECT d.refclassid, d.refobjid FROM objects o JOIN pg_depend d USING (classid, objid)
+      UNION ALL SELECT 'pg_type'::regclass, t.oid FROM tables
+        JOIN pg_attribute a ON a.attrelid = tables.oid AND a.attnum > 0 AND NOT a.attisdropped
+        JOIN pg_type t ON t.typarray = a.atttypid
+    )
+    SELECT DISTINCT e.extname COLLATE "C" AS name, n.nspname AS schema
+    FROM used u JOIN pg_depend m ON m.classid = u.refclassid AND m.objid = u.refobjid
+    JOIN pg_extension e ON m.refclassid = 'pg_extension'::regclass AND m.refobjid = e.oid
+    JOIN pg_namespace n ON n.oid = e.extnamespace
+    WHERE m.deptype = 'e' AND e.extname <> 'plpgsql' ORDER BY 1`,
+      parameters: [options.schemaName ?? null, tables],
+    }),
+  ).rows as { name: string; schema: string }[];
 
 /** Physical column order and generated-column markers; kept apart from readCatalog, whose rows are compared across databases. */
 export const readColumnLayout = (options: CatalogOptions) =>
@@ -181,10 +216,6 @@ export type UndeclaredObjectRow = {
   definition: string;
 };
 
-const notExtensionMember = (catalog: string, oid: string): string =>
-  `NOT EXISTS (SELECT 1 FROM pg_depend dependency
-    WHERE dependency.classid = '${catalog}'::regclass AND dependency.objid = ${oid} AND dependency.deptype = 'e')`;
-
 export const readUndeclaredObjects = (options: CatalogOptions) =>
   query<UndeclaredObjectRow>(
     options,
@@ -194,8 +225,6 @@ export const readUndeclaredObjects = (options: CatalogOptions) =>
         pg_get_viewdef(relation.oid, true) AS definition
       FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
       WHERE ${filter} AND relation.relkind IN ('v', 'm')
-        AND NOT EXISTS (SELECT 1 FROM pg_depend dependency
-          WHERE dependency.objid = relation.oid AND dependency.deptype = 'e')
       UNION ALL
       SELECT 'trigger', trigger.tgname, relation.relname, pg_get_triggerdef(trigger.oid, true)
       FROM pg_trigger trigger JOIN pg_class relation ON relation.oid = trigger.tgrelid
@@ -213,7 +242,6 @@ export const readUndeclaredObjects = (options: CatalogOptions) =>
       JOIN pg_foreign_table foreign_table ON foreign_table.ftrelid = relation.oid
       JOIN pg_foreign_server server ON server.oid = foreign_table.ftserver
       WHERE ${filter} AND relation.relkind = 'f'
-        AND ${notExtensionMember("pg_class", "relation.oid")}
       UNION ALL
       SELECT 'inheritance', relation.relname, relation.relname, parent.relname::text
       FROM pg_inherits inheritance JOIN pg_class relation ON relation.oid = inheritance.inhrelid
@@ -278,7 +306,6 @@ export const readSequences = (options: CatalogOptions) =>
     LEFT JOIN pg_class owner ON owner.oid = ownership.refobjid
     LEFT JOIN pg_attribute attribute ON attribute.attrelid = ownership.refobjid AND attribute.attnum = ownership.refobjsubid
     WHERE ${filter} AND relation.relkind = 'S'
-      AND ${notExtensionMember("pg_class", "relation.oid")}
     ORDER BY relation.relname COLLATE "C"`,
   );
 
@@ -374,7 +401,6 @@ export const readPullCatalog = async (
   const layout = await readColumnLayout(options);
   const details = await readTableDetails(options);
   const indexDetails = await readIndexDetails(options);
-  const extensions = await readExtensions(options);
   const undeclared = await readUndeclaredObjects(options);
   const sequences = await readSequences(options);
   const otherSchemas = await readOtherSchemas(options);
@@ -387,7 +413,12 @@ export const readPullCatalog = async (
   ): Row[] =>
     rows.filter((row) => !ignoreTables.has(row.table_name ?? row.name ?? ""));
 
+  const tables = kept(catalog.tables);
   const columns = kept(catalog.columns);
+  const extensions = await tableExtensions(
+    options,
+    tables.map((table) => table.name),
+  );
   const ignoredEnumerations = new Set(
     catalog.columns
       .filter(
@@ -400,7 +431,7 @@ export const readPullCatalog = async (
   );
 
   return {
-    tables: kept(catalog.tables),
+    tables,
     columns,
     constraints: kept(catalog.constraints),
     indexes: kept(catalog.indexes),

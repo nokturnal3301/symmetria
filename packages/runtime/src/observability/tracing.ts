@@ -323,8 +323,26 @@ const leading = (sql: string): Summary | undefined => {
   }
 
   let depth = 0;
+  // How far into IS [NOT] DISTINCT the tokens just read are: 1 after IS,
+  // 2 after DISTINCT. The FROM that follows compares two values and names
+  // no table (`SELECT a IS DISTINCT FROM b … FROM t`).
+  let distinct = 0;
 
   for (let kind = scan(sql, cursor); kind !== END; kind = scan(sql, cursor)) {
+    const comparing = distinct === 2;
+
+    distinct =
+      kind !== WORD
+        ? 0
+        : spells(sql, cursor.start, cursor.end, "IS")
+          ? 1
+          : distinct === 1 && spells(sql, cursor.start, cursor.end, "NOT")
+            ? 1
+            : distinct === 1 &&
+                spells(sql, cursor.start, cursor.end, "DISTINCT")
+              ? 2
+              : 0;
+
     if (kind === OPEN) {
       depth += 1;
     } else if (kind === CLOSE) {
@@ -336,7 +354,7 @@ const leading = (sql: string): Summary | undefined => {
         return undefined;
       }
 
-      if (isOwnKeyword(sql, start, end)) {
+      if (!comparing && isOwnKeyword(sql, start, end)) {
         const next = scan(sql, cursor);
 
         // A derived table: its own table is the statement's.
@@ -629,7 +647,12 @@ const analyze = (sql: string): Summary => {
         }
       } else if (
         !owns.has(frame) &&
-        isOwnKeyword(sql, starts[index]!, ends[index]!)
+        isOwnKeyword(sql, starts[index]!, ends[index]!) &&
+        // IS [NOT] DISTINCT FROM compares two values and names no table.
+        !(
+          is(index - 1, "DISTINCT") &&
+          (is(index - 2, "IS") || (is(index - 2, "NOT") && is(index - 3, "IS")))
+        )
       ) {
         const next = index + 1;
 

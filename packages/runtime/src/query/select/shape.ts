@@ -937,11 +937,16 @@ export const applyShape = (
     context.options = false;
   }
 
+  // A promise has a `then` that is a plain function. A row returned whole
+  // has one too when a relation is named `then` (the foreign-key column
+  // `then_id`): its handle is a function that answers for the relation.
   if (
     !result ||
     typeof result !== "object" ||
     Array.isArray(result) ||
-    (typeof result.then === "function" && !(QUERY_PLAN in result.then))
+    (typeof result.then === "function" &&
+      !(QUERY_PLAN in result.then) &&
+      !(RELATION_SOURCE in result.then))
   ) {
     throw new Error(
       "symmetria: a shape callback must synchronously return an object",

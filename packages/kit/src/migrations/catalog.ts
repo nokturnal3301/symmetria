@@ -12,6 +12,13 @@ export type CatalogOptions = {
   metadataTable?: string;
   /** Tables left out of the catalog, like the journal: other tools' tables. */
   ignoreTables?: readonly string[];
+  /**
+   * The tables the schema declares. With it, a partition of a table of the
+   * same schema is left out as well: it holds its parent's rows, the schema
+   * declares the parent, and new partitions come and go with the data. A
+   * partition the schema declares by itself is still read.
+   */
+  declaredTables?: readonly string[];
 };
 export type CatalogConstraint = {
   table_name: string;
@@ -55,6 +62,17 @@ export const readExtensions = async (
     }),
   ).rows as { name: string; schema: string }[];
 
+export const notExtensionMember = (catalog: string, oid: string): string =>
+  `NOT EXISTS (SELECT 1 FROM pg_depend dependency
+    WHERE dependency.classid = '${catalog}'::regclass AND dependency.objid = ${oid} AND dependency.deptype = 'e')`;
+
+/** Tables supplied by an extension (e.g. PostGIS spatial_ref_sys) are created
+ * by the extension, not by the application. Neither pull nor replay should
+ * treat their columns, indexes or rules as application objects. */
+export const applicationRelation = `namespace.nspname = COALESCE($1, current_schema())
+  AND NOT (namespace.nspname = $2 AND relation.relname = $3)
+  AND ${notExtensionMember("pg_class", "relation.oid")}`;
+
 /** Stable catalog representation for drift, replay verification and rollback checks. */
 export const readCatalog = async (options: CatalogOptions) => {
   const query = async <Row>(sql: string): Promise<Row[]> =>
@@ -69,11 +87,17 @@ export const readCatalog = async (options: CatalogOptions) => {
       }),
     ).rows as Row[];
 
-  const filter =
-    "namespace.nspname = COALESCE($1, current_schema()) AND NOT (namespace.nspname = $2 AND relation.relname = $3)";
-  const tables = await query<{ name: string }>(
-    `SELECT relation.relname AS name FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE ${filter} AND relation.relkind IN ('r', 'p') ORDER BY relation.relname COLLATE "C"`,
+  const filter = applicationRelation;
+  const listed = await query<{ name: string; partition: boolean }>(
+    `SELECT relation.relname AS name,
+      (relation.relispartition AND EXISTS (
+        SELECT 1 FROM pg_inherits link JOIN pg_class parent ON parent.oid = link.inhparent
+        WHERE link.inhrelid = relation.oid AND parent.relnamespace = relation.relnamespace
+      )) AS partition
+    FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE ${filter} AND relation.relkind IN ('r', 'p') ORDER BY relation.relname COLLATE "C"`,
   );
+  const tables = listed.map(({ name }) => ({ name }));
+  const declared = options.declaredTables && new Set(options.declaredTables);
   const columns = await query<{
     table_name: string;
     column_name: string;
@@ -147,8 +171,16 @@ export const readCatalog = async (options: CatalogOptions) => {
     FROM pg_type typ JOIN pg_namespace namespace ON namespace.oid = typ.typnamespace
     JOIN pg_enum enum ON enum.enumtypid = typ.oid
     WHERE namespace.nspname = COALESCE($1, current_schema()) AND $2::text IS NOT NULL AND $3::text IS NOT NULL
+      AND ${notExtensionMember("pg_type", "typ.oid")}
     GROUP BY typ.typname ORDER BY typ.typname COLLATE "C"`);
-  const ignored = new Set(options.ignoreTables ?? []);
+  const ignored = new Set([
+    ...(options.ignoreTables ?? []),
+    ...(declared
+      ? listed.flatMap(({ name, partition }) =>
+          partition && !declared.has(name) ? [name] : [],
+        )
+      : []),
+  ]);
 
   const kept = <Row extends { name?: string; table_name?: string }>(
     rows: Row[],

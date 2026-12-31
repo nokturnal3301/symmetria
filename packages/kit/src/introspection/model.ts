@@ -566,6 +566,15 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
     const columnKeys = new Set(table.columnKeys.values());
     // A column can carry several foreign keys; the schema declares one.
     const candidates = new Map<string, PendingReference[]>();
+    const kept = (constraint: CatalogConstraint, reason: string): void =>
+      warn({
+        code: "foreign-key",
+        table: table.sqlName,
+        column: constraint.columns.join(", "),
+        object: constraint.name,
+        message: `foreign key "${constraint.name}" is kept as a plain column: ${reason}; ${UNMANAGED_NOTE}`,
+        unmanaged: unmanagedConstraint(constraint),
+      });
 
     for (const constraint of table.constraints.filter(
       (entry) => entry.kind === "f",
@@ -620,8 +629,9 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           return `a column already uses the key "${key}"`;
         }
 
+        // A relation reads the column under `<key>Id`. Another column with
+        // that key (`Order_id` beside `order_id`) would be read in its place.
         if (
-          !conventional &&
           columnKeys.has(`${key}Id`) &&
           `${key}Id` !== table.columnKeys.get(columnName!)
         ) {
@@ -670,6 +680,17 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
           return "generated columns cannot be relations";
         }
 
+        // `заказ_id` and `Заказ_id` both read as the relation `заказ`: the
+        // first of the two has it.
+        const taken = [...candidates].find(
+          ([other, entries]) =>
+            other !== columnName && entries.some((entry) => entry.key === key),
+        );
+
+        if (taken) {
+          return `the relation of "${taken[0]}" already uses the key "${key}"`;
+        }
+
         candidates.set(columnName!, [
           ...(candidates.get(columnName!) ?? []),
           {
@@ -687,14 +708,7 @@ export const buildPulledSchema = (catalog: PullCatalog): PulledSchema => {
       })();
 
       if (reason) {
-        warn({
-          code: "foreign-key",
-          table: table.sqlName,
-          column: constraint.columns.join(", "),
-          object: constraint.name,
-          message: `foreign key "${constraint.name}" is kept as a plain column: ${reason}; ${UNMANAGED_NOTE}`,
-          unmanaged: unmanagedConstraint(constraint),
-        });
+        kept(constraint, reason);
       }
     }
 

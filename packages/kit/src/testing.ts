@@ -7,6 +7,7 @@ import {
   type PostgresDriver,
 } from "symmetria/driver";
 import { createSchemaSQL } from "./migrations/diff";
+import { extensionStatements } from "./migrations/ddl";
 import {
   credentialsSpilled,
   parsePostgresUrl,
@@ -69,11 +70,18 @@ const rowsOf = (result: unknown): Record<string, unknown>[] =>
  */
 const installExtensions = async (
   execute: (sql: string, parameters?: unknown[]) => Promise<unknown>,
-  names: readonly string[],
+  declared: readonly string[],
+  /**
+   * Extensions the schema does not name and its column types point to. A
+   * column of the type `vector` may be the schema's own type of that name
+   * (a domain, a composite): where the database has such a type, an
+   * extension that cannot be created is not asked for.
+   */
+  implied: readonly string[] = [],
 ): Promise<readonly string[]> => {
   const schemas: string[] = [];
 
-  for (const name of names) {
+  for (const { name, sql } of extensionStatements([...declared, ...implied])) {
     const located = async () =>
       rowsOf(
         await execute(
@@ -90,14 +98,25 @@ const installExtensions = async (
 
     if (!found) {
       try {
-        // Into the database's default schema, usually public, where it stays
-        // for the next test: a test schema is dropped, an extension is shared.
-        await execute(
-          `CREATE EXTENSION IF NOT EXISTS "${name.replaceAll('"', '""')}"`,
-        );
+        // A test schema is dropped, an extension is shared with the next test.
+        await execute(sql);
       } catch (error) {
         // Another test may have created it at the same moment.
         found = await located();
+
+        if (
+          !found &&
+          !declared.includes(name) &&
+          !(name === "vector" && declared.includes("pg_search")) &&
+          rowsOf(
+            await execute(
+              "SELECT 1 FROM pg_type WHERE typname = ANY($1::text[]) LIMIT 1",
+              [name === "vector" ? ["vector", "halfvec"] : [name]],
+            ),
+          ).length
+        ) {
+          continue;
+        }
 
         if (!found) {
           throw new Error(
@@ -200,9 +219,17 @@ export const testDatabase = async <
   try {
     await adminSQL(`CREATE SCHEMA "${namespace}"`);
     created = true;
+    // The snapshot names `vector` for a search by meaning or with the
+    // `extensions` option; a plain vector column needs it as much.
+    const vectors = snapshot.tables.some((table) =>
+      table.columns.some((column) =>
+        /^(?:vector|halfvec)\b/.test(column.sqlType),
+      ),
+    );
     const extensionSchemas = await installExtensions(
       adminSQL,
       snapshot.extensions ?? [],
+      vectors ? ["vector"] : [],
     );
     // Start-up settings the caller put in the URL (`-c TimeZone=…`,
     // `-c statement_timeout=…`) stay, as they are written: a value may hold

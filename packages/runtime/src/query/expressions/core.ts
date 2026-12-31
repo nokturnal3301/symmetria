@@ -75,7 +75,15 @@ import {
   replaceText,
   textFunction,
 } from "./text";
-import { moved, movedType, timeMeeting, utcValue } from "./time";
+import {
+  moved,
+  movedType,
+  timeMeeting,
+  timeWritten,
+  utcBeside,
+  utcForMembership,
+  utcValue,
+} from "./time";
 import {
   FOREIGN_COLUMN_METHODS,
   foreignMethods,
@@ -969,11 +977,32 @@ const comparedNode = (
   }
 
   // now() beside a timestamp without time zone is the UTC time, which the
-  // column holds; PostgreSQL would read it in the session's zone.
-  const time = utc ? utcValue(value) : undefined;
+  // column holds; PostgreSQL would read it in the session's zone. So it
+  // would a timestamptz beside a timestamp, and a timestamp beside a
+  // timestamptz: the value is converted at UTC.
+  const time = utc ? utcValue(value) : utcBeside(description, value);
 
   if (time) {
     return time;
+  }
+
+  // A number, a bigint or a boolean beside a text column (the types refuse
+  // it; plain JavaScript does not) is compared as its text, which is what
+  // node-postgres sends for it. Bun.SQL sends it with its own type, and
+  // PostgreSQL has no `text = integer`. A customType() has a codec and
+  // writes its own values. Not beside a prepared parameter declared as
+  // text: that one is bare, and takes its type from what else it meets (a
+  // number column in the same list), which the number must keep meeting.
+  if (
+    (typeof value === "number" ||
+      typeof value === "bigint" ||
+      typeof value === "boolean") &&
+    !description.codec &&
+    description.node.kind !== "placeholder" &&
+    isTextType(expressionSqlType(description))
+  ) {
+    // Negative zero keeps its sign, as it does when it is written.
+    value = Object.is(value, -0) ? "-0" : String(value);
   }
 
   if (!source) {
@@ -1109,9 +1138,10 @@ export const membership = (
       value:
         !textual && isTextType(valueSqlType(selected))
           ? asText(description).node
-          : negated
-            ? jsonNullAsNull(description, true)
-            : description.node,
+          : utcForMembership(
+              negated ? jsonNullAsNull(description, true) : description.node,
+              selected.node,
+            ),
       values:
         textual && readsAsString(selected)
           ? freeze({
@@ -1862,15 +1892,45 @@ export class ColumnHandle {
     const type = valueSqlType(description);
     const json = !type.endsWith("[]");
 
+    // A PostgreSQL array, asked for null (the types refuse it; plain
+    // JavaScript does not). An array of jsonb stores a JS null as JSON null,
+    // which is a value and is found as one. In any other array
+    // `NULL = ANY(array)` is never true, so the question would silently
+    // match no row.
+    if (value === null && !json) {
+      if (type !== "jsonb[]") {
+        throw new Error(
+          "symmetria: has(null) matches no row: PostgreSQL finds no NULL with = ANY(array). For the arrays that hold a NULL element write sql`array_position(${column}, NULL) IS NOT NULL` in the filter",
+        );
+      }
+
+      return predicate({
+        kind: "has",
+        value: description.node,
+        element: jsonNullNode(description.codec?.element, "jsonb"),
+      });
+    }
+
+    const element =
+      !json && type.startsWith("timestamp")
+        ? timeWritten(
+            value,
+            { sqlType: type.slice(0, -2) },
+            description.codec?.element,
+          )
+        : undefined;
+
     return predicate({
       kind: "has",
       value: description.node,
-      element: valueNode(
-        value,
-        json
-          ? jsonValueCodec(jsonPathTarget(description, 0))
-          : description.codec?.element,
-      ),
+      element:
+        element ??
+        valueNode(
+          value,
+          json
+            ? jsonValueCodec(jsonPathTarget(description, 0))
+            : description.codec?.element,
+        ),
       ...(json ? { json: true } : {}),
     });
   }

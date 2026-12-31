@@ -408,7 +408,7 @@
       },
       {
         "sql": "UPDATE \"records\" SET \"tenant_id\" = $1\nWHERE (\"records\".\"external_id\" = $2 AND \"records\".\"tenant_id\" = $3)",
-        "parameters": ["v1", 1, 1]
+        "parameters": ["v1", "1", "1"]
       },
       {
         "sql": "INSERT INTO \"records\"\n(\"tenant_id\", \"external_id\", \"title\") VALUES ($1, $2, $3)",
@@ -448,7 +448,7 @@
       },
       {
         "sql": "UPDATE \"records\" SET \"tenant_id\" = $1\nWHERE (\"records\".\"external_id\" = $2 AND \"records\".\"tenant_id\" = $3)",
-        "parameters": ["v1", 1, 1]
+        "parameters": ["v1", "1", "1"]
       }
     ]
   },

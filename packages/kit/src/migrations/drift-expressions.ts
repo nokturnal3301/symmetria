@@ -50,6 +50,29 @@ const planOutput = (plan: unknown, table: string): string[] => {
   return output;
 };
 
+/**
+ * The expressions as PostgreSQL's planner prints them over a table, casts,
+ * parentheses and rewrites normalized, without scanning data.
+ */
+export const plannedExpressions = async (
+  expressions: readonly string[],
+  tableName: string,
+  options: { execute: QueryExecutor; schemaName?: string },
+): Promise<string[]> => {
+  const table = `${options.schemaName ? `${quoteIdentifier(options.schemaName)}.` : ""}${quoteIdentifier(tableName)}`;
+  // ONLY keeps the plan to one node, which prints the expressions. Without
+  // it a partitioned table with two or more partitions is planned as an
+  // Append over them, and that node prints none.
+  const result = normalizeResult(
+    await options.execute({
+      sql: `EXPLAIN (VERBOSE, FORMAT JSON, COSTS OFF) SELECT ${expressions.map(enclosed).join(", ")} FROM ONLY ${table}`,
+      parameters: [],
+    }),
+  );
+
+  return planOutput(result.rows[0]?.["QUERY PLAN"], table);
+};
+
 /** Let PostgreSQL normalize casts, parentheses and expression rewrites without scanning data. */
 export const expressionsMatch = async (
   expected: readonly string[],
@@ -57,19 +80,12 @@ export const expressionsMatch = async (
   tableName: string,
   options: { execute: QueryExecutor; schemaName?: string },
 ): Promise<boolean> => {
-  const table = `${options.schemaName ? `${quoteIdentifier(options.schemaName)}.` : ""}${quoteIdentifier(tableName)}`;
-
   try {
-    // ONLY keeps the plan to one node, which prints the expressions. Without
-    // it a partitioned table with two or more partitions is planned as an
-    // Append over them, and that node prints none.
-    const result = normalizeResult(
-      await options.execute({
-        sql: `EXPLAIN (VERBOSE, FORMAT JSON, COSTS OFF) SELECT ${[...expected, ...actual].map(enclosed).join(", ")} FROM ONLY ${table}`,
-        parameters: [],
-      }),
+    const output = await plannedExpressions(
+      [...expected, ...actual],
+      tableName,
+      options,
     );
-    const output = planOutput(result.rows[0]?.["QUERY PLAN"], table);
 
     return (
       output.length === expected.length * 2 &&

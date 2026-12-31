@@ -44,7 +44,7 @@ import {
   readsAsString,
 } from "./arithmetic";
 import { searchLanguage } from "./search";
-import { truncation } from "./time";
+import { truncation, zonedTruncation } from "./time";
 import { windowExpression, type WindowExpression } from "./windows";
 
 /**
@@ -356,7 +356,7 @@ export const notNullPredicate = (
  * @example
  * db.posts(({ title, editor }, { coalesce }) => ({ title, editor: coalesce(editor.name, "nobody") }));
  */
-export const coalesce = <Expression extends SelectedColumn>(
+export const coalesce = function coalesce<Expression extends SelectedColumn>(
   expression: Expression,
   fallback:
     | Literal<StoredOf<Expression>>
@@ -365,7 +365,15 @@ export const coalesce = <Expression extends SelectedColumn>(
   NonNullable<ExpressionValue<Expression>>,
   "coalesce",
   TraitsOf<Expression>
-> => {
+> {
+  // The types take two; from plain JavaScript a third was dropped without a
+  // word, and the rows came back with NULL where the last fallback belonged.
+  if (arguments.length !== 2) {
+    throw new Error(
+      `symmetria: coalesce() takes a value and one fallback, coalesce(value, fallback), not ${arguments.length} arguments${arguments.length > 2 ? "; for more, nest them: coalesce(a, coalesce(b, 0))" : ""}`,
+    );
+  }
+
   const description = readColumn(expression);
   const fallbackNode = valueNode(fallback, description.codec);
   // Text with an enum, uuid or date fallback: COALESCE needs one type.
@@ -483,7 +491,13 @@ export const dateTrunc = <
   return createExpression({
     // Without a zone of its own it cuts a timestamp of either type, so
     // now() inside it can be the time in UTC beside a timestamp column.
-    node: timeZone === undefined && input !== "date" ? truncation(node) : node,
+    // With a zone of its own it is one moment in any session.
+    node:
+      timeZone !== undefined
+        ? zonedTruncation(node)
+        : input !== "date"
+          ? truncation(node)
+          : node,
     outputName: "dateTrunc",
     codec: codecFor(result)!,
   });

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
   schema,
   table,
@@ -1070,6 +1071,14 @@ describe.skipIf(!databaseUrl)("search by words in any script", () => {
         ["Edit /etc/hosts and restart", "/etc/hosts"],
         ["set it to -5 degrees", "-5"],
         ["then run ./run.sh again", "./run.sh"],
+        // As a text's very first characters, `~`, `./` and `../` begin a
+        // path; anywhere after, the parser drops them.
+        ["~/.zshrc tips", "~/.zshrc"],
+        ["edit ~/.zshrc tips", "~/.zshrc"],
+        ["./run.sh fails on macOS", "./run.sh"],
+        ["../README.md moved", "../README.md"],
+        ["~alice home directory", "~alice"],
+        ["user ~alice home directory", "~alice"],
         ["open https://x.org/a/b?c=1 now", "https://x.org/a/b?c=1"],
         // Every word is also asked bare, as 3.5.0 asked it: what that found
         // is still found.
@@ -1097,6 +1106,192 @@ describe.skipIf(!databaseUrl)("search by words in any script", () => {
       expect(await found(`"Edit" (the) /etc/hosts, to -5? v1.2!`)).toEqual(
         await found("Edit the /etc/hosts to -5 v1.2"),
       );
+    } finally {
+      await isolated.close();
+    }
+  });
+
+  test("a database in the C locale, which lowercases A to Z only, finds a word in either letter case", async () => {
+    // LC_CTYPE 'C' is a common choice for speed. PostgreSQL then lowercases
+    // A to Z only, and its parser reads a no-break space, a dash and an
+    // emoji as letters.
+    const name = `search_c_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const target = new URL(databaseUrl!);
+    const admin = postgres({ url: databaseUrl!, max: 1 });
+
+    target.pathname = `/${name}`;
+    await admin.execute({
+      sql: `CREATE DATABASE "${name}" TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C'`,
+      parameters: [],
+    });
+
+    try {
+      const isolated = await testDatabase({
+        url: target.toString(),
+        schema: worded,
+        prefix: "symmetria_search_c",
+        max: 1,
+      });
+
+      try {
+        const found = async (question: string) =>
+          (
+            await isolated.database.pages.search((page) => ({ id: page.id }), {
+              find: question,
+              limit: 50,
+            })
+          )
+            .map((row) => row.id)
+            .sort((left, right) => left - right);
+        const ids: Record<string, number> = {};
+
+        for (const body of [
+          "backup — restore",
+          "notes — only",
+          "restore the backup",
+          "launch 🚀 today",
+          "Über uns",
+          "über",
+          "Москва",
+          "москва",
+          "ΟΔΟΣ",
+          "οδος",
+          "plain words",
+        ]) {
+          ids[body] = (
+            await isolated.database.pages.insert({ body }).returning("id")
+          ).id;
+        }
+
+        // A dash or an emoji is a word there, and a question does not ask
+        // for it: asked for, a dash found every text that holds one, ahead
+        // of the rows with the question's words.
+        expect(await found("backup — restore")).toEqual([
+          ids["backup — restore"]!,
+          ids["restore the backup"]!,
+        ]);
+        expect(await found("🚀 — •")).toEqual([]);
+
+        // Two spellings of a word are two words where PostgreSQL does not
+        // lowercase them: each finds its own row, and both find both.
+        expect(await found("über")).toEqual([ids["über"]!]);
+        expect(await found("Über uns über")).toEqual([
+          ids["Über uns"]!,
+          ids["über"]!,
+        ]);
+        expect(await found("Москва москва")).toEqual([
+          ids["Москва"]!,
+          ids["москва"]!,
+        ]);
+        expect(await found("ΟΔΟΣ οδος")).toEqual([ids["ΟΔΟΣ"]!, ids["οδος"]!]);
+        expect(await found("PLAIN")).toEqual([ids["plain words"]!]);
+      } finally {
+        await isolated.close();
+      }
+    } finally {
+      await admin.execute({
+        sql: `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+        parameters: [],
+      });
+      await admin.close();
+    }
+  });
+
+  test("a question with characters the database's encoding lacks beside its words is asked as before", async () => {
+    // LATIN1 has no em dash, bullet or emoji. A question is cut down to its
+    // words, so one that has them is sent; asked for those characters too,
+    // it failed with "has no equivalent in encoding LATIN1".
+    const name = `search_l1_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const target = new URL(databaseUrl!);
+    const admin = postgres({ url: databaseUrl!, max: 1 });
+
+    target.pathname = `/${name}`;
+    await admin.execute({
+      sql: `CREATE DATABASE "${name}" TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'`,
+      parameters: [],
+    });
+
+    try {
+      const isolated = await testDatabase({
+        url: target.toString(),
+        schema: worded,
+        prefix: "symmetria_search_l1",
+        max: 1,
+      });
+
+      try {
+        const { id } = await isolated.database.pages
+          .insert({ body: "restore the backup at the ÉCOLE" })
+          .returning("id");
+
+        for (const question of [
+          "backup — restore",
+          "• backup",
+          "backup 🚀",
+          "prix\u2009total backup",
+          "école ÉCOLE",
+        ]) {
+          expect([
+            question,
+            await isolated.database.pages.search((page) => ({ id: page.id }), {
+              find: question,
+            }),
+          ]).toEqual([question, [{ id }]]);
+        }
+      } finally {
+        await isolated.close();
+      }
+    } finally {
+      await admin.execute({
+        sql: `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+        parameters: [],
+      });
+      await admin.close();
+    }
+  });
+
+  test("word variants are found and a no-break space follows the database's word boundaries", async () => {
+    const isolated = await testDatabase({
+      url: databaseUrl!,
+      schema: worded,
+      prefix: "symmetria_search_cases",
+      max: 1,
+    });
+
+    try {
+      const found = async (question: string) =>
+        (
+          await isolated.database.pages.search((page) => ({ id: page.id }), {
+            find: question,
+            limit: 50,
+          })
+        )
+          .map((row) => row.id)
+          .sort((left, right) => left - right);
+      const ids: number[] = [];
+
+      for (const body of ["ΟΔΟΣ", "οδος", "prix\u00a0total", "launch 🚀"]) {
+        ids.push(
+          (await isolated.database.pages.insert({ body }).returning("id")).id,
+        );
+      }
+
+      // JavaScript lowercases ΟΔΟΣ with a final sigma (οδος); PostgreSQL
+      // writes οδοσ. The question asks for both spellings.
+      expect(await found("ΟΔΟΣ οδος")).toEqual([ids[0]!, ids[1]!]);
+      expect(await found("οδος ΟΔΟΣ")).toEqual([ids[0]!, ids[1]!]);
+      // In the C locale the document holds a single word, not either
+      // word the question asks for. Check the server's parser directly.
+      const parsed = await isolated.driver.execute({
+        sql: "SELECT to_tsvector('simple', $1) @@ to_tsquery('simple', 'prix | total') AS split",
+        parameters: ["prix\u00a0total"],
+      });
+      const [document] = Array.isArray(parsed) ? parsed : parsed.rows;
+      expect(await found("prix\u00a0total")).toEqual(
+        document?.split ? [ids[2]!] : [],
+      );
+      // Signs alone ask for nothing where PostgreSQL drops them.
+      expect(await found("🚀")).toEqual([]);
     } finally {
       await isolated.close();
     }

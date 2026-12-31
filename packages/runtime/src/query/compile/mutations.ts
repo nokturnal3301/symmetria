@@ -4,7 +4,11 @@
  */
 import { scopeViolationText } from "../../driver/errors";
 import type { PredicateDescription, ValueNode } from "../expressions";
-import { DEFAULT_VALUE, type MutationPlan } from "../plan/types";
+import {
+  type ColumnDescription,
+  DEFAULT_VALUE,
+  type MutationPlan,
+} from "../plan/types";
 import {
   aliasSql,
   parameter,
@@ -12,7 +16,7 @@ import {
   type Bindings,
   type Compilation,
 } from "./state";
-import { projectionSql, valueSql } from "./values";
+import { type Beside, projectionSql, valueSql } from "./values";
 import { predicateSql } from "./predicates";
 import { tableSql } from "./select";
 import { unconstrained } from "./postgres/render";
@@ -155,6 +159,12 @@ export const mutationSql = (
   }
 
   const fragments: string[] = [];
+  // A value is read beside the column it is written into: a COALESCE of
+  // prepared parameters written into a text column is that text, as a bare
+  // parameter there is.
+  const written = (column: ColumnDescription["column"]): Beside => ({
+    against: [{ kind: "column", description: { binding: query.root, column } }],
+  });
 
   const assignments = (
     values: Readonly<Record<string, ValueNode | typeof DEFAULT_VALUE>>,
@@ -166,7 +176,7 @@ export const mutationSql = (
           (candidate) => candidate.name === name,
         )!;
 
-        return `${quoteIdentifier(column.sqlName)} = ${value === DEFAULT_VALUE ? "DEFAULT" : valueSql(compilation, value, bindings)}`;
+        return `${quoteIdentifier(column.sqlName)} = ${value === DEFAULT_VALUE ? "DEFAULT" : valueSql(compilation, value, bindings, false, written(column))}`;
       })
       .join(", ");
 
@@ -217,7 +227,13 @@ export const mutationSql = (
 
                       return value === undefined || value === DEFAULT_VALUE
                         ? "DEFAULT"
-                        : valueSql(compilation, value, query.bindings);
+                        : valueSql(
+                            compilation,
+                            value,
+                            query.bindings,
+                            false,
+                            written(column),
+                          );
                     })
                     .join(", ")})`,
               )

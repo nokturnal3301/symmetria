@@ -40,7 +40,7 @@ import {
   tableSQL,
   uniqueSQL,
   checkSQL,
-  extensionSQL,
+  extensionStatements,
   keptExtensionSQL,
 } from "./ddl";
 import {
@@ -901,6 +901,9 @@ const direction = (
   // Foreign keys dropped only to change their actions: the same column and
   // target held, so adding them again cannot fail.
   const heldReferences = new Set<string>();
+  // Of those, the ones an online migration replaces in one statement, where
+  // it adds the key again (see below): they are not dropped ahead of it.
+  const replacedReferences = new Set<string>();
   // Indexes, constraints and types this migration drops, and the names it
   // creates: a drop whose name is not created again removes something no
   // longer declared, which loses no data, and the saved SQL says so (SQL lint
@@ -965,6 +968,29 @@ const direction = (
         ) {
           const name = objectName(table.name, column.name, "fkey");
           const statement = `ALTER TABLE ${quoteIdentifier(table.name)} DROP CONSTRAINT ${quoteIdentifier(name)}`;
+          const held =
+            !!match &&
+            !match.typeChanged &&
+            keyKept &&
+            match.after.references?.table === renamed.table &&
+            match.after.references.column === renamed.column;
+
+          // Online, every statement commits on its own. A key whose actions
+          // change would be gone from here until it is added again at the
+          // end: rows without a parent could be written meanwhile, and a
+          // statement in between that fails would leave the database without
+          // the key. Under its own names the key is dropped and added again
+          // by one statement instead, further down.
+          if (
+            online &&
+            held &&
+            pair!.after.name === table.name &&
+            match.after.name === column.name
+          ) {
+            droppedReferences.add(referenceKey(table.name, column.name));
+            replacedReferences.add(referenceKey(table.name, column.name));
+            continue;
+          }
 
           // With its column or table gone, the drop goes with a destructive one.
           if (pair && match) {
@@ -979,13 +1005,7 @@ const direction = (
 
           droppedReferences.add(referenceKey(table.name, column.name));
 
-          if (
-            match &&
-            !match.typeChanged &&
-            keyKept &&
-            match.after.references?.table === renamed.table &&
-            match.after.references.column === renamed.column
-          ) {
+          if (held) {
             heldReferences.add(referenceKey(table.name, column.name));
           }
         }
@@ -1218,10 +1238,11 @@ const direction = (
   }
 
   // Extensions provide types that tables and indexes depend on, so they come first.
-  for (const name of after.extensions ?? []) {
-    if (!(before.extensions ?? []).includes(name)) {
-      statements.push(extensionSQL(name));
-    }
+  for (const { sql } of extensionStatements(
+    after.extensions ?? [],
+    before.extensions,
+  )) {
+    statements.push(sql);
   }
 
   // Replacing enums permits additions/removals/reordering within one transaction,
@@ -1387,17 +1408,30 @@ const direction = (
         }
 
         const change = typeConversion(previous, next);
-        const conversion =
+        const expression =
           supplied ??
           (change?.assignmentCast
             ? undefined
             : change?.cleared
               ? "NULL"
-              : typeof atUtc === "function"
-                ? atUtc(quoteIdentifier(current), columnTypeSQL(next))
-                : // An enum converts through its label; into plain text that
-                  // is the whole conversion.
-                  `${quoteIdentifier(current)}${(previous.enumeration || next.enumeration) && columnTypeSQL(next) !== "text" ? "::text" : ""}::${columnTypeSQL(next)}`);
+              : change?.through
+                ? // Without the length: assignment to the column applies it
+                  // and refuses what an explicit ::varchar(n) would cut. An
+                  // enum has no cast to an array: it goes through its label.
+                  `${quoteIdentifier(current)}${previous.enumeration && change.through !== "text" ? "::text" : ""}::${change.through}`
+                : change?.via
+                  ? `${quoteIdentifier(current)}::${change.via}::${columnTypeSQL(next)}`
+                  : typeof atUtc === "function"
+                    ? atUtc(quoteIdentifier(current), columnTypeSQL(next))
+                    : // An enum converts through its label; into plain text that
+                      // is the whole conversion.
+                      `${quoteIdentifier(current)}${(previous.enumeration || next.enumeration) && columnTypeSQL(next) !== "text" ? "::text" : ""}::${columnTypeSQL(next)}`);
+        // A role or database can lower extra_float_digits. Set it for this
+        // transaction before printing the float, also in a standalone ALTER.
+        const conversion =
+          supplied === undefined && change?.printFloat
+            ? `CASE WHEN set_config('extra_float_digits', '1', true) IS NOT NULL THEN ${expression} END`
+            : expression;
 
         // An array has no AT TIME ZONE, a timetz takes the session's offset
         // and USING takes no subquery, so the cast itself runs with the zone
@@ -1635,9 +1669,25 @@ const direction = (
             !!pair &&
             !!previous &&
             heldReferences.has(referenceKey(pair.before.name, previous.name));
-          created.add(objectName(table.name, column.name, "fkey"));
+          const name = objectName(table.name, column.name, "fkey");
+          // One statement drops the key and adds it with its new actions:
+          // no commit boundary leaves the table without it. Rows written
+          // from then on are checked; VALIDATE below reads the existing
+          // ones, which the old key held.
+          const replaced =
+            !!pair &&
+            !!previous &&
+            replacedReferences.has(
+              referenceKey(pair.before.name, previous.name),
+            );
+          const adding = foreignKeySQL(table, column);
+          const alter = `ALTER TABLE ${quoteIdentifier(table.name)} `;
+
+          created.add(name);
           statements.push(
-            `${held ? `${CAUTION_NOTE} the foreign key held with the same column and target; only its actions change, so existing rows still match.\n` : ""}${foreignKeySQL(table, column)}${online ? " NOT VALID" : ""}`,
+            replaced
+              ? `${CAUTION_NOTE} the foreign key held with the same column and target; only its actions change, and one statement replaces it, so the table is never without it.\n${alter}DROP CONSTRAINT ${quoteIdentifier(name)}, ${adding.slice(alter.length)} NOT VALID`
+              : `${held ? `${CAUTION_NOTE} the foreign key held with the same column and target; only its actions change, so existing rows still match.\n` : ""}${adding}${online ? " NOT VALID" : ""}`,
           );
 
           if (online) {

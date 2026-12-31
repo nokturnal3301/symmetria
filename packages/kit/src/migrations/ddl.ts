@@ -213,8 +213,22 @@ export const indexSQL = (
 ): string =>
   `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX ${quoteIdentifier(definition.sqlName)} ON ${quoteIdentifier(table.name)} USING ${definition.method} ${indexClausesSQL(definition)}`;
 
-export const extensionSQL = (name: string): string =>
-  `CREATE EXTENSION IF NOT EXISTS ${quoteIdentifier(name)}`;
+/** pg_search refers to public.vector even when the search_path starts elsewhere.
+ * CASCADE alone would install vector in the first schema on that path. */
+export const extensionStatements = (
+  names: readonly string[],
+  installed: readonly string[] = [],
+) => {
+  const search =
+    names.includes("pg_search") && !installed.includes("pg_search");
+  const needed = new Set(search ? ["vector", ...names] : names);
+  return [...needed]
+    .filter((name) => !installed.includes(name))
+    .map((name) => ({
+      name,
+      sql: `CREATE EXTENSION IF NOT EXISTS ${quoteIdentifier(name)}${search && name === "vector" ? ' SCHEMA "public"' : ""} CASCADE`,
+    }));
+};
 
 /** Removing an extension from the schema never drops it: other schemas may depend on it. */
 export const keptExtensionSQL = (name: string): string =>

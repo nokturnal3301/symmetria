@@ -970,6 +970,18 @@ test("reindex() goes by descending key and missing() counts what is left", async
   await expect(
     database.chunks.search.reindex({ order: "newest" as never }),
   ).rejects.toThrow('reindex() order is "asc" or "desc"');
+  // From plain JavaScript: null failed on reading its `batch`, and a string
+  // or a number passed for no options at all.
+  await expect(database.chunks.search.reindex(null as never)).rejects.toThrow(
+    "symmetria: reindex() takes an object of options ({ where, batch, order }) or nothing, not null",
+  );
+  await expect(database.chunks.search.reindex("x" as never)).rejects.toThrow(
+    "reindex() takes an object of options ({ where, batch, order }) or nothing, not a string",
+  );
+  await expect(database.chunks.search.missing(5 as never)).rejects.toThrow(
+    "missing() takes an object of options ({ where }) or nothing, not a number",
+  );
+  expect(await database.chunks.search.missing(undefined)).toBe(7);
 });
 
 test("a model that answers NaN fails like a model that is down", async () => {
@@ -1165,7 +1177,42 @@ test("full-text questions keep what PostgreSQL's parser keeps, as quoted operand
   // unless PostgreSQL's parser drops all of that (`keys?`): its lexemes are
   // sent already, and each operand more costs every row the search reads.
   expect(await question("İstanbul ΟΔΟΣ /etc/hosts -5 ./run.sh keys?")).toBe(
-    "' İstanbul' | ' ΟΔΟΣ' | ' etc/hosts' | ' 5' | ' run.sh' | ' keys' | ' /etc/hosts' | ' -5' | ' ./run.sh'",
+    "' İstanbul' | ' ΟΔΟΣ' | ' etc/hosts' | ' 5' | ' run.sh' | ' keys' | ' /etc/hosts' | ' -5' | ' ./run.sh' | './run.sh'",
+  );
+  // `~`, `./` and `../` begin a path only as a document's very first
+  // characters; anywhere after, the parser drops them. Such a piece is asked
+  // in both readings (the second without the space), so the row whose text
+  // begins with it is found. An ellipsis and `.NET` read the same in both.
+  expect(await question("~/.zshrc ../README.md ~alice .NET ...end")).toBe(
+    "' zshrc' | ' README.md' | ' alice' | ' NET' | ' end' | ' ~/.zshrc' | ' ../README.md' | ' ~alice' | '~/.zshrc' | '../README.md' | '~alice'",
+  );
+  // A database in the C locale lowercases A to Z only. What only it needs
+  // comes last, after the operands every question always had: a word in
+  // another letter case beyond A to Z than the one asked already.
+  expect(await question("Über über KEYS keys ΟΔΟΣ οδος Москва москва")).toBe(
+    "' Über' | ' KEYS' | ' ΟΔΟΣ' | ' Москва' | ' über' | ' οδος' | ' москва'",
+  );
+  // Such a database also reads a no-break space, a dash or an emoji as a
+  // letter, and nothing is added for that: a question keeps the operands it
+  // always had. Asked whole or alone, these failed in a database whose
+  // encoding has no such character (LATIN1 has no em dash), and a dash that
+  // every text holds came ahead of the rows with the words.
+  expect(await question("prix\u00a0total 東京\u3000大阪 🚀 ™ brand®")).toBe(
+    "' prix' | ' total' | ' 東京' | ' 大阪' | ' brand' | ' brand®'",
+  );
+  expect(await question("backup — restore • notes → 🚀")).toBe(
+    "' backup' | ' restore' | ' notes'",
+  );
+  expect(question("— • → 🚀 ™")).rejects.toThrow(
+    "symmetria: this search has no words to look for",
+  );
+  expect(await question("temperature\u00a0-5 file\u2009~/notes.txt")).toBe(
+    "' temperature' | ' 5' | ' file' | ' notes.txt' | ' -5' | ' ~/notes.txt' | '~/notes.txt'",
+  );
+  // Nor does it grow with signs: a long run of them joined by hyphens asks
+  // for nothing.
+  expect(question("—-".repeat(5_000))).rejects.toThrow(
+    "symmetria: this search has no words to look for",
   );
   expect(
     await question(`"Where" (are) my keys?! What's that, memory: 3.14.`),

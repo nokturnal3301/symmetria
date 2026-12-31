@@ -19,6 +19,7 @@ import {
 } from "../../../packages/runtime/src/entries/search";
 import { halfvec } from "../../../packages/runtime/src/entries/vector";
 import {
+  createSchemaSQL,
   detectDrift,
   generateMigration,
   migrationSnapshot,
@@ -818,6 +819,101 @@ describe.skipIf(!searchable)("bm25 searches in migrations", () => {
         },
       })),
     });
+
+  test("a BM25 search with vectors verifies outside public on a fresh database", () =>
+    sandbox(async ({ directory }) => {
+      const indexed = table({ id: int.auto, body: text }).search(
+        ({ body }) => ({
+          about: { words: bm25(body), meaning: first(body) },
+        }),
+      );
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({ indexed }).$snapshot(),
+      });
+      expect(
+        (
+          await verifyMigrations({
+            directory,
+            url: url!,
+            schemaName: "app",
+            metadataSchema: "app",
+          })
+        ).verified,
+      ).toBe(true);
+    }));
+
+  test("the schema's SQL applies where neither pg_search nor vector is created yet", async () => {
+    // pg_search requires vector, and a search by words alone names only
+    // pg_search. template0 has no extension created, whatever the image put
+    // into template1.
+    const name = `search_bare_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const target = new URL(url!);
+    const admin = postgres({ url: url!, max: 1 });
+
+    target.pathname = `/${name}`;
+    await admin.execute({
+      sql: `CREATE DATABASE "${name}" TEMPLATE template0`,
+      parameters: [],
+    });
+    const bare = postgres({ url: target.toString(), max: 1 });
+
+    try {
+      await bare.execute({ sql: "CREATE SCHEMA app", parameters: [] });
+      await bare.execute({ sql: "SET search_path = app", parameters: [] });
+      for (const { sql } of createSchemaSQL(
+        documents("id", "title").$snapshot(),
+      )) {
+        await bare.execute({ sql, parameters: [] });
+      }
+
+      const result = await bare.execute({
+        sql: "SELECT extname FROM pg_extension WHERE extname IN ('pg_search', 'vector') ORDER BY 1",
+        parameters: [],
+      });
+
+      expect(Array.isArray(result) ? result : result.rows).toEqual([
+        { extname: "pg_search" },
+        { extname: "vector" },
+      ]);
+      // Stand in for an extension that supplies a table of its own, like
+      // PostGIS's spatial_ref_sys. This database is private to this test.
+      await bare.execute({
+        sql: "CREATE TABLE supplied (id integer PRIMARY KEY)",
+        parameters: [],
+      });
+      await bare.execute({
+        sql: "ALTER EXTENSION vector ADD TABLE supplied",
+        parameters: [],
+      });
+      const pulled = await pullSchema({ execute: bare.execute });
+      expect(pulled.tables).toEqual(["documents"]);
+      // The index depends on pg_search; the table itself needs no vector.
+      expect(pulled.extensions).toEqual(["pg_search"]);
+      expect(
+        (
+          await pullSchema({
+            execute: bare.execute,
+            ignoreTables: ["documents"],
+          })
+        ).extensions,
+      ).toEqual([]);
+      expect(
+        await detectDrift({
+          execute: bare.execute,
+          snapshot: documents("id", "title").$snapshot(),
+        }),
+      ).toEqual([]);
+    } finally {
+      await bare.close();
+      await admin.execute({
+        sql: `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+        parameters: [],
+      });
+      await admin.close();
+    }
+  });
 
   for (const [what, key, title, renamed] of [
     ["a column the search reads", "id", "heading", { title: "heading" }],

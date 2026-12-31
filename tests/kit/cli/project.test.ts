@@ -1229,6 +1229,54 @@ test.skipIf(!databaseUrl)(
         expect((await run(directory, "discard", "--force")).stderr).toBe(
           'symmetria: "000002_note" is applied in the configured database; roll it back first (symmetria rollback), then discard it\n',
         );
+
+        // One that stopped part-way: rollback refuses it as it is, so the
+        // advice names the command that takes it from there.
+        await inside.execute({
+          sql: "INSERT INTO records (id, note) VALUES (1, 'same'), (2, 'same')",
+          parameters: [],
+        });
+        await save(
+          schema({ records: { id: int, note: text.unique.nullable } }),
+        );
+        expect(
+          (await run(directory, "generate", "unique_note", "--online"))
+            .exitCode,
+        ).toBe(0);
+        expect((await run(directory, "migrate")).exitCode).toBe(1);
+        expect((await run(directory, "status")).stdout).toContain(
+          "incomplete 000003_unique_note",
+        );
+        expect((await run(directory, "discard", "--force")).stderr).toBe(
+          'symmetria: "000003_unique_note" is incomplete in the configured database: it stopped part-way, and rollback refuses it as it is. Either undo by hand what it did and run symmetria repair 000003_unique_note --action retry: it is pending again and is discarded as it is, with no rollback (one would revert the migration before it). Or finish by hand what it began, run symmetria repair 000003_unique_note --action complete, roll it back (symmetria rollback) and discard it\n',
+        );
+        expect((await run(directory, "rollback", "--yes")).stderr).toContain(
+          "use repair",
+        );
+
+        // The first of the two ways, followed to the letter: the migration
+        // before it stays applied, and its table is still there.
+        await inside.execute({
+          sql: "DROP INDEX IF EXISTS records_note_key",
+          parameters: [],
+        });
+        expect(
+          (
+            await run(
+              directory,
+              "repair",
+              "000003_unique_note",
+              "--action",
+              "retry",
+            )
+          ).exitCode,
+        ).toBe(0);
+        expect((await run(directory, "discard", "--force")).stdout).toContain(
+          "Discarded 000003_unique_note",
+        );
+        expect((await run(directory, "status")).stdout).toBe(
+          "applied 000001_initial\napplied 000002_note\n",
+        );
       });
     } finally {
       await inside.close();

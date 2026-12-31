@@ -41,16 +41,72 @@ export const RESERVED_TABLE_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The letters a key is made of: lowercase ones and ones without case, of any
+ * script (`orders`, `заказы`, `注文`, `straße`), which snakeCase() leaves as
+ * they are; after the first, also digits and the marks that combine with a
+ * letter (Hindi, Thai). All of them may stand in a JavaScript identifier.
+ */
+const LOWER = String.raw`\p{Ll}\p{Lo}`;
+const KEY_WORD = `[${LOWER}][${LOWER}0-9\\p{Mn}\\p{Mc}]*`;
+const SNAKE_NAME = new RegExp(`^${KEY_WORD}(?:_${KEY_WORD})*$`, "u");
+
+/** Whether this runtime's parser reads `name` as one identifier. */
+const parses = (name: string): boolean => {
+  try {
+    new Function(`var ${name}`);
+
+    return true;
+  } catch (error) {
+    // Where code may not be built from a string, the letter's class decides.
+    return !(error instanceof SyntaxError);
+  }
+};
+
+const IN_IDENTIFIER = /^\p{ID_Continue}$/u;
+const readInIdentifier = new Map<string, boolean>();
+
+/**
+ * Whether a character beyond ASCII may stand in an identifier. Not every
+ * letter may: `ⸯ` (U+2E2F) is one that the language leaves out, and a letter
+ * of the newest Unicode is one to the regular expressions of a runtime
+ * before its parser knows it. A module with such a key does not load, so the
+ * parser is asked: one letter after an `a`, which is all that is compiled.
+ */
+const inIdentifier = (character: string): boolean => {
+  let known = readInIdentifier.get(character);
+
+  if (known === undefined) {
+    known = IN_IDENTIFIER.test(character) && parses(`a${character}`);
+    readInIdentifier.set(character, known);
+  }
+
+  return known;
+};
+
+/** Whether every character of a name beyond ASCII may stand in an identifier. */
+const identifierLetters = (name: string): boolean => {
+  for (const character of name) {
+    if (character > "\x7f" && !inIdentifier(character)) {
+      return false;
+    }
+  }
+
+  return true;
+};
+
+/**
  * The camelCase key whose snake_case form is exactly `sqlName`, or undefined when
  * no key can produce that SQL name (uppercase letters, leading/trailing or doubled
- * underscores, digits after an underscore, a leading digit).
+ * underscores, digits after an underscore, a leading digit). An underscore
+ * becomes a capital only between ASCII characters, where snakeCase() puts it
+ * back: `заказ_id` and `café_name` are their own keys.
  */
 export const camelKey = (sqlName: string): string | undefined => {
-  if (!/^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$/.test(sqlName)) {
+  if (!SNAKE_NAME.test(sqlName) || !identifierLetters(sqlName)) {
     return undefined;
   }
 
-  const key = sqlName.replace(/_([a-z])/g, (_, letter: string) =>
+  const key = sqlName.replace(/(?<=[a-z0-9])_([a-z])/g, (_, letter: string) =>
     letter.toUpperCase(),
   );
 
@@ -58,7 +114,12 @@ export const camelKey = (sqlName: string): string | undefined => {
 };
 
 /** Keys written as they are: a lowercase start, then letters and digits. */
-const PRESERVED_KEY = /^[a-z][A-Za-z0-9]*$/;
+const PRESERVED_NAME = new RegExp(
+  `^[${LOWER}][\\p{L}0-9\\p{Mn}\\p{Mc}]*$`,
+  "u",
+);
+const readsAsItself = (sqlName: string): boolean =>
+  PRESERVED_NAME.test(sqlName) && identifierLetters(sqlName);
 
 /** The key whose SQL name under `casing` is exactly `sqlName`, or undefined. */
 export const naturalKey = (
@@ -66,7 +127,7 @@ export const naturalKey = (
   casing: Casing,
 ): string | undefined =>
   casing === "preserve"
-    ? PRESERVED_KEY.test(sqlName)
+    ? readsAsItself(sqlName)
       ? sqlName
       : undefined
     : camelKey(sqlName);
@@ -77,18 +138,34 @@ export const naturalKey = (
  * when the key does not produce the name by itself.
  */
 export const derivedKey = (sqlName: string): string => {
-  const words = sqlName
-    .split(/[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)
+  // Words are runs of letters of any script, digits and combining marks,
+  // which is what a JavaScript identifier may hold; a letter it may not hold
+  // parts two words like any other sign.
+  const words = Array.from(sqlName, (character) =>
+    character > "\x7f" && !inIdentifier(character) ? " " : character,
+  )
+    .join("")
+    .split(
+      /[^\p{L}\p{Nd}\p{Mn}\p{Mc}]+|(?<=[\p{Ll}\p{Nd}])(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/u,
+    )
     .filter(Boolean);
   const key = words
-    .map((word, position) =>
-      position === 0
-        ? word.toLowerCase()
-        : word.charAt(0).toUpperCase() + word.slice(1).toLowerCase(),
-    )
+    .map((word, position) => {
+      if (position === 0) {
+        return word.toLowerCase();
+      }
+
+      const [first = "", ...rest] = word;
+
+      return first.toUpperCase() + rest.join("").toLowerCase();
+    })
     .join("");
 
-  return !key ? "unnamed" : /^[0-9]/.test(key) ? `n${key}` : key;
+  return !key
+    ? "unnamed"
+    : /^[\p{Nd}\p{Mn}\p{Mc}]/u.test(key)
+      ? `n${key}`
+      : key;
 };
 
 export const keyFor = (sqlName: string, casing: Casing): string =>
@@ -107,7 +184,7 @@ export const chooseCasing = (
 
   for (const name of names) {
     const asSnake = camelKey(name) !== undefined;
-    const asPreserved = PRESERVED_KEY.test(name);
+    const asPreserved = readsAsItself(name);
 
     if (asSnake && !asPreserved) {
       snake += 1;
@@ -130,7 +207,7 @@ export const referenceKey = (
 ): { key: string; column?: string } => {
   const base =
     casing === "preserve"
-      ? /^[a-z][A-Za-z0-9]*Id$/.test(sqlName)
+      ? sqlName.endsWith("Id") && readsAsItself(sqlName.slice(0, -2))
         ? sqlName.slice(0, -2)
         : undefined
       : sqlName.endsWith("_id") && sqlName.length > 3
@@ -321,8 +398,20 @@ export const tableBindings = (keys: readonly string[]): Map<string, string> => {
 export const isReservedColumnKey = (key: string): boolean =>
   RESERVED_COLUMN_KEYS.has(key);
 
+/**
+ * Table keys schema() accepts and pull does not hand out: JavaScript calls
+ * these by itself to turn an object into a string, a number or JSON. With a
+ * table under one of them, `${db}` throws, and the call it makes on the table
+ * leaves a rejected promise.
+ */
+const AVOIDED_TABLE_KEYS: ReadonlySet<string> = new Set([
+  "toString",
+  "valueOf",
+  "toJSON",
+]);
+
 export const isReservedTableKey = (key: string): boolean =>
-  RESERVED_TABLE_KEYS.has(key);
+  RESERVED_TABLE_KEYS.has(key) || AVOIDED_TABLE_KEYS.has(key);
 
 export const pascal = (key: string): string =>
   key.charAt(0).toUpperCase() + key.slice(1);

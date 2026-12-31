@@ -161,6 +161,19 @@ const refuseApplied = async (
 ): Promise<void> => {
   const { state, running } = await askDatabase(project, target.id);
 
+  // rollback refuses a migration that stopped part-way: repair takes it from
+  // there. After `--action retry` it is pending, and a rollback then would
+  // revert the migration before it.
+  if (state === "incomplete") {
+    const steps = `Either undo by hand what it did and run symmetria repair ${target.id} --action retry: it is pending again and is discarded as it is, with no rollback (one would revert the migration before it). Or finish by hand what it began, run symmetria repair ${target.id} --action complete, roll it back (symmetria rollback) and discard it`;
+
+    throw new Error(
+      target.removed
+        ? `symmetria: "${target.id}" is incomplete in the configured database, and its directory is gone: restore the directory (from version control) first. ${steps}`
+        : `symmetria: "${target.id}" is incomplete in the configured database: it stopped part-way, and rollback refuses it as it is. ${steps}`,
+    );
+  }
+
   if (state) {
     throw new Error(
       target.removed

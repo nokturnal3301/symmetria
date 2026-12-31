@@ -3,6 +3,7 @@
  * by an interval.
  */
 import { freeze } from "../plan/freeze";
+import { truncations, zonedTruncations } from "../plan/marks";
 import { codecFor, type RuntimeCodec } from "../codecs";
 import { canonicalType } from "../codecs/type-names";
 import { valueSqlType } from "../plan/metadata";
@@ -82,15 +83,16 @@ export const today = (): QueryColumn<string, "today", DateTraits> =>
     "today",
   ));
 
-/**
- * The nodes of a `dateTrunc()` that names no zone of its own: it cuts a
- * timestamp of either type, and its result has the type of its argument.
- */
-const truncations = new WeakSet<ValueNode>();
-
 /** Marks a `date_trunc(unit, value)` node, whose `value` is `parts[1]`. */
 export const truncation = (node: ValueNode): ValueNode => {
   truncations.add(node);
+
+  return node;
+};
+
+/** Marks a `date_trunc(unit, value, zone)` node. */
+export const zonedTruncation = (node: ValueNode): ValueNode => {
+  zonedTruncations.add(node);
 
   return node;
 };
@@ -124,6 +126,8 @@ const ZONED = 4;
 
 /** A `timestamp` without time zone, with or without a precision. */
 const PLAIN_TIMESTAMP = /^timestamp(?:\(\d\))?$/;
+/** A `timestamptz`, with or without a precision. */
+const ZONED_TIMESTAMP = /^timestamptz(?:\(\d\))?$/;
 
 /** A node that is taken whole, by the type it has. */
 const typed = (node: ValueNode, codec: RuntimeCodec | undefined): number =>
@@ -393,6 +397,218 @@ export const utcValue = (value: unknown): ValueNode | undefined =>
   isExpression(value) ? inUtc(readColumn(value).node) : undefined;
 
 /**
+ * A value converted between the two timestamp types at UTC:
+ * `timezone('UTC', value)`, the function behind `AT TIME ZONE 'UTC'`. Of a
+ * `timestamptz` it gives the UTC time as a `timestamp`, and a `timestamp` it
+ * reads as the UTC time, which is what such a column holds.
+ *
+ * It `wraps` its operand: a page cursor's fingerprint and schema DDL render
+ * the operand alone, the form earlier versions sent, so the cursors they
+ * issued stay valid and a CHECK or an index condition that compares the two
+ * types does not change and needs no migration.
+ */
+const atUtc = (node: ValueNode, sqlType: "timestamp" | "timestamptz") =>
+  freeze({
+    kind: "raw",
+    parts: freeze(["timezone('UTC', ", node, ")"]),
+    sqlType,
+    composed: true,
+    delimited: true,
+    wraps: true,
+  }) satisfies ValueNode;
+
+type Moment = "timestamp" | "timestamptz";
+
+const momentOf = (type: string): Moment | undefined =>
+  PLAIN_TIMESTAMP.test(type)
+    ? "timestamp"
+    : ZONED_TIMESTAMP.test(type)
+      ? "timestamptz"
+      : undefined;
+
+/**
+ * A projected value, an aggregate argument or what an interval moves or
+ * `dateTrunc()` cuts. A prepared parameter there carries its declared type;
+ * alone beside a column it is bare and takes the column's.
+ */
+const operand = (node: ValueNode): Moment | undefined =>
+  node.kind === "placeholder"
+    ? node.codec?.parameterCast
+      ? undefined
+      : momentOf(canonicalType(node.sqlType))
+    : certain(node);
+
+/** The projection has already evaluated now() as a moment. It can no
+ * longer be rewritten inside the subquery by the outer comparison. */
+const projectedMoment = (node: ValueNode): Moment | undefined =>
+  operand(node) ??
+  (currentTime && timeParts(node) === CLOCK ? "timestamptz" : undefined);
+
+/** The one type all of the values have for certain; a bound value takes the type it stands beside. */
+const agreed = (nodes: readonly ValueNode[]): Moment | undefined => {
+  let found: Moment | undefined;
+  let declared: Moment | undefined;
+  let mixed = false;
+
+  for (const node of nodes) {
+    if (node.kind === "placeholder") {
+      const type = operand(node);
+      mixed ||= !type || (!!declared && declared !== type);
+      declared ??= type;
+      continue;
+    }
+
+    if (node.kind === "parameter") {
+      continue;
+    }
+
+    const type = certain(node);
+
+    if (type === undefined || (found !== undefined && found !== type)) {
+      return undefined;
+    }
+
+    found = type;
+  }
+
+  // A column decides the type even beside a parameter of another kind.
+  // With only parameters and literals, the parameters supply it instead.
+  return found ?? (mixed ? undefined : declared);
+};
+
+/**
+ * Whether a node is a `timestamp` or a `timestamptz` for certain, as a
+ * moment that does not depend on the session's time zone: a column of a
+ * table, and what is chosen from or computed of such columns alone (one
+ * moved by an interval, a COALESCE, a CASE, a `lag()`, MIN and MAX of one
+ * type, a column of a CTE or a query that is one of these). A `dateTrunc()`
+ * counts when it cuts a `timestamp`, or names its own zone. Undefined for
+ * everything else, which is sent as it is:
+ *
+ * - `dateTrunc()` of a `timestamptz` or of a `date` without a zone: its
+ *   result is the start of a day in the session's zone, a moment PostgreSQL
+ *   chose by that zone already;
+ * - values of both types together, whose result has the type of the first
+ *   only by PostgreSQL's rules;
+ * - `now()`, which has its own rule (see `timeMeeting`);
+ * - SQL written by hand, and every other expression.
+ */
+const certain = (node: ValueNode): Moment | undefined => {
+  switch (node.kind) {
+    case "column": {
+      const { binding, column } = node.description;
+      const source = binding.projection?.[column.name];
+
+      if (source) {
+        return projectedMoment(source.node);
+      }
+
+      // A customType's base tells its type; own keys only, as a column
+      // may be named like a member of Object.
+      const own = Object.hasOwn(binding.codecs, column.name)
+        ? binding.codecs[column.name]
+        : undefined;
+      const type = valueSqlType({
+        node,
+        outputName: "value",
+        ...(own ? { codec: own } : {}),
+      });
+
+      return momentOf(type);
+    }
+    case "binary":
+      return moves(node) ? operand(node.left) : undefined;
+    case "arrayIndex":
+      return momentOf(canonicalType(node.elementType));
+    case "coalesce":
+      return agreed(node.values);
+    case "case":
+      return agreed(node.branches.map((branch) => branch.then));
+    case "relativeWindow":
+      return agreed([node.value, ...(node.fallback ? [node.fallback] : [])]);
+    case "window":
+      return certain(node.expression);
+    case "aggregate":
+      return (node.name === "MIN" || node.name === "MAX") && node.value
+        ? operand(node.value)
+        : undefined;
+    case "subquery": {
+      const [selected] = node.query.selection;
+
+      return selected ? projectedMoment(selected.node) : undefined;
+    }
+    case "raw":
+      if (zonedTruncations.has(node)) {
+        return "timestamptz";
+      }
+
+      return truncations.has(node) &&
+        operand(node.parts[1] as ValueNode) === "timestamp"
+        ? "timestamp"
+        : undefined;
+    default:
+      return undefined;
+  }
+};
+
+/**
+ * For IN (SELECT …), convert the single outer operand, not the projection:
+ * changing a selected expression can invalidate DISTINCT with ORDER BY or
+ * change which rows a limited query returns. The subquery's column has its
+ * projected type, even when it is a prepared parameter.
+ */
+export const utcForMembership = (
+  subject: ValueNode,
+  selected: ValueNode,
+): ValueNode => {
+  const target = projectedMoment(selected);
+  if (!target) {
+    return subject;
+  }
+
+  if (
+    target === "timestamp" &&
+    readsNow(subject) &&
+    meets(PLAIN | timeParts(subject))
+  ) {
+    return inUtc(subject);
+  }
+
+  const source = certain(subject);
+  return source && source !== target ? atUtc(subject, target) : subject;
+};
+
+/**
+ * A value of one timestamp type beside a subject of the other, converted at
+ * UTC to the subject's type; undefined for every other pair.
+ *
+ * A `timestamp` column holds UTC. PostgreSQL compares it with a `timestamptz`
+ * by reading it in the session's time zone: under `America/New_York` the same
+ * moment stored in both columns is not equal to itself. So the value, on
+ * whichever side the subject leaves it, is converted at UTC, and the subject
+ * stays as written, for an index on it. Only where each side is known to be
+ * of one of the two types: an expression of both, hand-written SQL, a date
+ * and a bound value are sent as they are, and `now()` has its own rule
+ * (see `timeMeeting`).
+ */
+export const utcBeside = (
+  subject: ExpressionDescription,
+  value: unknown,
+): ValueNode | undefined => {
+  if (!isExpression(value)) {
+    return undefined;
+  }
+
+  const other = readColumn(value);
+  const own = certain(subject.node);
+  const its = certain(other.node);
+
+  return own !== undefined && its !== undefined && own !== its
+    ? atUtc(other.node, own)
+    : undefined;
+};
+
+/**
  * A value written into a column, when it is an expression made of `now()`
  * and the column is a `timestamp` without time zone: its `now()` as the UTC
  * time, which is what the column holds. Undefined for a value that is
@@ -404,16 +620,27 @@ export const timeWritten = (
   column: { readonly sqlType: string },
   codec: RuntimeCodec | undefined,
 ): ValueNode | undefined => {
-  if (!currentTime || !isExpression(value)) {
+  if (!isExpression(value)) {
     return undefined;
   }
 
   const written = readColumn(value);
+  const type = codec?.base ?? canonicalType(column.sqlType);
+  const parts = timeParts(written.node, written.codec);
 
-  return readsNow(written.node) &&
-    PLAIN_TIMESTAMP.test(codec?.base ?? canonicalType(column.sqlType)) &&
-    meets(PLAIN | timeParts(written.node, written.codec))
-    ? inUtc(written.node)
+  if (currentTime && readsNow(written.node)) {
+    return PLAIN_TIMESTAMP.test(type) && meets(PLAIN | parts)
+      ? inUtc(written.node)
+      : undefined;
+  }
+
+  // A `timestamptz` written into a `timestamp` column, or the other way:
+  // converted at UTC, not in the session's time zone.
+  const target = momentOf(type);
+  const source = certain(written.node);
+
+  return target !== undefined && source !== undefined && source !== target
+    ? atUtc(written.node, target)
     : undefined;
 };
 

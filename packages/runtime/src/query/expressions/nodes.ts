@@ -162,6 +162,8 @@ export type ValueNode =
        * shape and schema DDL
        * render the operand alone, as those versions did, so page cursors they
        * issued stay valid and existing checks and indexes do not change.
+       * Also the conversion at UTC of a `timestamptz` beside a `timestamp`
+       * (`timezone('UTC', value)`), for the same two reasons.
        */
       readonly wraps?: true;
       /**

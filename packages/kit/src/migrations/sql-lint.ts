@@ -172,10 +172,23 @@ const noteText = (
 
 const IDENTIFIER = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)`;
 const TABLE_NAME = String.raw`(${IDENTIFIER}(?:\s*\.\s*${IDENTIFIER})?)`;
+// A table the statement surely creates. Not CREATE TABLE IF NOT EXISTS: where
+// a table of the name is there already the statement does nothing, and the
+// table keeps its rows, so nothing about it is known to be new or empty.
 const CREATED_TABLE = new RegExp(
-  String.raw`^\s*CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?${TABLE_NAME}`,
+  String.raw`^\s*CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)${TABLE_NAME}`,
   "i",
 );
+// The same with IF NOT EXISTS, which creates the table for certain only
+// after this migration dropped it.
+const CREATED_IF_ABSENT = new RegExp(
+  String.raw`^\s*CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+IF\s+NOT\s+EXISTS\s+${TABLE_NAME}`,
+  "i",
+);
+const DROPPED_TABLES =
+  /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$/i;
+/** Statements that run code lint does not read, which may create anything. */
+const RUNS_CODE = /^\s*(?:DO|CALL|SELECT|WITH|EXECUTE)\b/i;
 const TARGET_TABLE = new RegExp(
   String.raw`^\s*(?:CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:(?:IF\s+NOT\s+EXISTS\s+)?${IDENTIFIER}\s+)?ON\s+(?:ONLY\s+)?|ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?)${TABLE_NAME}`,
   "i",
@@ -229,9 +242,30 @@ const INDEX_COLUMNS = new RegExp(
   "i",
 );
 // An explicit cast to a length-limited string type cuts long values instead
-// of failing, however the type name is spelled (quoted, in pg_catalog).
-const TRUNCATING_CAST =
-  /\bUSING\b[\s\S]*(?:::\s*|\bAS\s+)(?:"?pg_catalog"?\s*\.\s*)?(?:"(?:varchar|bpchar|char)"|varchar|character\s+varying|char|character|bpchar)\s*\(\s*\d+\s*\)/i;
+// of failing, however the type name is spelled (quoted, in pg_catalog, as
+// NATIONAL CHARACTER). `char` and `character` without a length are char(1),
+// and `"char"` is PostgreSQL's one-byte type: each keeps the first character.
+// `bpchar`, `varchar` and `character varying` without a length have no limit.
+// A unique key that counts two NULLs as the same value (PostgreSQL 15).
+const NULLS_EQUAL = /\bNULLS NOT DISTINCT\b/i;
+const CHARACTER = String.raw`(?:(?:national\s+)?char(?:acter)?|nchar)`;
+const TRUNCATING_CAST = new RegExp(
+  String.raw`\bUSING\b[\s\S]*(?:::\s*|\bAS\s+)(?:"?pg_catalog"?\s*\.\s*)?(?:(?:(?<sized>"(?:varchar|bpchar|char)")|varchar|bpchar|${CHARACTER}(?:\s+varying)?)\s*\(\s*\d+\s*\)|(?<byte>"char")|${CHARACTER}(?!\s+varying\b|\s*\(|[\w$"]))`,
+  "i",
+);
+/**
+ * Whether a USING expression casts to a string type that cuts. A name in
+ * quotes is PostgreSQL's type only in lower case: `"Char"` is a type of the
+ * schema's own.
+ */
+const cutsStrings = (using: string): boolean => {
+  const cut = TRUNCATING_CAST.exec(using);
+  const quoted = cut?.groups?.sized ?? cut?.groups?.byte;
+
+  return (
+    cut !== null && (quoted === undefined || quoted === quoted.toLowerCase())
+  );
+};
 // A type name: quoted, in pg_catalog, of several words, with a modifier or as an array.
 const TYPE_NAME = String.raw`(?:"(?:[^"]|"")+"(?:\s*\.\s*"(?:[^"]|"")+")?|(?:pg_catalog\s*\.\s*)?(?:double\s+precision|character\s+varying|bit\s+varying|(?:timestamp|time)(?:\s*\(\s*\d+\s*\))?\s+with(?:out)?\s+time\s+zone|[a-z_][a-z0-9_]*))(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\s*\[\s*\])*`;
 // A constant: NULL, a boolean, a number, a literal (blanked to '') or a typed
@@ -1772,14 +1806,51 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
   // CHECK (column IS NOT NULL) constraints added in this migration.
   const checks = notNullChecks();
 
+  /** Tables dropped so far and not created again. */
+  const droppedTables = new Set<string>();
+
   const findings = statements.flatMap(
     ({ words, code, notes }, position): SQLFinding[] => {
       const text = words.join(" ");
-      const createdTable = code.match(CREATED_TABLE)?.[1];
+      // A table this migration dropped is not there: CREATE TABLE IF NOT
+      // EXISTS creates it then, new and empty, as CREATE TABLE does.
+      const absent = code.match(CREATED_IF_ABSENT)?.[1];
+      const createdTable =
+        code.match(CREATED_TABLE)?.[1] ??
+        (absent !== undefined && droppedTables.has(tableKey(absent))
+          ? absent
+          : undefined);
 
       if (createdTable) {
         created.add(tableKey(createdTable));
         stillEmpty.add(tableKey(createdTable));
+        droppedTables.delete(tableKey(createdTable));
+      }
+
+      const tablesDropped = code.match(DROPPED_TABLES)?.[1]?.split(",");
+
+      if (tablesDropped) {
+        for (const name of tablesDropped) {
+          droppedTables.add(tableKey(name.trim()));
+        }
+      } else if (droppedTables.size) {
+        // The name may be taken again before CREATE TABLE IF NOT EXISTS
+        // comes: by a statement that names it (RENAME TO, SELECT INTO, a
+        // view, an index or a sequence of that name), or by code whose text
+        // lint does not read (DO, a function called from SELECT or CALL).
+        if (RUNS_CODE.test(code)) {
+          droppedTables.clear();
+        } else {
+          const named = new Set(
+            (code.match(IDENTIFIERS) ?? []).map(identifierKey),
+          );
+
+          for (const key of droppedTables) {
+            if (named.has(key.split(".").at(-1)!)) {
+              droppedTables.delete(key);
+            }
+          }
+        }
       }
 
       const target = code.match(TARGET_TABLE)?.[1];
@@ -1986,18 +2057,21 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
       /**
        * A unique key over columns added in this migration whose existing rows
        * each got their own value, or (a UNIQUE key, which accepts NULLs) hold
-       * only NULL: it cannot fail.
+       * only NULL: it cannot fail. Not a key written NULLS NOT DISTINCT over
+       * columns of NULLs: it counts two NULLs as the same value, so the
+       * second row of the table already breaks it.
        */
       const freshKey = (
         keys: readonly string[] | undefined,
         primary: boolean,
+        nullsEqual: boolean,
       ): boolean =>
         !!keys?.length &&
         (primary
           ? keys.some((key) => distinctColumns.has(column(key))) &&
             !keys.some((key) => nullColumns.has(column(key)))
           : keys.some((key) => distinctColumns.has(column(key))) ||
-            keys.every((key) => nullColumns.has(column(key))));
+            (!nullsEqual && keys.every((key) => nullColumns.has(column(key)))));
       const fresh = /^CREATE UNIQUE INDEX CONCURRENTLY\b/.test(text)
         ? finding(
             "caution",
@@ -2181,7 +2255,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
             retyped.add(column(altered![1]!));
           }
 
-          if (retypes && TRUNCATING_CAST.test(altered![2]!)) {
+          if (retypes && cutsStrings(altered![2]!)) {
             return [
               finding(
                 "destructive",
@@ -2317,7 +2391,13 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
                   : [review];
               }
 
-              if (freshKey(keys, /\bPRIMARY KEY\b/.test(actionText))) {
+              if (
+                freshKey(
+                  keys,
+                  /\bPRIMARY KEY\b/.test(actionText),
+                  NULLS_EQUAL.test(actionText),
+                )
+              ) {
                 return [fresh];
               }
 
@@ -2486,6 +2566,7 @@ export const lintMigrationSQL = (sql: string, name = "SQL"): SQLFinding[] => {
           freshKey(
             code.match(INDEX_COLUMNS)?.[1]?.match(IDENTIFIERS) ?? undefined,
             false,
+            NULLS_EQUAL.test(text),
           )
         ) {
           return [fresh];

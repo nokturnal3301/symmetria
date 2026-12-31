@@ -1011,7 +1011,7 @@ test("extensions, operator classes and storage options round-trip through snapsh
   const statements = createSchemaSQL(model.$snapshot()).map(
     (entry) => entry.sql,
   );
-  expect(statements[0]).toBe('CREATE EXTENSION IF NOT EXISTS "vector"');
+  expect(statements[0]).toBe('CREATE EXTENSION IF NOT EXISTS "vector" CASCADE');
   expect(statements.at(-1)).toBe(
     `CREATE INDEX "documents_embedding_idx" ON "documents" USING hnsw ("embedding" vector_cosine_ops) WITH (ef_construction = 64, m = 16)`,
   );
@@ -1021,7 +1021,9 @@ test("extensions, operator classes and storage options round-trip through snapsh
   expect(removal.up).toEqual([
     '-- extension "vector" is kept; drop it manually once nothing else uses it',
   ]);
-  expect(removal.down).toEqual(['CREATE EXTENSION IF NOT EXISTS "vector"']);
+  expect(removal.down).toEqual([
+    'CREATE EXTENSION IF NOT EXISTS "vector" CASCADE',
+  ]);
 
   const retuned = schema(
     {
@@ -1081,6 +1083,63 @@ test("changing ON UPDATE recreates the foreign key; keeping it changes nothing",
   ).toEqual(["caution", "caution"]);
   expect(lintMigration(changed).map((finding) => finding.level)).toEqual([
     "caution",
+  ]);
+  // Online, every statement commits on its own: one statement drops the key
+  // and adds it again, so no commit boundary leaves the table without it,
+  // and the rows it held are read again without blocking writes.
+  const online = diffSchemas(build(false), build(true), { online: true });
+
+  expect(online.up).toEqual([
+    '-- symmetria: caution: the foreign key held with the same column and target; only its actions change, and one statement replaces it, so the table is never without it.\nALTER TABLE "posts" DROP CONSTRAINT "posts_author_id_fkey", ADD CONSTRAINT "posts_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "users" ("id") ON DELETE RESTRICT ON UPDATE CASCADE NOT VALID',
+    'ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_author_id_fkey"',
+  ]);
+  expect(online.down).toEqual([
+    '-- symmetria: caution: the foreign key held with the same column and target; only its actions change, and one statement replaces it, so the table is never without it.\nALTER TABLE "posts" DROP CONSTRAINT "posts_author_id_fkey", ADD CONSTRAINT "posts_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "users" ("id") ON DELETE RESTRICT NOT VALID',
+    'ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_author_id_fkey"',
+  ]);
+  expect(
+    lintMigrationSQL(online.up.map((sql) => `${sql};`).join("\n")).map(
+      (finding) => finding.level,
+    ),
+  ).toEqual(["caution", "caution", "caution"]);
+  expect(lintMigration(online).map((finding) => finding.message)).toEqual([
+    'The foreign key of column "author_id" is replaced to change its actions: one statement drops it and adds it again NOT VALID, so the table is never without it, and a separate statement checks every existing row again while reads and writes go on.',
+  ]);
+
+  // A key whose table is renamed as well changes its name: it is dropped
+  // first and added again after the rename, and the finding says so, not
+  // that one statement replaces it.
+  const renamed = (() => {
+    const users = table({ id: int.auto });
+
+    return schema({
+      users,
+      articles: table({
+        id: int.auto,
+        author: users.onDelete.restrict.onUpdate.cascade,
+      }),
+    }).$snapshot();
+  })();
+  const renames = { tables: { posts: "articles" } };
+  const moved = diffSchemas(build(false), renamed, { online: true, renames });
+
+  expect(
+    moved.up.map((statement) =>
+      statement.split("\n").at(-1)!.split(" ").slice(0, 6).join(" "),
+    ),
+  ).toEqual([
+    'ALTER TABLE "posts" DROP CONSTRAINT "posts_author_id_fkey"',
+    'ALTER TABLE "posts" RENAME TO "articles"',
+    'ALTER TABLE "articles" RENAME CONSTRAINT "posts_pkey"',
+    'ALTER TABLE "articles" ADD CONSTRAINT "articles_author_id_fkey"',
+    'ALTER TABLE "articles" VALIDATE CONSTRAINT "articles_author_id_fkey"',
+  ]);
+  expect(
+    lintMigration(moved, renames)
+      .map((finding) => finding.message)
+      .filter((message) => message.includes("foreign key")),
+  ).toEqual([
+    'The foreign key of column "author_id" is rebuilt to change its actions: it is dropped, added again NOT VALID further down, and validated in a separate statement while reads and writes go on. Between the two the table is without the key.',
   ]);
   // NO ACTION stays out of snapshots, so earlier snapshots compare unchanged.
   expect(
@@ -2139,7 +2198,7 @@ test("an extension name may have a hyphen, as uuid-ossp does", () => {
   expect(model.$snapshot().extensions).toEqual(["pg_trgm", "uuid-ossp"]);
   expect(
     createSchemaSQL(model.$snapshot()).map((entry) => entry.sql),
-  ).toContain('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');
+  ).toContain('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" CASCADE');
   expect(() =>
     schema({ items: { id: int.auto } }, { extensions: ["Bad Name"] }),
   ).toThrow('extension names are lowercase identifiers such as "pg_trgm"');
@@ -2305,9 +2364,10 @@ test("a string that holds an array of timestamptz as text converts at UTC, up an
     'ALTER TABLE "items" ALTER COLUMN "at" TYPE varchar USING "at"::varchar',
     "RESET TIME ZONE",
   ]);
-  // An array without a zone in it reads none.
+  // An array without a zone in it reads none: an offset written in the text
+  // is dropped, which the note says.
   expect(change(text, timestamp.array).up).toEqual([
-    'ALTER TABLE "items" ALTER COLUMN "at" TYPE timestamp[] USING "at"::timestamp[]',
+    '-- symmetria: destructive: Column "at" narrows from text to timestamp[]: a time zone offset written in the elements is dropped.\nALTER TABLE "items" ALTER COLUMN "at" TYPE timestamp[] USING "at"::timestamp[]',
   ]);
   expect(change(text, int.array).down).toEqual([
     'ALTER TABLE "items" ALTER COLUMN "at" TYPE text USING "at"::text',

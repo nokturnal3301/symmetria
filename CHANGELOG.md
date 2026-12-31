@@ -4,12 +4,208 @@ Release notes cover both [`symmetria`](packages/runtime/README.md) and
 [`symmetria-kit`](packages/kit/README.md). Install matching versions. If you are
 crossing a major version, read its upgrade notes before updating.
 
-| Release line | Start here                                                                                      |
-| ------------ | ----------------------------------------------------------------------------------------------- |
-| 4.x          | [4.3.2](#432--2026-12-23) · [Upgrading to 4.3](#upgrading-1) · [Upgrading to 4.0](#upgrading-2) |
-| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)                                |
-| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                                           |
-| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)                                   |
+| Release line | Start here                                                                                                                       |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| 4.x          | [4.4.0](#440--2026-12-31) · [Upgrading to 4.4](#upgrading) · [Upgrading to 4.3](#upgrading-2) · [Upgrading to 4.0](#upgrading-3) |
+| 3.x          | [3.7.1](#371--2026-11-28) · [Changes in 3.0](#changed-behaviour)                                                                 |
+| 2.x          | [2.5.0](#250--2026-11-17) · [2.0.0](#200--2026-11-15)                                                                            |
+| 1.x          | [1.2.0](#120--2026-11-14) · [First release](#100--2026-11-08)                                                                    |
+
+## 4.4.0 — 2026-12-31
+
+Fixes from two rounds of hands-on checks of 4.3.2: migrations that could lose
+digits or leave a table without its foreign key for a moment, prepared
+parameters inside expressions, a timestamp with a time zone compared with one
+without, letter case in full-text search of a database created with the C
+locale, and smaller ones. Update `symmetria` and `symmetria-kit` together.
+
+### Upgrading
+
+- **A `timestamptz` column beside a `timestamp` column is now converted at UTC**
+  in comparisons and writes built with the library. A query that relied on the
+  session's time zone there returns different rows on a database whose time zone
+  is not UTC. Hand-written SQL, CHECKs, index conditions and a `dateTrunc()`
+  without a `timeZone` of a `timestamptz` or a `date` are as before.
+- **More type changes ask for `--allow-destructive`:** a text or an enum that
+  becomes a date, a time, a timestamp, a `real`, a `doublePrecision` or a
+  `numeric` with limited digits, also as an array of those; a text that becomes
+  a `varchar(n)[]`, and an array written into a limited string; a custom type
+  declared as `nchar(n)` or `national character varying(n)` that gets shorter;
+  anything that becomes PostgreSQL's one-byte `"char"`; and casts that lose
+  bits, interval fields, a `timetz` offset, the host part of an `inet` address,
+  or digits in `money`, `float(24)` and a `numeric` with a negative scale.
+- **`pull` declares the extensions used by the tables it reads.** Unrelated
+  extensions such as `pg_cron` no longer prevent replay in a fresh database.
+  Keep extensions used only in application SQL in `extensions` by hand.
+- **`has(null)` on an array and a third argument of `coalesce()` throw.**
+  Neither did what it says before: the filter matched no row (under `not()`,
+  only rows with an empty array), and the argument was dropped.
+- **Generated SQL text changes** in three places, which matters only if you
+  compare `toSQL()` output or statement texts: a prepared parameter inside an
+  expression carries its type (`$1::bigint`) where nothing beside it says
+  another one, a `timestamptz` beside a `timestamp` is wrapped in
+  `timezone('UTC', …)`, and migrations create extensions with `CASCADE`.
+  Existing migrations, snapshots and page cursors stay valid, with one
+  exception: a cursor of a query that gives a number to a text column
+  (`code.is(42)`, which worked on node-postgres only) is refused once, since the
+  value is now sent as `"42"`; start that listing again.
+- **A prepared `coalesce()` of parameters selected by itself returns the
+  declared type.** `coalesce(p.flag, p.other)` and `coalesce(p.flag, true)` came
+  back as the text PostgreSQL took the parameters for (`"true"`), and are a
+  boolean now, as the type says; a UUID comes back in lower case, as PostgreSQL
+  spells it. Two such values are also compared by that type: one UUID in two
+  spellings is equal to itself. The same holds for such a `coalesce()` as a
+  column of a CTE, so comparing that column with a text column, which the types
+  refuse, now fails in PostgreSQL (`text = integer`) where it used to compare
+  two texts.
+- **`pull` gives a name beyond ASCII its own key** (`заказы`, not a key made up
+  with `.named()`), so pulling such a database again writes different keys.
+
+### Runtime
+
+- **A prepared parameter inside an expression has its type.** `id.plus(p.step)`
+  with `step: bigint` was added as an integer and failed for a value above
+  2,147,483,647, and `coalesce(p.limit, 10)`, `dateTrunc("day", p.since)`, a
+  result of `.match()`, a parameter on the left of `in()` and `p.value.is(null)`
+  failed with “could not determine data type of parameter”. The parameter is
+  written with its declared type there (`$1::bigint`) where nothing beside it
+  says another one: among other parameters, bound values and values of exactly
+  its type in a `coalesce()` or a `.match()`, and in arithmetic where it is a
+  wider whole number than the other operand. Compared directly with a column,
+  beside a column of another type, a text column or a JSON path, it stays a bare
+  `$1` and is read as before. A `coalesce()` of parameters compared with a
+  column or written into one is read as that column, so
+  `label.is(coalesce(p.address, p.fallback))` compares the text you passed.
+  `count()`, `sum()`, `average()`, `lag()` and `lead()` also know a parameter's
+  type: a boolean fallback no longer comes back as the string `"false"`.
+- **A `timestamptz` compared with a `timestamp`, or copied into one, is the same
+  moment under any session time zone.** PostgreSQL reads the `timestamp` in the
+  session's zone, so with `America/New_York` a moment stored in both columns did
+  not equal itself and `update({ startsAt: createdAt })` stored a time five
+  hours off. The value on the other side is now converted with
+  `timezone('UTC', …)`, as `now()` has been since 4.3.1. It applies where both
+  sides are one of the two types for certain: columns, ones moved by an
+  interval, a `coalesce()` of one type, a `dateTrunc()` of a `timestamp` or with
+  a `timeZone` of its own, and a column of a CTE or the one column of a subquery
+  that is one of these. `in()` and `notIn()` with a subquery, `has()` on a
+  timestamp array and a `coalesce()` of timestamp parameters follow this rule. A
+  delete using `notIn()` could otherwise remove a matching row. Everything else
+  is sent as written, including a `dateTrunc()` of a `timestamptz` or a `date`
+  without a `timeZone`, whose day PostgreSQL cuts in the session's zone. An
+  interval is still counted by PostgreSQL: a `timestamptz` moved by `"1 day"`
+  moves in the session's zone.
+- **Full-text search finds a word in either letter case in a database created
+  with `LC_CTYPE 'C'`.** There PostgreSQL lowercases only A–Z, so `ÉCOLE` and
+  `école` are two words, and a question that had both asked for the first only.
+  It now asks for each spelling written (which also finds `ΟΔΟΣ` beside `οδος`,
+  whose last letter PostgreSQL and JavaScript lowercase differently), after the
+  operands a question always had, which are unchanged. Such a database also
+  reads a no-break space, a dash or an emoji as a letter; a question does not
+  ask for those, as before, and the reference says what that means for text
+  stored with them.
+- **A path at the very start of a text is found by full-text search.**
+  `~/notes.txt`, `./run.sh`, `../lib` and `~name` as the first word of a
+  document are stored by PostgreSQL in another form than further in; a question
+  that names such a path bare now asks for both.
+- **A number, a bigint or a boolean compared with a text column in a filter is
+  sent as its text on both drivers.** Bun.SQL sent it as a number and PostgreSQL
+  refused `text = integer`, while node-postgres found the row. Lookups by key
+  (`find()`, `by.<key>()`) take the value as given, as before.
+- **A `bigint` inside a JSON value is refused with the column and the key**, as
+  `NaN` is, instead of the bare `TypeError` of `JSON.stringify`.
+- **`has(null)` on a `jsonb` array finds the JSON `null` element**; on any other
+  array it is refused, with the SQL that finds NULL elements, because
+  `NULL = ANY(array)` is never true.
+- **A `dateTrunc()` is still one behind a CTE column or a subquery**, so it is
+  converted there as where it is written in place; and a `coalesce()` of
+  parameters that is the one column of a subquery is read beside what the
+  subquery is compared with.
+- **`coalesce()` refuses a third argument** and shows how to nest the calls.
+- **`search.reindex()` and `search.missing()` refuse anything but an object of
+  options** (`null`, a number, a string, an array) with a message that lists
+  them; `null` used to fail with a `TypeError`, and the others were ignored.
+- **A table with a relation named `then`** (a `then_id` column) is read whole:
+  its rows were taken for promises.
+- **OpenTelemetry: `IS DISTINCT FROM` no longer names the span.** A statement
+  with `a IS DISTINCT FROM users.email` in a `sql` field was named
+  `SELECT users.email`. The documentation now says which fixed parts of a query
+  are in `db.query.text` (a `limit`, an `offset`, JSON path keys).
+- **Bun.SQL: `explain()` and `SHOW` report the rows they return** in
+  `affectedRows`, where Bun reported 0.
+
+### Kit
+
+- **A `doublePrecision` or `real` column becomes a `numeric` with every digit it
+  holds.** PostgreSQL's own cast keeps 15 significant digits (6 for `real`), so
+  `0.12345678901234568` lost its last two without a word. The migration reads
+  the number as text first (`"weight"::text::numeric`), in a statement that sets
+  `extra_float_digits` to its default for its own transaction, so a role or a
+  database that prints floats shorter loses no digit either.
+- **A text or an enum read as a date, a time, a timestamp or a rounded number is
+  rated destructive**, with a note that says what is dropped (the time of day,
+  the offset, digits). The same for a text cut to a `varchar(n)[]` and an array
+  written into a limited string, which went through a cast that cut silently;
+  for a custom type declared as `nchar(n)` or `national character varying(n)`,
+  which is now narrowed without a cutting cast, like `char(n)`; and for a change
+  to the one-byte `"char"`, which no cast refuses.
+- **`--online`: a foreign key whose actions change is replaced in one
+  statement.** `DROP CONSTRAINT` and `ADD CONSTRAINT … NOT VALID` were two
+  statements, each committed by itself; a row written between them could point
+  at nothing and make the second fail, leaving an incomplete migration. They are
+  one `ALTER TABLE` now, followed by `VALIDATE CONSTRAINT`. A key whose table or
+  column is renamed, or whose column changes its type, in the same migration is
+  still dropped and added apart, and `lint` now says so.
+- **`lint` of saved SQL** no longer takes `CREATE TABLE IF NOT EXISTS` as a new,
+  empty table, unless the file dropped that table first and nothing since may
+  have taken the name; flags the casts that keep one character (`::char`,
+  `CAST(… AS character)`, `nchar`, `"char"`); and flags a `NULLS NOT DISTINCT`
+  key over a column that was just added, which fails on two rows.
+- **pgvector's casts are known:** `real[]` to a `vector` or a `halfvec` and back
+  no longer asks for a `using` conversion. An array of another number type has a
+  cast to a vector and none back, so it still asks for the rollback's.
+- **Conversions to text preserve a float's digits** even if the session prints
+  fewer. An enum label converted to a `timestamptz` without an explicit offset
+  is read at UTC, like an ordinary string.
+- **Migrations create extensions with `CASCADE`** and install `vector` in
+  `public` before `pg_search`, so `bm25()` works in a fresh application schema
+  outside `public`. `testDatabase()` also installs `vector` for a schema that
+  declares a vector column without `extensions: ["vector"]`, and leaves a
+  database alone that has a type of its own named `vector`.
+- **The partitions of a declared table are not extra tables** for `drift`,
+  `adopt`, `repair` and `verify`; `adopt` refused such a database.
+- **`drift` accepts a default written as `NULL::type` with the column's own
+  type**, which PostgreSQL does not store; it was reported as a mismatch on
+  every run. A NULL of another type, or for a column with a length or a
+  precision, is a default PostgreSQL stores, and is compared as one.
+- **`pull` keeps names beyond ASCII as keys**, with their foreign keys and
+  indexes declared instead of listed as unmanaged, and avoids the keys
+  `toString`, `valueOf` and `toJSON`. A name with a letter that no JavaScript
+  identifier may hold gets a key without it and `.named()`.
+- **`pull` no longer declares one relation key twice.** Two foreign key columns
+  that read as the same relation (`Order_id` beside `order_id`) gave a module
+  that did not load; one is the relation now, and the other stays a plain column
+  with its key listed as unmanaged.
+- **`discard` explains a migration that stopped part-way** and names the two
+  ways on with `repair`: after `--action retry` it is discarded as it is, and
+  after `--action complete` it is rolled back first. It advised a rollback,
+  which refuses such a migration.
+- **`advise` proposes an index for a filter on a `varchar` column**, which
+  PostgreSQL prints as `(slug)::text = …`.
+- **`lint` and `generate` agree on the national character types and `"char"`**:
+  a name in quotes is PostgreSQL's type only in lower case, so a type of your
+  own named `"Char"` is not rated as one that cuts.
+
+### Documentation
+
+- `onConflict()`: PostgreSQL picks the unique index the target fits, also one
+  the schema does not declare, and answers 42P10 where none fits (one column of
+  a composite key, a partial unique index); `upsert()` checks its `by` earlier.
+- BM25: a JSON column is searched by its top-level strings only, and `pg_search`
+  0.25.5 to 0.26.6 can fail a filtered search with
+  `bitmap intersection stream … claimed twice`, with the setting that avoids it.
+- Connecting thousands of existing rows to a new parent sends one UPDATE per
+  row; the faster form is shown.
+- `drift` before the first migration is applied, and the name of a long CHECK.
 
 ## 4.3.2 — 2026-12-23
 

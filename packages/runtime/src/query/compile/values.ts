@@ -19,6 +19,7 @@ import {
   containsBinding,
   sourceName,
   type OrderingDescription,
+  type SelectPlan,
 } from "../plan/types";
 import {
   aliasSql,
@@ -44,6 +45,8 @@ import {
 } from "./postgres/search";
 import { predicateSql } from "./predicates";
 import { ROW_ALIAS } from "./aliases";
+import { unconstrained } from "./postgres/render";
+import { canonicalType, isBuiltInType } from "../codecs/type-names";
 
 const BARE_PARAMETER = /^\(*\$\d+\)*$/;
 
@@ -136,6 +139,12 @@ const buildsJson = (node: ValueNode): boolean =>
  * parameter (see `enclosedRawSql`).
  */
 const writtenPaths = new WeakMap<Compilation, number>();
+/**
+ * What the one column of a subquery meets where the subquery stands, while
+ * the subquery renders: the column of `text IN (SELECT COALESCE($1, $2) …)`
+ * is compared with that text as the COALESCE alone would be.
+ */
+const subqueryPlaces = new WeakMap<Compilation, Map<ValueNode, Beside>>();
 /** Cached expressions whose SQL holds such a path. */
 const pathEntries = new WeakSet<object>();
 
@@ -151,6 +160,7 @@ export const valueSql = (
   node: ValueNode,
   bindings: Bindings,
   jsonOutput = false,
+  beside?: Beside,
 ): string => {
   const aggregate =
     node.kind === "subquery"
@@ -161,7 +171,16 @@ export const valueSql = (
     return aggregate;
   }
 
+  // What a COALESCE or CASE of prepared parameters is compared with or
+  // written into, where that changes how its parameters are read; the one
+  // column of a subquery is read as the subquery is.
+  const given = beside ?? subqueryPlaces.get(compilation)?.get(node);
+  const place =
+    given !== undefined && readByPlace(compilation, node, given)
+      ? given
+      : undefined;
   const cache =
+    place === undefined &&
     node.kind !== "column" &&
     node.kind !== "parameter" &&
     node.kind !== "placeholder"
@@ -184,7 +203,7 @@ export const valueSql = (
   }
 
   const paths = cache ? pathsWritten(compilation) : 0;
-  const rendered = renderValue(compilation, node, bindings, jsonOutput);
+  const rendered = renderValue(compilation, node, bindings, jsonOutput, place);
   // Protect every occurrence, including references inside an expression or
   // HAVING: PostgreSQL must recognize them as the same grouping key.
   const sql =
@@ -212,10 +231,320 @@ export const operandSql = (
   compilation: Compilation,
   node: ValueNode,
   bindings: Bindings,
+  beside?: Beside,
 ): string => {
-  const sql = valueSql(compilation, node, bindings);
+  const sql = valueSql(compilation, node, bindings, false, beside);
 
   return node.kind === "raw" && !node.delimited ? `(${sql})` : sql;
+};
+
+/**
+ * PostgreSQL's own types whose values compare differently as text: 100 is
+ * not below 20, `1.0` is `1.00`, a uuid is itself in either letter case.
+ */
+const TYPED_WHEN_BOUND = new Set([
+  "smallint",
+  "integer",
+  "bigint",
+  "numeric",
+  "double precision",
+  "boolean",
+  "date",
+  "time",
+  "timetz",
+  "timestamp",
+  "timestamptz",
+  "interval",
+  "uuid",
+  "inet",
+  "bytea",
+]);
+
+/**
+ * The type a bound value of a declared type is written with where PostgreSQL
+ * has nothing else to take its type from, without a length or scale, which
+ * would cut or round the value; undefined for a type sent as it is. Text
+ * types, enums and a customType() stay untyped: a length would change the
+ * answer, and the name of the others cannot be cast to safely.
+ */
+export const typeWhenBound = (sqlType: string): string | undefined => {
+  const type = unconstrained(canonicalType(sqlType));
+
+  return TYPED_WHEN_BOUND.has(type) ? type : undefined;
+};
+
+/**
+ * A parameter with no column to infer its type from. Even text needs a cast
+ * for COUNT($1) and IS NULL; otherwise PostgreSQL cannot resolve the input.
+ * Never name an enum or a domain here. As in projections, omit modifiers.
+ */
+export const standaloneSql = (
+  compilation: Compilation,
+  node: ValueNode,
+  sql: string,
+): string =>
+  node.kind === "placeholder" &&
+  !node.codec?.parameterCast &&
+  !compilation.shapeOnly
+    ? compilation.renderer.cast(sql, {
+        kind: "typed",
+        type: isBuiltInType(canonicalType(node.sqlType))
+          ? node.sqlType
+          : "text",
+      })
+    : sql;
+
+/**
+ * The numbers in the order PostgreSQL widens them: each holds every value of
+ * the ones before it (a real and a double precision nearly so).
+ */
+const NUMBER_RANK: Readonly<Record<string, number>> = {
+  smallint: 1,
+  integer: 2,
+  bigint: 3,
+  numeric: 4,
+  real: 5,
+  "double precision": 6,
+};
+
+/**
+ * What a value meets where it stands: the values it is returned `among`
+ * (the others of a COALESCE, the results of a CASE, the arguments of a
+ * function) and the values it is compared with or written into (`against`:
+ * the other side of a comparison, an IN list, the column of an assignment).
+ */
+export type Beside = {
+  readonly among?: readonly ValueNode[] | undefined;
+  readonly against?: readonly ValueNode[] | undefined;
+  /** A cast the library writes follows the value and says what it is. */
+  readonly cast?: boolean | undefined;
+};
+
+/** A bound value or another parameter, which says nothing of its own type. */
+const saysNothing = (node: ValueNode): boolean =>
+  node.kind === "placeholder" ||
+  (node.kind === "parameter" && node.cast === undefined);
+
+const namedType = (node: ValueNode): string =>
+  unconstrained(
+    canonicalType(expressionSqlType({ node, outputName: "value" })),
+  );
+
+/**
+ * Whether a prepared parameter declared as `type` keeps that type beside
+ * `sibling`. A bound value and another parameter say nothing of their own.
+ * A value it is returned among must be of exactly its type: PostgreSQL gives
+ * a COALESCE the widest type of its values, so a double precision parameter
+ * beside a bigint or numeric column would round the column's own values, and
+ * an integer one would refuse a fraction the column takes. A value it is
+ * compared with may be another kind of number (a bigint searched for in a
+ * list of integer columns). Beside anything else the parameter stays bare
+ * and PostgreSQL reads it as the sibling: a uuid, an address or a date
+ * declared for a value that meets a text column or a JSON path is that text,
+ * as it always was, not the type's own spelling of it (`10.0.0.1/32`, a
+ * uuid in lowercase), and `COALESCE(text, $1::numeric)` would not run.
+ */
+const readsAs = (type: string, sibling: ValueNode, exact: boolean): boolean => {
+  if (saysNothing(sibling)) {
+    return true;
+  }
+
+  const other = namedType(sibling);
+
+  return (
+    other === type || (!exact && type in NUMBER_RANK && other in NUMBER_RANK)
+  );
+};
+
+/** The type a prepared parameter is written with, when it can be. */
+const declaredType = (
+  compilation: Compilation,
+  node: ValueNode,
+): string | undefined =>
+  node.kind !== "placeholder" ||
+  compilation.shapeOnly ||
+  node.codec?.parameterCast
+    ? undefined
+    : typeWhenBound(node.sqlType);
+
+const keepsType = (type: string, node: ValueNode, beside: Beside): boolean =>
+  !beside.cast &&
+  !beside.among?.some(
+    (sibling) => sibling !== node && !readsAs(type, sibling, true),
+  ) &&
+  !beside.against?.some(
+    (sibling) => sibling !== node && !readsAs(type, sibling, false),
+  );
+
+/**
+ * An argument of a function the library writes, a value of COALESCE or CASE,
+ * the value an IN list is searched for. A prepared parameter there is
+ * written with its declared type, as a literal in the same place is: bare,
+ * PostgreSQL takes its type from the neighbour (a parameter beside a literal
+ * was "unknown + unknown", `date_trunc(unknown, unknown)` was not unique,
+ * `COALESCE($1, $2)` was a text). Only where each value `beside` it reads as
+ * that type (see `readsAs`). Beside a column in a comparison it stays bare,
+ * and the column says what it is. A parameter with a cast of its own
+ * (`$1::text::real`) keeps that, and a page cursor's shape keeps the operand
+ * bare, the form earlier versions sent.
+ */
+export const declaredOperandSql = (
+  compilation: Compilation,
+  node: ValueNode,
+  bindings: Bindings,
+  beside: Beside = {},
+): string =>
+  declared(
+    compilation,
+    node,
+    operandSql(compilation, node, bindings, beside),
+    beside,
+  );
+
+/** The same for a value that stands between commas or keywords, where raw SQL needs no parentheses. */
+const declaredValueSql = (
+  compilation: Compilation,
+  node: ValueNode,
+  bindings: Bindings,
+  beside: Beside,
+): string =>
+  declared(
+    compilation,
+    node,
+    valueSql(compilation, node, bindings, false, beside),
+    beside,
+  );
+
+const declared = (
+  compilation: Compilation,
+  node: ValueNode,
+  sql: string,
+  beside: Beside,
+): string => {
+  const type = declaredType(compilation, node);
+
+  return type === undefined || !keepsType(type, node, beside)
+    ? sql
+    : `${sql}::${type}`;
+};
+
+/**
+ * An operand of arithmetic. Bare, a prepared parameter is read as the other
+ * operand: a bigint beside an integer column was out of range, and a number
+ * of days beside a date was "operator is not unique". So it is written with
+ * its declared type, except where that is a number no wider than the other
+ * operand's: there PostgreSQL's reading holds every value of the declared
+ * type, and the declared one would only narrow it (`smallint * $1::smallint`
+ * overflows where `smallint * $1` did not for a driver that sends an
+ * integer; `double + $1::integer` refuses a fraction).
+ */
+const arithmeticOperandSql = (
+  compilation: Compilation,
+  node: ValueNode,
+  other: ValueNode,
+  bindings: Bindings,
+): string => {
+  const sql = operandSql(compilation, node, bindings);
+  const type = declaredType(compilation, node);
+
+  if (type === undefined) {
+    return sql;
+  }
+
+  const rank = NUMBER_RANK[type];
+  const beside = saysNothing(other) ? undefined : NUMBER_RANK[namedType(other)];
+
+  return rank !== undefined && beside !== undefined && rank <= beside
+    ? sql
+    : `${sql}::${type}`;
+};
+
+/**
+ * The values of a COALESCE and the results of a CASE, at any depth: what
+ * the expression gives back, which is what it is compared with or written
+ * into as a whole.
+ */
+const givenBack = (node: ValueNode): readonly ValueNode[] =>
+  node.kind === "coalesce"
+    ? node.values
+    : node.kind === "case"
+      ? node.branches.map((branch) => branch.then)
+      : [];
+
+/** The one column a subquery gives, when it gives one. */
+const onlyColumn = (query: SelectPlan): ValueNode | undefined =>
+  query.selection.length === 1 ? query.selection[0]!.node : undefined;
+
+/**
+ * Renders a subquery whose one column is read beside what the subquery is
+ * compared with or written into.
+ */
+export const subqueryBeside = (
+  compilation: Compilation,
+  query: SelectPlan,
+  beside: Beside | undefined,
+  render: () => string,
+): string => {
+  const column = onlyColumn(query);
+
+  if (beside === undefined || column === undefined) {
+    return render();
+  }
+
+  const places = subqueryPlaces.get(compilation) ?? new Map();
+
+  subqueryPlaces.set(compilation, places);
+  places.set(column, beside);
+
+  try {
+    return render();
+  } finally {
+    places.delete(column);
+  }
+};
+
+/**
+ * Whether what stands outside a COALESCE or CASE leaves one of its prepared
+ * parameters bare that would be typed by the expression alone: a COALESCE
+ * of integer parameters compared with a text column is that text, as a bare
+ * parameter there is. Only then is the expression rendered for its place;
+ * otherwise it renders as it does anywhere, and is shared with the other
+ * clauses that hold it.
+ */
+const readByPlace = (
+  compilation: Compilation,
+  node: ValueNode,
+  beside: Beside,
+): boolean => {
+  if (node.kind === "subquery") {
+    const column = onlyColumn(node.query);
+
+    return column !== undefined && readByPlace(compilation, column, beside);
+  }
+
+  const values = givenBack(node);
+
+  if (
+    !values.length ||
+    (!beside.cast && !beside.among?.length && !beside.against?.length)
+  ) {
+    return false;
+  }
+
+  const within: Beside = {
+    among: [...values, ...(beside.among ?? [])],
+    against: beside.against,
+    cast: beside.cast,
+  };
+
+  return values.some((value) => {
+    const type = declaredType(compilation, value);
+
+    return type === undefined
+      ? readByPlace(compilation, value, within)
+      : keepsType(type, value, { among: values }) &&
+          !keepsType(type, value, within);
+  });
 };
 
 /** One ORDER BY key with its direction and optional NULLS position. */
@@ -302,7 +631,13 @@ const aggregateSql = (
   node: Extract<ValueNode, { kind: "aggregate" }>,
   bindings: Bindings,
 ): ((over?: string) => string) => {
-  const value = node.value ? valueSql(compilation, node.value, bindings) : "*";
+  const value = node.value
+    ? standaloneSql(
+        compilation,
+        node.value,
+        valueSql(compilation, node.value, bindings),
+      )
+    : "*";
   const float =
     !!node.numeric &&
     !!node.value &&
@@ -354,7 +689,24 @@ const rawOperandSql = (
   part: ValueNode,
   bindings: Bindings,
 ): string => {
-  const sql = operandSql(compilation, part, bindings);
+  // A hand-written template says what its values are in its own SQL, and so
+  // does the library where a cast follows the value (`$1::interval`,
+  // `($1)::text`). In any other function it writes (date_trunc, div), a
+  // prepared parameter is read as the type it was declared with, unless
+  // another argument is of another type (`replace(text, $1, $2)`,
+  // `nullif(bigint, $1)`, which gives the first argument back).
+  // Under such a cast a COALESCE of parameters stays bare as well: an
+  // address read as text (`(COALESCE($1, $2))::text`) is the text given.
+  const next = node.parts[node.parts.indexOf(part) + 1];
+  const sql = node.template
+    ? operandSql(compilation, part, bindings)
+    : typeof next === "string" && /^\)*::/.test(next)
+      ? operandSql(compilation, part, bindings, { cast: true })
+      : declaredOperandSql(compilation, part, bindings, {
+          among: node.parts.filter(
+            (other): other is ValueNode => typeof other !== "string",
+          ),
+        });
 
   return node.template &&
     !compilation.shapeOnly &&
@@ -407,6 +759,7 @@ const renderValue = (
   node: ValueNode,
   bindings: Bindings,
   jsonOutput: boolean,
+  place: Beside | undefined,
 ): string => {
   const { renderer } = compilation;
 
@@ -527,17 +880,52 @@ const renderValue = (
     case "condition":
       return `(${predicateSql(compilation, node.predicate, bindings)})`;
     case "binary":
-      return `(${operandSql(compilation, node.left, bindings)} ${node.operator} ${operandSql(compilation, node.right, bindings)})`;
+      return `(${arithmeticOperandSql(compilation, node.left, node.right, bindings)} ${node.operator} ${arithmeticOperandSql(compilation, node.right, node.left, bindings)})`;
     case "aggregate":
       return aggregateSql(compilation, node, bindings)();
-    case "case":
-      return `(CASE ${valueSql(compilation, node.value, bindings)} ${node.branches.map((branch) => `WHEN ${valueSql(compilation, branch.when, bindings)} THEN ${valueSql(compilation, branch.then, bindings)}`).join(" ")} END)`;
-    case "coalesce":
-      return `COALESCE(${node.values.map((value) => valueSql(compilation, value, bindings)).join(", ")})`;
+    // The value a CASE looks at and the results it gives, and the values of
+    // a COALESCE: a prepared parameter there has its declared type, where
+    // the other results or values are of that type too, and where what the
+    // expression itself is compared with or written into (`place`) reads as
+    // it. A WHEN is compared with the value and takes its type from it.
+    case "case": {
+      const whens = node.branches.map((branch) => branch.when);
+      const results: Beside = {
+        among: [
+          ...node.branches.map((branch) => branch.then),
+          ...(place?.among ?? []),
+        ],
+        against: place?.against,
+        cast: place?.cast,
+      };
+
+      return `(CASE ${declaredValueSql(compilation, node.value, bindings, { against: whens })} ${node.branches.map((branch) => `WHEN ${valueSql(compilation, branch.when, bindings)} THEN ${declaredValueSql(compilation, branch.then, bindings, results)}`).join(" ")} END)`;
+    }
+    case "coalesce": {
+      const values: Beside = {
+        among: [...node.values, ...(place?.among ?? [])],
+        against: place?.against,
+        cast: place?.cast,
+      };
+
+      return `COALESCE(${node.values.map((value) => declaredValueSql(compilation, value, bindings, values)).join(", ")})`;
+    }
     case "tuple":
       return `(${node.values.map((value) => valueSql(compilation, value, bindings)).join(", ")})`;
-    case "relativeWindow":
-      return `${node.name.toUpperCase()}(${[node.value, node.offset, ...(node.fallback ? [node.fallback] : [])].map((value) => valueSql(compilation, value, bindings)).join(", ")})`;
+    case "relativeWindow": {
+      // LAG and LEAD infer one type for the value and its default. Without
+      // a typed argument both can become text (including the string "false").
+      const value = standaloneSql(
+        compilation,
+        node.value,
+        valueSql(compilation, node.value, bindings),
+      );
+      const offset = valueSql(compilation, node.offset, bindings);
+      const fallback = node.fallback
+        ? `, ${valueSql(compilation, node.fallback, bindings)}`
+        : "";
+      return `${node.name.toUpperCase()}(${value}, ${offset}${fallback})`;
+    }
     case "window": {
       // The expression renders first, so its parameters precede the frame's.
       const aggregate =
@@ -601,7 +989,7 @@ const renderValue = (
       return aggregate ? aggregate(suffix) : `${expressionSQL}${suffix}`;
     }
     case "subquery":
-      return `(${compilation.selectSql(node.query, bindings)})`;
+      return `(${subqueryBeside(compilation, node.query, place, () => compilation.selectSql(node.query, bindings))})`;
     case "searchRank":
       return searchRankSql(
         searchVector(compilation, node.value, bindings, node.language),

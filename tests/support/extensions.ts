@@ -7,7 +7,7 @@ const rowsOf = (result: unknown): Record<string, unknown>[] =>
 
 /**
  * Whether the test server can provide an extension. When it can, the extension is
- * installed into `public` once so suites that put `public` on their search_path see it.
+ * installed once, in its required schema or in `public` for relocatable types.
  */
 export const hasExtension = async (
   url: string | undefined,
@@ -34,7 +34,7 @@ export const hasExtension = async (
     }
 
     await driver.execute({
-      sql: `CREATE EXTENSION IF NOT EXISTS "${name}" SCHEMA public`,
+      sql: `CREATE EXTENSION IF NOT EXISTS "${name}"${name === "pg_search" ? "" : " SCHEMA public"} CASCADE`,
       parameters: [],
     });
 

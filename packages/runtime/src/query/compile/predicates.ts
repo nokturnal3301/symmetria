@@ -23,7 +23,16 @@ import {
   type Bindings,
   type Compilation,
 } from "./state";
-import { jsonPrecisionSql, operandSql, searchVector, valueSql } from "./values";
+import {
+  declaredOperandSql,
+  subqueryBeside,
+  jsonPrecisionSql,
+  operandSql,
+  searchVector,
+  standaloneSql,
+  typeWhenBound,
+  valueSql,
+} from "./values";
 import { ReadableNames } from "./aliases";
 
 const sqlTypeOf = (node: ValueNode): string =>
@@ -80,28 +89,6 @@ const largeListType = (
 };
 
 /**
- * PostgreSQL's own types whose values compare differently as text: 100 is
- * not below 20, `1.0` is `1.00`, a uuid is itself in either letter case.
- */
-const TYPED_WHEN_BOUND = new Set([
-  "smallint",
-  "integer",
-  "bigint",
-  "numeric",
-  "double precision",
-  "boolean",
-  "date",
-  "time",
-  "timetz",
-  "timestamp",
-  "timestamptz",
-  "interval",
-  "uuid",
-  "inet",
-  "bytea",
-]);
-
-/**
  * The type to write on every operand of a comparison of bound values alone
  * (a prepared parameter with a literal or with another parameter), or
  * undefined to write them as they are. With no column or expression beside
@@ -136,10 +123,7 @@ export const boundValuesType = (
     declared ??= operand.sqlType;
   }
 
-  const type =
-    declared === undefined ? undefined : unconstrained(canonicalType(declared));
-
-  return type !== undefined && TYPED_WHEN_BOUND.has(type) ? type : undefined;
+  return declared === undefined ? undefined : typeWhenBound(declared);
 };
 
 /**
@@ -334,8 +318,13 @@ export const predicateSql = (
     }
     case "notTrue":
       return `(${predicateSql(compilation, description.predicate, bindings)}) IS NOT TRUE`;
-    case "nullCheck":
-      return `${operandSql(compilation, description.value, bindings)} IS ${description.negated ? "NOT " : ""}NULL`;
+    case "nullCheck": {
+      const { value } = description;
+      const operand = operandSql(compilation, value, bindings);
+      const typed = standaloneSql(compilation, value, operand);
+
+      return `${typed} IS ${description.negated ? "NOT " : ""}NULL`;
+    }
     case "comparison": {
       const { operator } = description;
       const nullable =
@@ -350,6 +339,9 @@ export const predicateSql = (
       // A jsonb column or path compared bare, which its indexes serve,
       // reads JSON null as NULL as its NULLIF() would; a cursor's shape
       // keeps the comparison alone, the form earlier versions sent.
+      // A COALESCE or CASE of prepared parameters is read beside the other
+      // side, as a bare parameter there is: beside a text column it is that
+      // text, whatever type its parameters declare.
       const left = operandSql(
         compilation,
         path ??
@@ -357,8 +349,11 @@ export const predicateSql = (
             ? bareJsonOperand(description.left)
             : description.left),
         bindings,
+        { against: [description.right] },
       );
-      const right = operandSql(compilation, description.right, bindings);
+      const right = operandSql(compilation, description.right, bindings, {
+        against: [description.left],
+      });
       const bound = COMPARES_VALUES.has(operator)
         ? boundComparisonType(compilation, [
             description.left,
@@ -431,13 +426,24 @@ export const predicateSql = (
       return `(CASE WHEN ${checked} IS NULL THEN ${whenNull} ELSE ${comparison} END)`;
     }
     case "between": {
+      const compared = [
+        description.value,
+        description.lower,
+        description.upper,
+      ];
+      const beside = (node: ValueNode) => ({
+        against: compared.filter((other) => other !== node),
+      });
       const operand = (node: ValueNode) =>
-        operandSql(compilation, node, bindings);
+        operandSql(compilation, node, bindings, beside(node));
 
-      const value = operand(
+      const value = operandSql(
+        compilation,
         description.bareJson
           ? bareJsonOperand(description.value)
           : description.value,
+        bindings,
+        beside(description.value),
       );
       const bound = boundComparisonType(compilation, [
         description.value,
@@ -512,11 +518,25 @@ export const predicateSql = (
             ...description.values,
           ])
         : undefined;
-      const left = typedOperand(
-        description.value,
-        operandSql(compilation, description.value, bindings),
-        bound,
-      );
+      // Searched for in a list of bound values alone, the value takes the
+      // list's type. In any other list (a column among the values, a query),
+      // a prepared parameter is written with its own where the list is of
+      // that kind: bare, PostgreSQL would read a bigint as the integer
+      // column of the list. Beside a text column or a JSON path it stays
+      // bare and is compared as that text.
+      const listed: readonly ValueNode[] = Array.isArray(description.values)
+        ? description.values
+        : [{ kind: "subquery", query: description.values }];
+      const left =
+        bound === undefined
+          ? declaredOperandSql(compilation, description.value, bindings, {
+              against: listed,
+            })
+          : typedOperand(
+              description.value,
+              operandSql(compilation, description.value, bindings),
+              bound,
+            );
       // An IN list of a jsonb column or path is FALSE for JSON null, as `=`.
       const bareMembership = (membership: string) =>
         description.bareJson && !compilation.shapeOnly
@@ -555,12 +575,20 @@ export const predicateSql = (
             .map((value) =>
               typedOperand(
                 value,
-                operandSql(compilation, value, bindings),
+                operandSql(compilation, value, bindings, {
+                  against: [description.value],
+                }),
                 bound,
               ),
             )
             .join(", ")
-        : compilation.selectSql(description.values as SelectPlan, bindings);
+        : subqueryBeside(
+            compilation,
+            description.values as SelectPlan,
+            { against: [description.value] },
+            () =>
+              compilation.selectSql(description.values as SelectPlan, bindings),
+          );
 
       return bareMembership(
         `${left} ${description.negated ? "NOT " : ""}IN (${operand})`,

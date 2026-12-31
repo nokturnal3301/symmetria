@@ -434,6 +434,24 @@ test("an array of more than one dimension is refused however it arrives", () => 
   ]);
 });
 
+test("a json value refuses a bigint by its key, as it refuses NaN", () => {
+  const json = codecFor("jsonb")!.encode as (value: unknown) => unknown;
+  const list = codecFor("jsonb[]")!.encode as (value: unknown) => unknown;
+
+  // JSON.stringify's own TypeError names neither the key nor, further up,
+  // the column.
+  expect(() => json(1n)).toThrow(
+    "symmetria: a json or jsonb value cannot hold a bigint: JSON.stringify has no form for it; write it as a number or as a string",
+  );
+  expect(() => json({ meta: { views: 1n } })).toThrow('(at "views")');
+  expect(() => json([0, 2n])).toThrow('(at "1")');
+  expect(() => list([{ a: 3n }])).toThrow('(at "a")');
+  // One that says how it is written is written so.
+  expect(json({ views: { toJSON: () => String(9007199254740993n) } })).toBe(
+    '{"views":"9007199254740993"}',
+  );
+});
+
 test("a json value refuses NaN and Infinity at any depth instead of writing null", () => {
   const json = codecFor("jsonb")!.encode as (value: unknown) => unknown;
   const list = codecFor("jsonb[]")!.encode as (value: unknown) => unknown;

@@ -15,6 +15,7 @@ import {
   text,
   many,
   one,
+  sql,
 } from "../../../packages/runtime/src";
 import { createPostgresDriver } from "../../../packages/runtime/src/driver/pool";
 import type {
@@ -241,6 +242,26 @@ test("a span is named after the statement's own table, and a cursor after its st
     total: user.posts.count(),
   }));
   expect(spans().map((span) => span.name)).toEqual(["SELECT users"]);
+
+  // IS [NOT] DISTINCT FROM compares two values: its FROM names no table.
+  // The span was named "SELECT users.name" after the column behind it.
+  exporter.reset();
+  await database.users((user) => ({
+    changed: sql<boolean>`${user.name} IS DISTINCT FROM ${user.name}`,
+    same: sql<boolean>`${user.name} is not distinct from ${user.name}`,
+  }));
+  await database
+    .users((user) => ({
+      id: user.id,
+      changed: sql<boolean>`${user.name} IS NOT DISTINCT FROM ${user.name}`,
+    }))
+    .cte("compared")((compared) => ({ id: compared.id }));
+  expect(
+    spans().map((span) => [span.name, span.attributes["db.collection.name"]]),
+  ).toEqual([
+    ["SELECT users", "users"],
+    ["SELECT users", "users"],
+  ]);
 });
 
 test("a CTE read is named after the table the CTE reads, and a $batch() after its first read", async () => {

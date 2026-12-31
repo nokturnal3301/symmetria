@@ -6,6 +6,8 @@ import {
   text,
   timestamp,
   timestamptz,
+  prepare,
+  coalesce,
 } from "../../../packages/runtime/src";
 import { testDatabase } from "../../support/postgres";
 
@@ -45,6 +47,7 @@ describe.skipIf(!databaseUrl)(
       await database.events.insert({
         authorId: 1,
         at: instant,
+        zoned: instant,
         local: new Date("1999-12-31T23:59:59.000Z"),
         history: [instant, new Date("2000-01-01T00:00:00.000Z")],
       });
@@ -79,6 +82,64 @@ describe.skipIf(!databaseUrl)(
         local: new Date("1999-12-31T23:59:59.000Z"),
         history: [instant, new Date("2000-01-01T00:00:00.000Z")],
       });
+    });
+
+    test("membership in a subquery and in an array compares the same instant in UTC", async () => {
+      const instants = database.events(({ zoned }) => ({ zoned }), {
+        orderBy: ({ zoned }) => zoned.descending,
+        limit: 1,
+      });
+      const times = database.events(({ at }) => ({ at }));
+      expect(
+        await database
+          .events({
+            where: (e) => [
+              e.at.in(instants),
+              e.zoned.in(times),
+              e.history.has(e.zoned),
+              e.history.path(0).is(e.zoned),
+              e.local.notIn(instants),
+            ],
+          })
+          .count(),
+      ).toBe(1);
+      expect(
+        await database.events.delete({ where: (e) => e.at.notIn(instants) }),
+      ).toEqual({ affectedRows: 0 });
+    });
+
+    test("prepared timestamps agree when compared, selected and written", async () => {
+      const params = { first: timestamptz.nullable, next: timestamptz };
+      const read = prepare(params, (p) => {
+        const when = coalesce(p.first, p.next);
+        const instants = database.events(() => ({ when }));
+        const projected = database
+          .events(
+            (e) => ({
+              at: e.at,
+              when,
+              given: p.next,
+            }),
+            { where: (e) => [e.at.is(when), e.at.in(instants)] },
+          )
+          .cte("projected");
+        return projected((e) => ({ at: e.at }), {
+          where: (e) => [e.at.is(e.when), e.at.is(e.given)],
+        });
+      });
+      expect(await read({ first: null, next: instant })).toEqual([
+        { at: instant },
+      ]);
+
+      const write = prepare(params, (p) =>
+        database.events
+          .byId(1)
+          .update({ at: coalesce(p.first, p.next) })
+          .returning("at"),
+      );
+      expect(await write({ first: instant, next: new Date(0) })).toEqual([
+        { at: instant },
+      ]);
     });
 
     test("nested JSON, filters and keyset pages agree with flat reads", async () => {

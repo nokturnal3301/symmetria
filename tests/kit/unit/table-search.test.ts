@@ -41,8 +41,9 @@ test("a searched table migrates as a vector column, its indexes and the extensio
   expect(
     createSchemaSQL(schema({ documents }).$snapshot()).map(({ sql }) => sql),
   ).toEqual([
-    'CREATE EXTENSION IF NOT EXISTS "pg_search"',
-    'CREATE EXTENSION IF NOT EXISTS "vector"',
+    // pg_search references public.vector even on a non-public search_path.
+    'CREATE EXTENSION IF NOT EXISTS "vector" SCHEMA "public" CASCADE',
+    'CREATE EXTENSION IF NOT EXISTS "pg_search" CASCADE',
     [
       'CREATE TABLE "documents" (',
       '  "id" integer GENERATED ALWAYS AS IDENTITY NOT NULL,',
@@ -70,7 +71,7 @@ test("adding a search to an existing table adds the column and indexes, and remo
   const added = diffSchemas(before, after);
 
   expect(added.up).toEqual([
-    'CREATE EXTENSION IF NOT EXISTS "vector"',
+    'CREATE EXTENSION IF NOT EXISTS "vector" CASCADE',
     'ALTER TABLE "documents" ADD COLUMN "about" vector(4)',
     `ALTER TABLE "documents" ADD COLUMN "about_words" tsvector GENERATED ALWAYS AS (setweight(to_tsvector('simple', coalesce("body", '')), 'A')) STORED`,
     'CREATE INDEX "documents_about_meaning_idx" ON "documents" USING hnsw ("about" vector_cosine_ops)',

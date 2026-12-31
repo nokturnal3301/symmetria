@@ -93,6 +93,18 @@ export const lintMigration = (
     plan.up.includes(
       `ALTER TABLE ${quoteIdentifier(table)} VALIDATE CONSTRAINT ${quoteIdentifier(constraint)}`,
     );
+  /**
+   * A constraint the plan drops and adds again in one statement (--online,
+   * for a foreign key whose actions change under its own names): the table
+   * is never without it.
+   */
+  const replacedAtOnce = (table: string, constraint: string): boolean => {
+    const replacing = `ALTER TABLE ${quoteIdentifier(table)} DROP CONSTRAINT ${quoteIdentifier(constraint)}, ADD CONSTRAINT ${quoteIdentifier(constraint)} `;
+
+    return plan.up.some((statement) =>
+      statement.split("\n").some((line) => line.startsWith(replacing)),
+    );
+  };
   const validation = (
     table: string,
     constraint: string,
@@ -305,13 +317,37 @@ export const lintMigration = (
         (column.references.onDelete !== next.references.onDelete ||
           column.references.onUpdate !== next.references.onUpdate)
       ) {
-        report(
-          "caution",
-          after.name,
-          `The foreign key of column "${next.name}" is rebuilt to change its actions; PostgreSQL checks every existing row again while it holds a lock.`,
-          "It cannot fail, as the key held; on a large table run the migration in a quiet hour, or generate with --online.",
-          next.name,
-        );
+        // Online, one statement replaces the key and the rows are read again
+        // by VALIDATE, under a lock that lets reads and writes go on. A key
+        // whose table or column is renamed as well is dropped first and
+        // added again further down, validated in its own statement.
+        const key = objectName(after.name, next.name, "fkey");
+
+        if (replacedAtOnce(after.name, key)) {
+          report(
+            "caution",
+            after.name,
+            `The foreign key of column "${next.name}" is replaced to change its actions: one statement drops it and adds it again NOT VALID, so the table is never without it, and a separate statement checks every existing row again while reads and writes go on.`,
+            "It cannot fail, as the key held.",
+            next.name,
+          );
+        } else if (validatedLater(after.name, key)) {
+          report(
+            "caution",
+            after.name,
+            `The foreign key of column "${next.name}" is rebuilt to change its actions: it is dropped, added again NOT VALID further down, and validated in a separate statement while reads and writes go on. Between the two the table is without the key.`,
+            "It cannot fail on the rows the key held; a row written without a parent while the key is gone makes the validation fail.",
+            next.name,
+          );
+        } else {
+          report(
+            "caution",
+            after.name,
+            `The foreign key of column "${next.name}" is rebuilt to change its actions; PostgreSQL checks every existing row again while it holds a lock.`,
+            "It cannot fail, as the key held; on a large table run the migration in a quiet hour, or generate with --online.",
+            next.name,
+          );
+        }
       }
     }
 
@@ -647,7 +683,7 @@ export const lintMigration = (
         "destructive",
         table.name,
         conversionMessage(before, after, change),
-        change.assignmentCast
+        change.assignmentCast || change.through
           ? "Shorten or move longer values first, then generate with --allow-destructive; the SQL has no truncating cast, so PostgreSQL refuses values that still do not fit."
           : change.cleared
             ? "Generate with --allow-destructive, then compute the embeddings again after the migration (search.reindex() for a search's own column)."

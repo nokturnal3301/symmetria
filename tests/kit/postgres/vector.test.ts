@@ -123,8 +123,8 @@ describe.skipIf(!available)("pgvector in migrations, drift and pull", () => {
         vectorModule: resolve("packages/runtime/src/entries/vector.ts"),
       });
 
-      // The server image may ship other extensions; they are declared too.
-      expect(result.extensions).toContain("vector");
+      // Other extensions shipped by the server image do not belong to this schema.
+      expect(result.extensions).toEqual(["vector"]);
       expect(result.source).toContain("embedding: vector(3),");
       expect(result.source).toContain(
         'embedding: index(operatorClass(documents.embedding, "vector_cosine_ops")).using("hnsw").with({ ef_construction: 64, m: 16 }),',

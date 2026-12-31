@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
   junction,
+  many,
+  maybe,
   schema,
   table,
   int,
@@ -625,6 +627,34 @@ test("a relation returned by its name selects the related row, as a shape of its
   ).toThrow(
     "symmetria: RETURNING shapes require row-local expressions without relations, aggregates, windows or query options",
   );
+});
+
+test("a relation named then does not make its row look like a promise", () => {
+  // `pull` writes this relation for a foreign-key column then_id. A row
+  // returned whole holds the relation's handle under `then`, a function, as
+  // a promise holds its method.
+  const steps = table({ id: int.auto, label: text, jobs: many });
+  const flows = schema(
+    { steps, jobs: table({ id: int.auto, then: maybe(steps.jobs) }) },
+    { executor: async () => [] },
+  );
+  const jobs = `(SELECT COALESCE(json_agg("row".*), '[]'::json) FROM (SELECT "jobs"."id" AS "id", "jobs"."then_id" AS "thenId"\nFROM "jobs"\nWHERE "steps"."id" = "jobs"."then_id") AS "row") AS "jobs"`;
+
+  expect(flows.steps(({ id, jobs }) => ({ id, jobs })).toSQL().sql).toBe(
+    `SELECT "steps"."id" AS "id", ${jobs}\nFROM "steps"`,
+  );
+  expect(flows.jobs((_, { row }) => ({ ...row })).toSQL().sql).toBe(
+    `SELECT "jobs"."id" AS "id", "jobs"."then_id" AS "thenId"\nFROM "jobs"`,
+  );
+  expect(
+    flows.jobs(({ id, then }) => ({ id, label: then.label })).toSQL().sql,
+  ).toBe(
+    `SELECT "jobs"."id" AS "id", "then"."label" AS "label"\nFROM "jobs"\nLEFT JOIN "steps" AS "then" ON "jobs"."then_id" = "then"."id"`,
+  );
+  // A callback that is really asynchronous is still refused.
+  expect(() =>
+    flows.steps((async ({ id }: { id: unknown }) => ({ id })) as never).toSQL(),
+  ).toThrow("symmetria: a shape callback must synchronously return an object");
 });
 
 test("an aggregate beside a value of each row is refused without a groupBy", async () => {

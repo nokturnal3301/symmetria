@@ -11,7 +11,11 @@ import {
   numeric,
   real,
   doublePrecision,
+  inet,
   timestamptz,
+  timestamp,
+  date,
+  time,
   oneOf,
   customType,
   index,
@@ -25,6 +29,7 @@ import {
   type Column,
   type SchemaSnapshot,
 } from "../../../packages/runtime/src";
+import { vector } from "../../../packages/runtime/src/entries/vector";
 import {
   diffSchemas,
   generateMigration,
@@ -79,6 +84,11 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
       tiny: bigint,
       wide: smallint,
       done: int,
+      tags: text,
+      codes: int.array,
+      cost: text,
+      ratio: text,
+      visits: text,
     },
   });
   const after = schema({
@@ -106,6 +116,11 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
       tiny: smallint,
       wide: bigint,
       done: bool,
+      tags: varchar(5).array,
+      codes: varchar(5),
+      cost: numeric(10, 2),
+      ratio: doublePrecision,
+      visits: int,
     },
   });
   const plan = diffSchemas(before.$snapshot(), after.$snapshot());
@@ -141,6 +156,14 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
   // A fixed bit(n) keeps its zero-padding cast when it gets longer.
   expect(retype("flags")).toContain('USING "flags"::bit(8)');
   expect(retype("price")).toContain('USING "price"::numeric(10,2)');
+  // A value and an array of it need an explicit cast: it is written without
+  // the length, which assignment to the column then applies and refuses.
+  expect(retype("tags")).toBe(
+    'ALTER TABLE "users" ALTER COLUMN "tags" TYPE varchar(5)[] USING "tags"::text[]',
+  );
+  expect(retype("codes")).toBe(
+    'ALTER TABLE "users" ALTER COLUMN "codes" TYPE varchar(5) USING "codes"::text',
+  );
   // Rollback widens again and keeps refusing nothing: every column that gets
   // its room back is an action of one statement.
   expect(
@@ -172,12 +195,22 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
     tiny: 'destructive: Column "tiny" narrows from bigint to smallint: values outside the smallint range make the migration fail.',
     wide: 'caution: Column "wide" widens from smallint to bigint: every value fits, and its default, indexes and keys are kept, but PostgreSQL rewrites the table and builds the indexes on it again while it holds a lock that blocks reads and writes.',
     done: 'destructive: Column "done" narrows from integer to boolean: every value other than 0 becomes true.',
+    tags: 'destructive: Column "tags" narrows from text to varchar(5)[]: elements longer than 5 characters make the migration fail, and trailing spaces past the limit are cut.',
+    codes:
+      'destructive: Column "codes" narrows from integer[] to varchar(5): values whose text is longer than 5 characters make the migration fail, and trailing spaces past the limit are cut.',
+    // A text holds a number with any count of digits: the cast rounds it.
+    cost: 'destructive: Column "cost" narrows from text to numeric(10,2): numbers are rounded to 2 decimal places, and ones with more than 8 digits before the decimal point make the migration fail.',
+    ratio:
+      'destructive: Column "ratio" narrows from text to double precision: numbers keep only about 15 significant digits.',
+    // PostgreSQL refuses a text that is not a whole number.
+    visits: 'caution: Column "visits" changes type from text to integer.',
   });
   expect(
     Object.fromEntries(
       lintMigration(plan).map((finding) => [finding.column, finding.advice]),
     ),
   ).toMatchObject({
+    tags: "Shorten or move longer values first, then generate with --allow-destructive; the SQL has no truncating cast, so PostgreSQL refuses values that still do not fit.",
     total:
       "Move or change the values that do not fit first, then generate with --allow-destructive; PostgreSQL refuses values that still do not fit.",
     done: "Copy the column or back up the table if the lost precision matters, then generate with --allow-destructive.",
@@ -197,6 +230,221 @@ test("narrowing type changes never cut values and lint reports the lossy ones as
     '-- symmetria: destructive: Column "name" narrows from text to varchar(5) with the USING conversion given for it.\nALTER TABLE "users" ALTER COLUMN "name" TYPE varchar(5) USING left("name", 5)',
   ]);
   expect(levels(hinted).name).toStartWith("destructive:");
+});
+
+test("type aliases, negative scales, money and network prefixes cannot bypass destructive checks", () => {
+  const custom = (type: string) =>
+    customType<string>(type, { encode: String, decode: String });
+  const change = (x: Column, y: Column) =>
+    diffSchemas(
+      schema({ items: { id: int.auto, value: x } }).$snapshot(),
+      schema({ items: { id: int.auto, value: y } }).$snapshot(),
+    );
+  for (const [from, to, reason] of [
+    [int, custom("numeric(4,-2)"), "multiples of 100"],
+    [text, custom("decimal(5, -1)"), "multiples of 10"],
+    [doublePrecision, custom("float(24)"), "6 significant digits"],
+    [numeric, custom("money"), "currency precision"],
+    [text, custom("money"), "currency precision"],
+    [inet.array, custom("cidr").array, "host bits"],
+    [text, custom('"bit"(3)'), "3 bits"],
+    [text, custom("pg_catalog.varbit(3)"), "3 bits"],
+    [bigint, bits(32), "lowest 32 bits"],
+    [
+      oneOf("04:05:36", "00:00:00"),
+      custom("interval hour to minute"),
+      "smaller than a minute",
+    ],
+  ] as const) {
+    const plan = change(from, to);
+    expect(levels(plan).value).toStartWith("destructive:");
+    expect(levels(plan).value).toContain(reason);
+    expect(
+      lintMigrationSQL(`${plan.up.join(";\n")};`).some(
+        (f) => f.level === "destructive",
+      ),
+    ).toBe(true);
+  }
+  expect(change(doublePrecision, custom("float(53)")).up).toEqual([]);
+  expect(levels(change(int, bits(32))).value).toStartWith("caution:");
+  expect(levels(change(text, custom("varbit"))).value).toStartWith("caution:");
+});
+
+test("a text or an enum read as a moment or a number, a float read as a numeric, a vector as an array", () => {
+  const plan = diffSchemas(
+    schema({
+      items: {
+        id: int.auto,
+        born: text,
+        seen: text,
+        opens: text,
+        stamp: text,
+        grade: oneOf("1.26", "2"),
+        prices: text,
+        days: text,
+        weight: doublePrecision,
+        sample: real.array,
+        ratio: doublePrecision,
+        embedding: vector(3),
+        numbers: real.array,
+      },
+    }).$snapshot(),
+    schema({
+      items: {
+        id: int.auto,
+        born: date,
+        seen: timestamp,
+        opens: time,
+        stamp: timestamptz,
+        grade: numeric(3, 1),
+        prices: numeric(10, 2).array,
+        days: date.array,
+        weight: numeric,
+        sample: numeric.array,
+        ratio: numeric(10, 1),
+        embedding: real.array,
+        numbers: vector(3),
+      },
+    }).$snapshot(),
+  );
+  const retype = (column: string) =>
+    plan.up
+      .find((sql) => sql.includes(`ALTER COLUMN "${column}" TYPE`))
+      ?.replace(/^-- symmetria: destructive: .*\n/, "")
+      .split(" USING ")[1];
+
+  // A text holds a moment with or without its date, time and offset, and a
+  // number with any count of digits; the labels of an enum are texts too.
+  // The cast keeps what the type has room for and says nothing.
+  expect(levels(plan)).toEqual({
+    born: 'destructive: Column "born" narrows from text to date: a time of day written in the values is dropped.',
+    seen: 'destructive: Column "seen" narrows from text to timestamp: a time zone offset written in the values is dropped.',
+    opens:
+      'destructive: Column "opens" narrows from text to time: a date written in the values is dropped, and a time zone offset written in the values is dropped.',
+    // Read at UTC, with nothing dropped.
+    stamp: 'caution: Column "stamp" changes type from text to timestamptz.',
+    grade:
+      'destructive: Column "grade" narrows from items_grade_enum to numeric(3,1): numbers are rounded to 1 decimal place, and ones with more than 2 digits before the decimal point make the migration fail.',
+    prices:
+      'destructive: Column "prices" narrows from text to numeric(10,2)[]: numbers are rounded to 2 decimal places, and ones with more than 8 digits before the decimal point make the migration fail.',
+    days: 'destructive: Column "days" narrows from text to date[]: a time of day written in the elements is dropped.',
+    weight:
+      'caution: Column "weight" changes type from double precision to numeric.',
+    sample: 'caution: Column "sample" changes type from real[] to numeric[].',
+    ratio:
+      'destructive: Column "ratio" narrows from double precision to numeric(10,1): values are rounded to 1 decimal place.',
+    // pgvector casts both ways, and the numbers are the same.
+    embedding:
+      'caution: Column "embedding" changes type from vector(3) to real[].',
+    numbers: 'caution: Column "numbers" changes type from real[] to vector(3).',
+  });
+  // PostgreSQL's own cast of a float to numeric keeps 6 digits of a real and
+  // 15 of a double precision (0.12345678901234568 became 0.123456789012346):
+  // the float's text holds every digit, with extra_float_digits at 1 or
+  // more. A role or a database may set it lower, so the statement sets it
+  // for its own transaction and leaves the session as it was.
+  const digits = (cast: string) =>
+    `CASE WHEN set_config('extra_float_digits', '1', true) IS NOT NULL THEN ${cast} END`;
+
+  expect(retype("weight")).toBe(digits('"weight"::text::numeric'));
+  expect(retype("sample")).toBe(digits('"sample"::text[]::numeric[]'));
+  expect(retype("ratio")).toBe(digits('"ratio"::text::numeric(10,1)'));
+  expect(retype("embedding")).toBe('"embedding"::real[]');
+  expect(retype("numbers")).toBe('"numbers"::vector(3)');
+  // Lint of the saved file rates the statement as any other type change.
+  expect(
+    lintMigrationSQL(
+      `ALTER TABLE "items" ALTER COLUMN "weight" TYPE numeric USING ${digits('"weight"::text::numeric')};`,
+    ).map((finding) => finding.level),
+  ).toEqual(["caution"]);
+  // Back to a float fewer digits fit, which the rollback says.
+  expect(
+    plan.down.find((sql) => sql.includes('ALTER COLUMN "weight" TYPE')),
+  ).toBe(
+    '-- symmetria: destructive: Column "weight" narrows from numeric to double precision: values keep only about 15 significant digits.\nALTER TABLE "items" ALTER COLUMN "weight" TYPE double precision USING "weight"::double precision',
+  );
+});
+
+test("an enum that becomes an array of limited strings goes through its label", () => {
+  const labels = schema({
+    posts: { id: int.auto, state: oneOf("draft", "published").nullable },
+  }).$snapshot();
+  const list = schema({
+    posts: { id: int.auto, state: varchar(20).array.nullable },
+  }).$snapshot();
+  const retype = (statements: readonly string[]) =>
+    statements
+      .find((sql) => sql.includes('ALTER COLUMN "state" TYPE'))
+      ?.split("\n")
+      .at(-1);
+
+  // An enum has no cast to text[]: `"state"::text[]` failed on any table,
+  // an empty one included, so the migration could not be replayed on a new
+  // database. Without the length, as the assignment applies it and refuses
+  // what an explicit ::varchar(20)[] would cut.
+  expect(retype(diffSchemas(labels, list).up)).toBe(
+    'ALTER TABLE "posts" ALTER COLUMN "state" TYPE varchar(20)[] USING "state"::text::text[]',
+  );
+  expect(retype(diffSchemas(list, labels).down)).toBe(
+    'ALTER TABLE "posts" ALTER COLUMN "state" TYPE varchar(20)[] USING "state"::text::text[]',
+  );
+
+  // A label read as an array of numbers is rated as a text read as one: the
+  // enum was a caution where the text, cast the same way, was destructive.
+  const levels = (column: unknown) =>
+    lintMigration(
+      diffSchemas(
+        schema({ posts: { id: int.auto, state: column as never } }).$snapshot(),
+        schema({
+          posts: { id: int.auto, state: numeric(10, 2).array.nullable },
+        }).$snapshot(),
+      ),
+    )
+      .filter((finding) => finding.column === "state")
+      .map((finding) => finding.level);
+
+  expect(levels(oneOf("draft", "published").nullable)).toEqual(
+    levels(text.nullable),
+  );
+  expect(levels(text.nullable)).toEqual(["destructive"]);
+});
+
+test("a character type under the SQL standard's other name narrows as the type it is", () => {
+  // nchar(4) is character(4) to PostgreSQL. Read as an unknown type, the
+  // change got an explicit `::nchar(4)` cast, which cuts longer values
+  // without a word, and was rated a caution; lint called the same SQL
+  // destructive.
+  const national = (sqlType: string) =>
+    customType<string>(sqlType, {
+      encode: (value: string) => value,
+      decode: (value: unknown) => String(value),
+    });
+  const plan = (sqlType: string) =>
+    diffSchemas(
+      schema({ codes: { id: int.auto, code: text } }).$snapshot(),
+      schema({ codes: { id: int.auto, code: national(sqlType) } }).$snapshot(),
+    );
+  const retype = (sqlType: string) =>
+    plan(sqlType)
+      .up.find((sql) => sql.includes('ALTER COLUMN "code" TYPE'))
+      ?.split("\n");
+
+  expect(retype("nchar(4)")).toEqual([
+    '-- symmetria: destructive: Column "code" narrows from text to nchar(4): values longer than 4 characters make the migration fail, and trailing spaces past the limit are cut.',
+    'ALTER TABLE "codes" ALTER COLUMN "code" TYPE nchar(4)',
+  ]);
+  expect(retype("national character varying(20)")?.at(-1)).toBe(
+    'ALTER TABLE "codes" ALTER COLUMN "code" TYPE national character varying(20)',
+  );
+  expect(lintMigration(plan("national char(4)"))[0]?.level).toBe("destructive");
+  // PostgreSQL's one-byte "char" has no cast that refuses: the change is
+  // destructive, as lint calls the SQL written for it. A type of the
+  // schema's own named "Char" is not that type.
+  expect(retype('"char"')).toEqual([
+    `-- symmetria: destructive: Column "code" narrows from text to "char": values are cut to one byte: PostgreSQL's "char" holds no more, and the cast does not refuse a longer value.`,
+    'ALTER TABLE "codes" ALTER COLUMN "code" TYPE "char" USING "code"::"char"',
+  ]);
+  expect(lintMigration(plan('"Char"'))[0]?.level).toBe("caution");
 });
 
 test("generation refuses a narrowing change unless destruction is allowed", () =>
@@ -715,6 +963,125 @@ test("SQL lint reports an explicit cast that cuts strings in USING", () => {
       ([, level]) => level,
     ),
   ).toEqual(["caution"]);
+
+  const cuts = (using: string) =>
+    lint(
+      `ALTER TABLE "users" ALTER COLUMN "name" TYPE text USING ${using};`,
+    ).some(([, , message]) => `${message}`.includes("cuts longer values"));
+
+  // `char` and `character` without a length are char(1), and "char" is
+  // PostgreSQL's one-byte type: 'Alexandria' becomes 'A'.
+  for (const using of [
+    '"name"::char',
+    'CAST("name" AS character)',
+    '"name"::"char"',
+    '"name"::char[]',
+    '"name"::nchar',
+    'CAST("name" AS national character)',
+    '"name"::pg_catalog.char',
+    '"name"::nchar(5)',
+    'CAST("name" AS national character varying(5))',
+  ]) {
+    expect([using, cuts(using)]).toEqual([using, true]);
+  }
+
+  // Without a length these have no limit, and a name that only starts so
+  // is another thing.
+  for (const using of [
+    '"name"::bpchar',
+    '"name"::varchar',
+    '"name"::character varying',
+    'CAST("name" AS national character varying)',
+    "to_char(\"name\"::date, 'YYYY')",
+    '"name"::charset',
+    'char_length("name")::text',
+    '"character"::text',
+    // In quotes a name is PostgreSQL's type only in lower case.
+    '"name"::"Char"',
+    '"name"::"VARCHAR"(5)',
+  ]) {
+    expect([using, cuts(using)]).toEqual([using, false]);
+  }
+});
+
+test("SQL lint does not take CREATE TABLE IF NOT EXISTS as a new, empty table", () => {
+  const body = `ALTER TABLE "users" ALTER COLUMN "nickname" TYPE text USING NULL;
+CREATE UNIQUE INDEX "users_email_key" ON "users" ("email");
+ALTER TABLE "users" ADD COLUMN "age" integer NOT NULL;`;
+  const levels = (sql: string) => lint(sql).map(([, level]) => level);
+
+  expect(levels(body)).toEqual(["destructive", "blocking", "blocking"]);
+  // Where the table is there already the statement does nothing, and the
+  // rows it holds are the ones the statements after it meet.
+  expect(
+    levels(`CREATE TABLE IF NOT EXISTS "users" ("id" integer);\n${body}`),
+  ).toEqual(["destructive", "blocking", "blocking"]);
+  // A table the migration surely creates holds no row.
+  expect(
+    levels(
+      `CREATE TABLE "users" ("id" integer, "email" text, "nickname" text);\n${body}`,
+    ),
+  ).toEqual([]);
+  // So does one it dropped first: IF NOT EXISTS creates it then. Only the
+  // drop is reported, for either spelling and for a table dropped in a list.
+  for (const create of ["CREATE TABLE IF NOT EXISTS", "CREATE TABLE"]) {
+    expect(
+      levels(
+        `DROP TABLE IF EXISTS "users";\n${create} "users" ("id" integer, "email" text, "nickname" text);\n${body}`,
+      ),
+    ).toEqual(["destructive"]);
+  }
+  expect(
+    levels(
+      `DROP TABLE "old", "users" CASCADE;\nCREATE TABLE IF NOT EXISTS "users" ("id" integer);\n${body}`,
+    ),
+  ).toEqual(["destructive"]);
+  // Not where the name may be taken again in between, by a statement that
+  // names it or by code lint does not read: IF NOT EXISTS then does nothing,
+  // and the table that took the name has its rows.
+  for (const between of [
+    'ALTER TABLE "people" RENAME TO "users";',
+    'SELECT * INTO "users" FROM "people";',
+    'CREATE VIEW "users" AS SELECT * FROM "people";',
+    "DO $$ BEGIN EXECUTE 'ALTER TABLE people RENAME TO users'; END $$;",
+    "SELECT restore_users();",
+  ]) {
+    expect([
+      between,
+      levels(
+        `DROP TABLE "users";\n${between}\nCREATE TABLE IF NOT EXISTS "users" ("id" integer);\n${body}`,
+      ).slice(-2),
+    ]).toEqual([between, ["blocking", "blocking"]]);
+  }
+  // A statement about another table changes nothing.
+  expect(
+    levels(
+      `DROP TABLE "users";\nALTER TABLE "people" ADD COLUMN "age" integer;\nCREATE TABLE IF NOT EXISTS "users" ("id" integer);\n${body}`,
+    ),
+  ).toEqual(["destructive"]);
+});
+
+test("SQL lint does not take a NULLS NOT DISTINCT key over a column of NULLs as one that cannot fail", () => {
+  // A column added without a default holds NULL in every row: a plain
+  // unique key accepts that, one that counts NULLs as equal does not.
+  expect(
+    lint(`ALTER TABLE "users" ADD COLUMN "plain" text;
+CREATE UNIQUE INDEX "users_plain_key" ON "users" ("plain");
+ALTER TABLE "users" ADD COLUMN "code" text;
+CREATE UNIQUE INDEX "users_code_key" ON "users" ("code") NULLS NOT DISTINCT;
+ALTER TABLE "users" ADD COLUMN "tag" text;
+ALTER TABLE "users" ADD CONSTRAINT "users_tag_key" UNIQUE NULLS NOT DISTINCT ("tag");
+ALTER TABLE "users" ADD COLUMN "serial" integer GENERATED ALWAYS AS IDENTITY;
+CREATE UNIQUE INDEX "users_serial_key" ON "users" ("serial") NULLS NOT DISTINCT;`)
+      .filter(([statement]) => Number(statement) % 2 === 0)
+      .map(([statement, level]) => [statement, level]),
+  ).toEqual([
+    [2, "caution"],
+    [4, "blocking"],
+    [6, "blocking"],
+    // Each row got a value of its own.
+    [8, "caution"],
+  ]);
 });
 
 test("schema lint passes renames like SQL lint does", () => {

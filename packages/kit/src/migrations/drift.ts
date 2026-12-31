@@ -16,7 +16,11 @@ import {
   rowSecurityFound,
 } from "./row-security";
 import { constraintDrift, TEMPORAL_KEY_NOTE } from "./drift-constraints";
-import { enclosed, expressionsMatch } from "./drift-expressions";
+import {
+  enclosed,
+  expressionsMatch,
+  plannedExpressions,
+} from "./drift-expressions";
 import {
   migrationSnapshot,
   objectName,
@@ -192,6 +196,7 @@ const typeAliases: ReadonlyMap<string, string> = new Map([
   ["dec", "numeric"],
   ["float8", "double precision"],
   ["float4", "real"],
+  ["varbit", "bit varying"],
   ["time", "time without time zone"],
   ["timetz", "time with time zone"],
 ]);
@@ -202,6 +207,22 @@ export const normalizeSqlType = (sqlType: string): string => {
 
   if (text.endsWith("[]")) {
     return `${normalizeSqlType(text.slice(0, -2))}[]`;
+  }
+
+  // Bare bit means bit(1); the catalog spelling "bit" (also pg_catalog.bit)
+  // without a length is unconstrained. With a length both name the same type.
+  if (text === "bit") {
+    return "bit(1)";
+  }
+  if (text === "pg_catalog.bit") {
+    return '"bit"';
+  }
+  const quoted =
+    /^(?:pg_catalog\s*\.\s*)?"(bit|varbit)"\s*(\(\s*\d+\s*\))?$/.exec(text);
+  if (quoted) {
+    return quoted[1] === "bit" && !quoted[2]
+      ? '"bit"'
+      : normalizeSqlType(`${quoted[1]}${quoted[2] ?? ""}`);
   }
 
   // Precision may sit before a time-zone suffix: `time(3) without time zone`.
@@ -220,6 +241,13 @@ export const normalizeSqlType = (sqlType: string): string => {
   const name = typeAliases.get(qualified) ?? qualified;
   // format_type() prints modifiers without spaces: `numeric(12, 2)` is `numeric(12,2)`.
   const modifiers = match[2]?.replace(/\s+/g, "") ?? "";
+
+  // FLOAT(p) specifies binary precision, not decimal places.
+  if (base === "float") {
+    return modifiers && Number(modifiers.slice(1, -1)) <= 24
+      ? "real"
+      : "double precision";
+  }
 
   // A precision without a scale has scale 0, as PostgreSQL stores it.
   return name === "numeric" && /^\(\d+\)$/.test(modifiers)
@@ -339,6 +367,75 @@ const servedIndex = (
 };
 
 /**
+ * A NULL written with one type and nothing else: `NULL::integer`,
+ * `(NULL)::text`, `CAST(NULL AS timestamp with time zone)`. Anything more is
+ * a default PostgreSQL stores (`NULL::integer::text`, `NULL::boolean OR
+ * NULL`), or one that may fail where it is planned (a sequence that is not
+ * there, a division by zero), and is compared as it is, without asking.
+ */
+const NAME_PART = String.raw`(?:"(?:[^"]|"")+"|[a-z_][\w$]*)`;
+const TYPE_WORDS =
+  "precision|varying|character|char|with|without|time|zone|year|month|day|hour|minute|second|to";
+const ONE_TYPE = String.raw`(?:${NAME_PART}\s*\.\s*)?${NAME_PART}(?:\s+(?:${TYPE_WORDS})\b)*(?:\s*\(\s*\d+(?:\s*,\s*-?\d+)?\s*\))?(?:\s+with(?:out)?\s+time\s+zone\b)?(?:\s*\[\s*\d*\s*\])*`;
+const TYPED_NULL = new RegExp(
+  String.raw`^[\s(]*(?:NULL[\s)]*(?:::\s*${ONE_TYPE})?|CAST\s*\(\s*NULL\s+AS\s+${ONE_TYPE}\s*\))[\s)]*$`,
+  "i",
+);
+/** NULL with no type, which PostgreSQL reads as the column's own. */
+const BARE_NULL = /^[\s(]*NULL[\s)]*$/i;
+
+/**
+ * Whether PostgreSQL stores no default for one written as a typed NULL: it
+ * leaves out the constant NULL of exactly the column's type (`NULL::integer`
+ * for an integer, `NULL::int4` too), and nothing else. A NULL of another
+ * type is stored with its cast (`NULL::bigint` for an integer), and so is
+ * any NULL for a column with a length or a precision (`NULL::varchar(5)`
+ * for a varchar(5)), where it passes through the function that applies
+ * them; an interval takes its precision into the constant. One PostgreSQL
+ * refuses (`NULL::varchar(0)`, a type that is not there) is no such NULL
+ * either: it is compared as it is, and reported.
+ */
+const storesNoDefault = async (
+  declared: string,
+  columnType: string,
+  modified: boolean,
+  tableName: string,
+  options: DriftOptions,
+): Promise<boolean> => {
+  if (modified && !/^interval\b/i.test(columnType)) {
+    return false;
+  }
+
+  try {
+    const [written, bare] = await plannedExpressions(
+      [
+        BARE_NULL.test(declared) ? `NULL::${columnType}` : declared,
+        `NULL::${columnType}`,
+      ],
+      tableName,
+      options,
+    );
+
+    return written !== undefined && written === bare && /^NULL::/.test(written);
+  } catch (error) {
+    const state =
+      error && typeof error === "object"
+        ? ["code", "errno"]
+            .map((field) => String((error as Record<string, unknown>)[field]))
+            .find((value) => /^[0-9A-Z]{5}$/.test(value))
+        : undefined;
+
+    // What PostgreSQL says of the expression itself: a value out of range, a
+    // syntax or type error, a feature it does not have.
+    if (state !== undefined && /^(?:22|42|0A)/.test(state)) {
+      return false;
+    }
+
+    throw error;
+  }
+};
+
+/**
  * Detect manual changes: tables, columns, types, nullability and declared indexes
  * are compared between the live catalog and the expected snapshot.
  */
@@ -366,6 +463,7 @@ export const inspectDrift = async (
   const catalog = await readCatalog({
     ...options,
     ignoreTables: undeclaredTables(options.ignoreTables, expected),
+    declaredTables: expected.tables.map((table) => table.name),
   });
   const columns = catalog.columns;
   const indexes = await readIndexDetails(options);
@@ -519,11 +617,33 @@ export const inspectDrift = async (
 
       // A generated column keeps its expression where a default would be.
       // `DEFAULT NULL` is no default: PostgreSQL does not store it.
-      const expected =
+      const declared =
         column.generated ??
         (column.default !== undefined && /^\s*NULL\s*$/i.test(column.default)
           ? undefined
           : column.default);
+      const columnType = column.enumeration
+        ? quoteIdentifier(column.enumeration)
+        : column.sqlType;
+      // Nor does it store a NULL written with the column's type
+      // (`NULL::integer`, `CAST(NULL AS text)`): where the database holds no
+      // default, one that PostgreSQL would not store is the same. Only a
+      // default that is such a NULL by its text is put to PostgreSQL.
+      const expected =
+        declared !== undefined &&
+        column.generated === undefined &&
+        details.default === null &&
+        !details.generated &&
+        TYPED_NULL.test(declared) &&
+        (await storesNoDefault(
+          declared,
+          columnType,
+          !column.enumeration && column.sqlType.includes("("),
+          table.name,
+          options,
+        ))
+          ? undefined
+          : declared;
       // `DEFAULT CURRENT_TIMESTAMP` is `.now`: both are the transaction's
       // start, which PostgreSQL prints in the spelling it was written in.
       const transactionStart = (text: string | null | undefined): boolean =>
@@ -552,12 +672,8 @@ export const inspectDrift = async (
             transactionStart(details.default)
           ) &&
           !(await expressionsMatch(
-            [
-              `${enclosed(expected)}::${column.enumeration ? quoteIdentifier(column.enumeration) : column.sqlType}`,
-            ],
-            [
-              `${enclosed(details.default)}::${column.enumeration ? quoteIdentifier(column.enumeration) : column.sqlType}`,
-            ],
+            [`${enclosed(expected)}::${columnType}`],
+            [`${enclosed(details.default)}::${columnType}`],
             table.name,
             options,
           )))

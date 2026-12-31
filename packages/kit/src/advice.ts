@@ -35,8 +35,35 @@ const column = (token: string, alias: string) => {
   return parts.length === 1 ? unquote(token) : undefined;
 };
 
+/**
+ * A side of a comparison as a column. PostgreSQL prints a varchar column
+ * there as `(slug)::text`, which is the column read as it is stored: a btree
+ * on it serves the comparison. Of another type the same text is a real
+ * conversion (`(id)::text`), which no index on the column serves, so
+ * `varchar` says which columns may be read this way.
+ */
+const operand = (
+  token: string,
+  alias: string,
+  varchar: (name: string) => boolean,
+) => {
+  const relabeled = /^\(?(.+)\)::text$/.exec(token);
+
+  if (!relabeled) {
+    return column(token, alias);
+  }
+
+  const name = column(relabeled[1]!, alias);
+
+  return name !== undefined && varchar(name) ? name : undefined;
+};
+
 /** Simple conjunctions in PostgreSQL's own EXPLAIN notation, not arbitrary SQL. */
-const equalities = (condition: unknown, alias: string): string[] => {
+const equalities = (
+  condition: unknown,
+  alias: string,
+  varchar: (name: string) => boolean,
+): string[] => {
   if (typeof condition !== "string" || /\bOR\b/.test(condition)) return [];
   // Skip conjunctions inside a quoted literal or identifier, never treating
   // the text of a bound value as another condition.
@@ -51,8 +78,8 @@ const equalities = (condition: unknown, alias: string): string[] => {
       if (flag && flag !== "true" && flag !== "false") result.push(flag);
       continue;
     }
-    const left = column(match[1]!, alias);
-    const right = column(match[2]!, alias);
+    const left = operand(match[1]!, alias, varchar);
+    const right = operand(match[2]!, alias, varchar);
     // A comparison to another column of this same row cannot bound a scan.
     const other = left ? match[2]! : match[1]!;
     const constant =
@@ -162,11 +189,19 @@ export const advisePlan = (
     const declared = schema?.tables.find((t) => t.sqlName === table);
     if (schema && !declared) return;
     const alias = String(node.Alias ?? table);
-    const filtered = equalities(node.Filter, alias);
+    const varchar = (name: string) =>
+      declared?.columns.some(
+        (c) =>
+          c.sqlName === name &&
+          // Not an array of them: `(tags)::text = '{a}'` is a cast written
+          // by hand, which a plain index on the column does not serve.
+          /^(?:varchar|character varying)\b(?!.*\[\s*\]\s*$)/i.test(c.sqlType),
+      ) ?? false;
+    const filtered = equalities(node.Filter, alias, varchar);
     if (!order.length && !filtered.length) return;
     const names = new Set([
-      ...equalities(node["Index Cond"], alias),
-      ...equalities(node["Recheck Cond"], alias),
+      ...equalities(node["Index Cond"], alias, varchar),
+      ...equalities(node["Recheck Cond"], alias, varchar),
       ...filtered,
     ]);
     const keys: Key[] = Array.from(names, (name) => ({

@@ -2150,7 +2150,9 @@ candidate keys. Plans opened in the profiler and query inspector also show
 candidate indexes. See [query performance](performance.md).
 
 `advisePlan(plan, optionalSchemaSnapshot)` returns `IndexAdvice[]`. Pass a
-schema to check existing indexes and obtain `index(row.field, …)` examples.
+schema to check existing indexes and obtain `index(row.field, …)` examples. A
+filter on a `varchar` column is advised like one on a `text` column: PostgreSQL
+prints it as `(slug)::text = …`, which an index on the column serves.
 `rankQueries(profiler.snapshot())` returns all groups in descending order of
 database time. Both functions are exported by `symmetria-kit`.
 
@@ -2199,8 +2201,15 @@ context manager, which the OpenTelemetry Node SDK registers.
 | `error.type`                | SQLSTATE, or the error's class name without one                           |
 
 Values are never recorded: they travel as parameters, and the text holds `$1` in
-their place. A failed statement records the exception and sets the span's status
-to error, as does the transaction it aborts.
+their place. What a query fixes when it is built is part of the SQL itself and
+so of the text: the numbers of a `limit` and an `offset` (`LIMIT 20`), the keys
+of a JSON path (`meta.path("theme")`), a `dateTrunc()` unit and a search
+language. If your code takes one of those from a request and it must not be
+recorded, pass `text: false`. A failed statement records the exception and sets
+the span's status to error, as does the transaction it aborts.
+
+A comparison written `IS DISTINCT FROM` in a `` sql`…` `` field does not name
+the span: its `FROM` compares two values.
 
 Both name the error by its class, SQLSTATE and constraint
 (`QueryError (23505) on constraint "users_email_key"`) and leave out its message
@@ -2287,6 +2296,49 @@ custom types named for these types, such as `customType("int8")`.
 A real, a jsonb value and an array carry a cast of their own, which the value
 compared with them takes. Texts, enums and every other type (money, citext, a
 domain) are sent without one, and PostgreSQL compares two of them as text.
+
+**Inside an expression** a parameter of those types is written with its type
+too, because nothing beside it tells PostgreSQL what it is. Otherwise
+`id.plus(p.step)` with `step: bigint` would be added as an integer and fail for
+a large value, and `coalesce(p.limit, 10)` or `dateTrunc("day", p.since)` would
+fail with “could not determine data type of parameter”:
+
+```ts
+prepare({ step: bigint, since: timestamptz }, (p) =>
+  db.records(({ id, at }) => ({ next: id.plus(p.step) }), {
+    where: ({ at }) => at.atLeast(dateTrunc("day", p.since)),
+  }),
+);
+// SELECT ("records"."id" + $1::bigint) AS "next" …
+// WHERE "records"."at" >= (date_trunc('day', $2::timestamptz))
+```
+
+The same holds for `coalesce()`, the results of a [`.match()`](#enum-mappings)
+mapping, a parameter on the left of `in()`, and `p.value.is(null)`. A parameter
+compared directly with a column stays a bare `$1`, which takes the column's
+type, and a parameter inside a `` sql`…` `` template is sent as you wrote it.
+
+The type is written only where nothing beside the parameter says another one:
+
+- **Among the values of a `coalesce()` or the results of a `.match()`**, beside
+  other parameters, bound values and values of exactly its type. Beside a column
+  of another type it stays bare and PostgreSQL reads it as that column:
+  `coalesce(price, p.fallback)` returns the `numeric` column with every digit,
+  whatever `fallback` declares, and `coalesce(note, p.price)` returns the text
+  you passed, not the type's own spelling of it.
+- **In arithmetic**, where the parameter is a wider whole number than the other
+  operand (`id.plus(p.step)` with a `bigint` step) or the other operand is no
+  number. A `smallint` or `integer` parameter beside a column of the same or a
+  wider type stays bare, as a number written into the SQL would be.
+- **A `coalesce()` of parameters is read beside what it is compared with or
+  written into.** `label.is(coalesce(p.address, p.fallback))` and
+  `update({ label: coalesce(p.address, p.fallback) })` with a text column send
+  the parameters bare, so the text you passed is compared and stored
+  (`10.9.8.7`, not the address type's `10.9.8.7/32`). So does such a
+  `coalesce()` as the one column of a subquery compared with that column.
+  Compared with a number, a `coalesce()` of numbers keeps its type. Selected by
+  itself, it returns the declared type in PostgreSQL's spelling: a boolean, a
+  UUID in lower case.
 
 Prepared LIMIT/OFFSET parameters accept nonnegative safe integers, including
 zero. Fixed counts still compile as literals, even inside a prepared query.
@@ -2551,6 +2603,15 @@ to every row. A filter no row passes, such as `in([])`, `overlaps([])` or
 `onConflict().doNothing()` skips a conflicting row. `doUpdate("name", "active")`
 assigns those fields from `excluded`; object and callback forms support custom
 assignments.
+
+The target is the columns of a key: the primary key, a unique column, every
+column of a unique index in any order, or the index by its name. The columns are
+sent as you name them and PostgreSQL picks the unique index they fit, which may
+be one the schema does not declare. Where none fits (one column of a composite
+key, the column of a partial unique index, `index(…).unique.where(…)`) it
+answers “there is no unique or exclusion constraint matching the ON CONFLICT
+specification” (code 42P10) when the insert runs. `upsert()` checks its `by`
+against the declared keys when the query is built.
 
 `doUpdate(values, { where: (current, incoming) => … })` updates the conflicting
 row only when the condition holds, for example
@@ -2875,6 +2936,14 @@ insert has read already is not read again). Targets created through a
 many-to-many relation are one INSERT, and the junction rows of one operation
 another.
 
+Existing rows connected to a new parent (`posts: { connect: [{ id: 1 }, …] }` on
+a new user) are moved one by one as well: each is one UPDATE, so that a row
+which is gone or out of scope is named. That suits tens of rows. To move
+thousands, insert the parent and move them with one statement in the same
+transaction,
+`db.posts.update({ authorId: user.id }).where(({ id }) => id.in(ids))`, which
+was ten times faster for 8,000 rows in our check.
+
 ## CTEs and window functions
 
 ```ts
@@ -3044,7 +3113,9 @@ string preserves every digit of PostgreSQL's result. For example, adding 0.1 and
 `minimum()` and `maximum()` retain the value type and codec and add `null` (no
 rows, or only NULLs). `coalesce()` supplies a non-null fallback, written like
 the column (a `jsonb(schema)` fallback in its input form); JSON `null` falls
-back as SQL NULL does, since both read as `null`.
+back as SQL NULL does, since both read as `null`. It takes a value and one
+fallback; a third argument is refused rather than dropped, so nest the calls for
+more: `coalesce(a, coalesce(b, 0))`.
 
 A selected query's `.as("recent")` creates a typed derived table; single-column
 queries support `in()` and `.scalar()`. Automatic aliases distinguish repeated
@@ -3464,11 +3535,48 @@ and an interval is counted in UTC, and `"1 day"` is 24 hours. Checks follow the
 same rule.
 
 Everything else is sent as you wrote it: `now()` beside a `timestamptz`, an
-expression with a `timestamptz` column or a `timeZone` of its own, a selected
-field, an ordering, and hand-written SQL (in `` sql`now()` `` the conversion is
-yours to write). `now().between(startsAt, closesAt)` with a `timestamp` and a
+expression with a `timestamptz` column of its own, a selected field, an
+ordering, and hand-written SQL (in `` sql`now()` `` the conversion is yours to
+write). `now().between(startsAt, closesAt)` with a `timestamp` and a
 `timestamptz` bound compares each on its own:
 `timezone('UTC', now()) >= "starts_at" AND now() <= "closes_at"`.
+
+**A `timestamptz` beside a `timestamp`.** The same holds for two columns of the
+two types. PostgreSQL would read the `timestamp` in the session's time zone, so
+under `America/New_York` one moment stored in both would not equal itself. Where
+a value of one type meets a subject of the other, the value is converted at UTC
+and the subject stays as written, for an index on it:
+
+```ts
+db.events({ where: ({ startsAt, createdAt }) => startsAt.below(createdAt) });
+// WHERE "events"."starts_at" < timezone('UTC', "events"."created_at")
+
+await db.events.update(({ createdAt }) => ({ startsAt: createdAt })).all();
+// SET "starts_at" = timezone('UTC', "events"."created_at")
+```
+
+This covers a comparison, each value of `between()` and `in()`, and a value
+written into a column of the other type, when each side is one of the two types
+for certain: a column, one moved by an interval, a `coalesce()` or
+[`.match()`](#enum-mappings) of one type, a `dateTrunc()` of a `timestamp`, a
+`dateTrunc()` with a `timeZone` of its own, and a column of a CTE or the one
+column of a subquery that is one of these. A `coalesce()` of prepared parameters
+of the same timestamp type also has that type. `has()` on an array compares in
+the element's type. For `in()` and `notIn()` with a subquery the outer value is
+converted instead, so the subquery keeps its ordering and limit.
+
+The conversion makes the two sides one moment; it does not change how PostgreSQL
+counts an interval. A `timestamptz` moved by `"1 day"` is moved in the session's
+time zone, which is 23 or 25 hours on the day the clocks change: write
+`"24 hours"` where the result must not depend on the session.
+
+Everything else is sent as it is: an expression that mixes both types, a `date`,
+a bound value and hand-written SQL. So is a `dateTrunc()` of a `timestamptz` or
+of a `date` without a `timeZone`: PostgreSQL cuts that day in the session's time
+zone, and the result is a moment it chose by that zone already. Give
+`dateTrunc()` a `timeZone` where the day must not depend on the session. A CHECK
+and an index condition keep the comparison as you declared it, so existing
+constraints do not change.
 
 A `date` column is compared with `today()`. The types refuse `now()` there; past
 them it is sent as written, and PostgreSQL compares the date's midnight in the
@@ -3611,7 +3719,9 @@ a JSON path. Both representations read back as null and follow the same
 
 JSON has no representation for non-finite numbers. Symmetria rejects them at any
 depth in a document, path value or parameter instead of silently substituting
-null as `JSON.stringify` would. A top-level `toJSON()` must return a value that
+null as `JSON.stringify` would. A `bigint` has no JSON form either and is
+rejected the same way, with the column and the key it sits under; write it as a
+number or as a string. A top-level `toJSON()` must return a value that
 serializes to a JSON document; returning `undefined` fails the write.
 
 Defaults are checked like writes when you build the schema. A function, a
@@ -3647,6 +3757,12 @@ hours behind the UTC time the column is read as. Declare the column as
 `timestamptz.now`, or keep the database's time zone at UTC
 (`ALTER DATABASE … SET timezone = 'UTC'`). `now()` written as a value
 (`insert({ startsAt: now() })`) is not affected: it is sent as the time in UTC.
+
+A `timestamptz` column compared with a `timestamp` column, or copied into one,
+is converted at UTC as well (see
+[current time and intervals](#current-time-and-intervals)). What still follows
+the session's time zone is SQL you write by hand, a CHECK that compares the two
+types, and a `date` beside a timestamp.
 
 Both drivers support BC years and years beyond 9999. Date defaults follow the
 same rules. An invalid JavaScript Date fails before execution. Reading an
@@ -4076,6 +4192,14 @@ you ask for them.
 Bun.SQL cannot read a `bytea` column in the `escape` form; the query fails with
 an error that names this option.
 
+A number, a bigint or a boolean given where a text column is compared in a
+filter (`code.is(42)`, `in()`, `between()`, in code that bypasses the types or
+with a value from `JSON.parse`) is sent as its text, `"42"`, on both drivers.
+Bun.SQL would otherwise send it as a number and PostgreSQL would refuse
+`text = integer`, while node-postgres found the row. A `customType()` column is
+not touched: its encoder decides. A lookup by key (`find()`, `by.<key>()`,
+`get()`) takes the value as given, so pass the key as the string it is.
+
 Transactions and nested savepoints reserve a single connection, and its
 operations run one at a time in the order they start on both drivers. Use
 `driver.session(async session => { ... })` for connection-local settings,
@@ -4236,6 +4360,13 @@ PostgreSQL arrays can still hold NULL elements written outside Symmetria;
 reading one throws (`integer[] value from the database contains a NULL element`)
 rather than returning a value its type does not allow, and writing one fails the
 write too.
+
+`has(null)` is refused for the same reason: `NULL = ANY(array)` is never true in
+PostgreSQL, whatever the arrays hold, so the filter would match no row, and
+under `not()` only the rows whose array is empty. The message gives the SQL that
+does find such arrays,
+``sql`array_position(${post.scores}, NULL) IS NOT NULL` ``. On a `jsonb` array
+`has(null)` finds the arrays that hold the JSON document `null`.
 
 Drop them in SQL where such data exists, for example
 ``sql.of(bigint.array)`array_remove(${post.scores}, NULL)` ``. `jsonb` arrays
@@ -4551,10 +4682,13 @@ Symmetria also protects a distance expression interpolated into a `sql`
 template, for example in a custom `MIN` or a window's `ORDER BY`.
 
 `schema(defs, { extensions: ["vector"] })` records the extension in the
-snapshot: generated migrations start with `CREATE EXTENSION IF NOT EXISTS`,
-`drift` reports `missing-extension`, and removing it from the schema leaves a
-comment in the migration instead of dropping the extension, since other schemas
-may depend on it.
+snapshot: generated migrations start with
+`CREATE EXTENSION IF NOT EXISTS "vector" CASCADE`, `drift` reports
+`missing-extension`, and removing it from the schema leaves a comment in the
+migration instead of dropping the extension, since other schemas may depend on
+it. `CASCADE` also creates an extension the named one requires and that is not
+there yet, as `pg_search` requires `vector`; where everything is installed it
+changes nothing.
 
 ## Search by words and meaning
 
@@ -4637,6 +4771,24 @@ row, so PostgreSQL rewrites the table once.
 different image initialized your database, set the option and restart the
 server.
 
+Two limits of the extension are worth knowing before you rely on it:
+
+- **A JSON column is searched by its top-level strings.** A json or jsonb column
+  given to `bm25()` is found by a value that is a string or a list of strings.
+  Words inside an object (`{ "title": "red apple" }`) are indexed under their
+  path and a question does not find them. Put such text in a column of its own,
+  or use `fullText()` for it.
+- **`pg_search` 0.25.5 to at least 0.26.6 can fail a filtered search with
+  `bitmap intersection stream … claimed twice`.** It happens when `where` (or a
+  `$scope()`) filters by a column that has an index of its own and rows of the
+  table were updated since the BM25 index was built. The statement is correct,
+  and the same SQL written by hand fails too. Until the extension fixes it,
+  switch off the plan that fails; the search stays as fast in our checks:
+
+  ```sql
+  ALTER DATABASE app SET paradedb.enable_bitmap_intersection = off;
+  ```
+
 <details>
 <summary>Which columns can each word index read?</summary>
 
@@ -4670,8 +4822,11 @@ raises the index limit from 2,000 to 4,000 dimensions. Rounding can change the
 order of close matches.
 
 The extensions are recorded by the declaration itself: migrations start with
-`CREATE EXTENSION IF NOT EXISTS` for `vector` and `pg_search` as needed, without
-`extensions: [...]` in the schema options.
+`CREATE EXTENSION IF NOT EXISTS … CASCADE` for `vector` and `pg_search` as
+needed, without `extensions: [...]` in the schema options. A search by `bm25()`
+alone names only `pg_search`. Migrations install `vector` first in `public`,
+where `pg_search` looks for `public.vector`. If you use vector columns outside
+`public`, include `public` after your own schema on the `search_path`.
 
 Everything else is an ordinary column and ordinary indexes in the snapshot, so
 `generate`, `drift` and `rollback` treat a search like any other change; `pull`
@@ -4891,6 +5046,10 @@ any other.
 `await db.chunks.search.missing({ where })` counts the embeddings `reindex()`
 would compute now, which makes progress visible without SQL.
 
+Both take an object of options or nothing. Anything else (`reindex(null)`,
+`reindex(50)`, `missing("…")`) is refused with a message that lists the options,
+before any row is read.
+
 ### Rank search results
 
 `search(shape?, options)` takes the shape of any query, or none for whole rows,
@@ -4921,6 +5080,27 @@ them, so `İstanbul`, `/etc/hosts` and `-5` find the rows that contain them.
 Punctuation the parser drops (`keys?`, `(account,`) asks nothing more, and
 punctuation around a word never loses a row the bare word finds. The first 64
 distinct words of a question count.
+
+A path that begins with `~`, `./` or `../` is stored in another form as the very
+first word of a text than further in. A question that names such a path bare
+(`~/notes.txt`, `./run.sh`) asks for both forms; one written inside quotes,
+backticks or after a colon asks for the usual form only.
+
+A database created with `LC_CTYPE 'C'` lowercases only A–Z, so `ÉCOLE` and
+`école` are two words there. A question that has a word in two letter cases asks
+for both (`ÉCOLE` after `école`; also `ΟΔΟΣ` beside `οδος`, whose last letter
+PostgreSQL and JavaScript lowercase differently), after everything above. In any
+other database the second spelling finds the rows the first finds; for a word of
+several parts written twice (`wi-fi WI-FI`) the order of the rows found by it
+can differ from the order one spelling gives.
+
+Such a database also reads every other character beyond ASCII as a letter: a
+no-break space, a dash or an emoji is part of the word around it, or a word of
+its own. A question does not ask for those. `prix total` typed with a no-break
+space finds the rows that hold `prix` or `total` as words, not the row that
+holds the two joined by that space, and `🚀` alone asks for nothing. Store such
+text with ordinary spaces, or create the database with a UTF-8 locale, where
+PostgreSQL parts the words as the question does.
 
 However long or repetitive a question is, the query it sends stays bounded: a
 word of more than 16 runs of letters and digits is asked by its first run, and
@@ -6236,7 +6416,10 @@ these cases with `-- symmetria: caution: …`:
 
 - Removing an index, constraint or enum type the schema no longer declares.
 - Rebuilding a primary key that still contains all the old key columns.
-- Changing only the actions on a foreign key.
+- Changing only the actions on a foreign key. An
+  [online migration](#online-ddl-and-recovery) replaces such a key in one
+  statement, `DROP CONSTRAINT …, ADD CONSTRAINT … NOT VALID`, so no write can
+  slip in between the two while the table has no key.
 
 Without that context, lint treats the same hand-written SQL as destructive or
 blocking. A `caution` comment counts where the generator writes it, directly
@@ -6252,14 +6435,45 @@ example, reducing a price from two decimal places to one can round it.
 | Change                                                         | What can happen to existing data                                                                     |
 | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Shorter character or bit limit                                 | A long value may no longer fit.                                                                      |
+| Text or enum to a limited bit string                           | PostgreSQL rejects the wrong length for `bit(n)` and values too long for `varbit(n)`.                |
+| Integer to a shorter bit string                                | Only the low bits survive: `9` becomes `001` in `bit(3)`.                                            |
+| `inet` to `cidr`                                               | The network prefix remains, but `192.168.1.78/24` becomes `192.168.1.0/24`.                          |
+| Currency or negative decimal scale                             | `money` rounds amounts to the currency precision. `numeric(4,-2)` rounds `1234` to `1200`.           |
 | Fewer decimal places or conversion to an integer               | PostgreSQL can round values, including floating-point inputs.                                        |
 | Smaller integer range or fewer digits before the decimal point | An out-of-range value stops the migration. This includes changing `numeric(10,2)` to `numeric(8,2)`. |
 | Integer to boolean                                             | Zero becomes false. Every other integer becomes true.                                                |
 | Lower floating-point precision                                 | Distinct numbers can round to the same value.                                                        |
 | Fewer fractional-second digits                                 | A time, timestamp or interval loses precision.                                                       |
 | Timestamp to date or time                                      | Only the date or the time survives.                                                                  |
+| `timetz` to `time`                                             | The time zone offset disappears.                                                                     |
 | Interval to time                                               | Months, days and complete 24-hour periods disappear. `26:00:00` becomes `02:00:00`.                  |
-| Fewer interval fields                                          | An hour-to-minute interval drops seconds. A year-only interval drops everything below a year.        |
+| Fewer interval fields                                          | An hour-to-minute interval drops seconds, even when the input is a time, text or enum label.         |
+| Text or an enum to a date, time or timestamp                   | A text can hold more than the type keeps: `2024-03-10 12:34:56` becomes a date without its time.     |
+| Text or an enum to a number with limited digits                | `numeric(10,2)` rounds `1.239` to `1.24`, and a `real` keeps about six significant digits.           |
+
+The last two rows also cover a text or an enum that becomes an array of those
+types. A text that becomes an `integer`, a `bigint`, an unlimited `numeric`, a
+`uuid` or a `boolean` is not in the table: such a value either converts whole or
+stops the migration.
+
+**A float becomes a decimal through its text.** PostgreSQL's own cast from
+`doublePrecision` to `numeric` keeps 15 significant digits and from `real` six,
+so `0.12345678901234568` would lose its last two. The generated statement reads
+the number as text first, which keeps every digit the column held, and the
+change needs no flag unless the new type also limits the digits:
+
+```sql
+ALTER TABLE "items" ALTER COLUMN "weight" TYPE numeric
+  USING CASE WHEN set_config('extra_float_digits', '1', true) IS NOT NULL
+    THEN "weight"::text::numeric END;
+```
+
+The text of a float holds every digit with `extra_float_digits` at 1 or more,
+which is PostgreSQL's default; a role or a database may set it lower. The
+statement sets it for its own transaction, so the session keeps the setting it
+had, and the statement reads the same when it is run by hand or outside a
+transaction. The same protection applies when the target is text itself,
+including an array of strings.
 
 **Widening keeps the column in place.** A change to a type that holds every
 existing value is one `ALTER TABLE` per table, with the column's default,
@@ -6299,13 +6513,21 @@ date and a boolean to numeric. Even if the forward cast works, such as jsonb to
 integer, the reverse may be missing. Integer to bytes is treated as castless for
 compatibility with PostgreSQL before version 18.
 
+pgvector's casts are known. A `real[]` column becomes a `vector` or a `halfvec`,
+and either becomes `real[]` again, without a `using` conversion; so do `vector`,
+`halfvec` and `sparsevec` into each other. An array of `integer`,
+`doublePrecision` or `numeric` casts to a `vector` or a `halfvec` too, but
+pgvector has no cast back, so that change asks for the conversion of the
+rollback. A `vector` to `doublePrecision[]`, and any array to a `sparsevec`,
+have no cast and need a `using` conversion.
+
 **Time zones.** Both migration directions use UTC when a plain cast would depend
 on the session's time zone. Who runs the migration therefore cannot change the
 stored result.
 
 This applies to conversions between a timestamp with a time zone and a plain
-timestamp, date or text. It also applies to conversions to `timetz`, arrays of
-those types and whole arrays represented as text. Generated SQL uses
+timestamp, date, text or enum label. It also applies to conversions to `timetz`,
+arrays of those types and whole arrays represented as text. Generated SQL uses
 `AT TIME ZONE 'UTC'` or temporarily sets the session to UTC.
 
 A rename needs a `--diff` hint; it is never guessed from similar names. The API
@@ -6648,7 +6870,15 @@ finding for a key on the new column.
 
 This exception stops applying if a backfill, USING expression or DO block may
 have changed the column in between. A clock or random default can repeat, so
-lint still flags a key that relies on it.
+lint still flags a key that relies on it. It does not apply to a unique key
+declared `NULLS NOT DISTINCT` either: there two NULLs are equal, so a column of
+NULLs fails the key as soon as the table has two rows.
+
+A table the migration creates is new and empty, and a key added to it cannot
+fail. `CREATE TABLE IF NOT EXISTS` proves neither: the table may have been there
+with rows, so a key added to it afterwards is reviewed like any other. After a
+`DROP TABLE` of the same table earlier in the file it does create the table, and
+counts as `CREATE TABLE`.
 
 **Rebuilds and rewrites.** Recreating a check or key after a type change, such
 as widening a primary key to bigint, is a caution. Adding an identity or a
@@ -6657,9 +6887,12 @@ Examples include UUID generators, `random()`, `clock_timestamp()` and
 `nextval()`.
 
 **Destructive conversions.** An explicit cast to a limited `varchar` or `char`
-can truncate data even if the type is quoted or schema-qualified. Lint also
-flags a USING expression that replaces every row with the same constant, such as
-NULL, zero or an empty JSON object.
+can truncate data even if the type is quoted or schema-qualified. That includes
+the types that keep one character without saying so: `::char`,
+`CAST(… AS character)`, `nchar`, `national character` and the one-byte `"char"`.
+`bpchar`, `varchar` and `character varying` without a length keep the whole
+value and are not flagged. Lint also flags a USING expression that replaces
+every row with the same constant, such as NULL, zero or an empty JSON object.
 
 ### Detect schema drift
 
@@ -6745,6 +6978,12 @@ or before a deploy), the pending changes are not drift and are not listed:
 `drift` says how many migrations the database is behind and which one was
 applied last.
 
+A database that has applied none of the migrations is the exception: it is
+compared with the latest snapshot, the way an existing database is checked
+before [`adopt`](#adopting-an-existing-database). On an empty database, or after
+every migration was rolled back, each table is therefore listed as missing, and
+`--strict` exits with code 1.
+
 `drift` compares with the latest snapshot only, so the older state is checked
 only with `--verify-url` (or `verificationDatabaseUrl`): the applied migrations
 are replayed in a disposable database and the two catalogs are compared.
@@ -6771,6 +7010,12 @@ undeclared tables listed in `ignoreTables` (config) or `--ignore-table <name>`
 `adopt`, `repair` and `verify` leave the same tables out of every comparison,
 including replayed historical boundaries, and the CLI always adds Prisma's
 `_prisma_migrations`.
+
+The partitions of a declared table are left out as well: `events_2026_01` of a
+partitioned `events` is part of that table, not an extra one, so it needs no
+`--ignore-table` and never stops `adopt`. Where the schema does not declare the
+parent either, the parent is reported, like any undeclared table, and its
+partitions are not listed beside it.
 
 A table the schema declares is compared even when the list names it. `pull`
 takes the same list (without the automatic `_prisma_migrations`, which it
@@ -6903,6 +7148,14 @@ applied it.
 also refuses while another process holds the migration lock there (a `migrate`
 whose transaction is still open has written its journal row where no other
 session sees it); `--force` does not override that.
+
+A migration that stopped part-way there (an online one whose statement failed)
+is neither applied nor unapplied, and `rollback` refuses it. `discard` says so
+and names the two ways on with [`repair`](#repair-an-incomplete-migration). Undo
+by hand what the migration did and run `repair --action retry`: it is pending
+again and is discarded as it is. Do not roll back then: nothing of it is
+applied, so `rollback` would revert the migration before it. Or finish by hand
+what it began, run `repair --action complete`, roll it back, then discard it.
 
 A run that has read the directory and holds no lock yet is covered from both
 sides: `discard` asks again while it holds the directory's own lock, and
@@ -7038,7 +7291,17 @@ Here `posts.editor_id` has no index in the database, so the key says `.noIndex`;
   collations, `INCLUDE` columns, predicates and storage parameters. A plain
   single-column B-tree index named `<table>_<column>_idx` becomes `.index`.
   Derived names over 63 bytes are recognized by their hash. Other names are
-  preserved exactly. `pull` also imports CHECK constraints.
+  preserved exactly. `pull` also imports CHECK constraints. One whose derived
+  name is over 63 bytes is the exception: the hash at its end hides the key it
+  was declared with, so `pull` names it by the readable part and prints the
+  `RENAME CONSTRAINT` statement that gives it the name the pulled schema
+  expects.
+- **Names beyond ASCII.** A name in lowercase letters or letters without case of
+  any script (`заказы`, `注文`, `straße`) is its own key. A foreign-key column
+  `заказ_id` becomes the relation `заказ`, and an index named
+  `<table>_<key>_idx` is declared by its key. A name with capitals, spaces or
+  other signs gets a key made of its letters and keeps the name through
+  `.named("<name>")`.
 
 #### Conditions and computed index keys
 
@@ -7074,7 +7337,9 @@ which is another condition, so the text stays as the database holds it.
 
 One stored as `((…) = true)`, as older pulls declared it, loses the comparison.
 A schema written with the DSL, migrated and pulled back needs no migration, and
-pulling a database built from a pulled schema gives back the same schema.
+pulling a database built from a pulled schema gives back the same schema. The
+one exception is a CHECK whose derived name is over 63 bytes: it comes back
+under a shorter key, and the migration is the rename `pull` printed.
 
 A name that collides with an import, a local declaration or a reserved word gets
 an alias in callbacks. For example, `({ date: dateTable }) => …` leaves the
@@ -7082,7 +7347,9 @@ an alias in callbacks. For example, `({ date: dateTable }) => …` leaves the
 
 A table whose name `schema()` reserves as a key (`then`, `constructor`,
 `prototype`) gets another key and keeps its name:
-`thenValue: table({ … }).named("then")`.
+`thenValue: table({ … }).named("then")`. So does a table whose key would be
+`toString`, `valueOf` or `toJSON`. `schema()` accepts these keys, but JavaScript
+calls them by itself, and with a table under one of them `` `${db}` `` throws.
 
 #### Review pull warnings
 
@@ -7303,7 +7570,9 @@ differences remain, then run `generate initial` and `adopt`.
 For programmatic use, call `pullSchema` with an executor. You can also specify
 the application schema, journal location and tables to ignore. The result
 includes the generated source, schema name, tables, enumerations, extensions and
-warnings.
+warnings. `pull` includes extensions that the tables, indexes, defaults and
+constraints it reads depend on. An extension used only in application SQL needs
+an explicit entry in the schema's `extensions` option.
 
 ### Execution modes, timeouts and plans
 
@@ -7497,6 +7766,16 @@ Enum removals and reordering rebuild the type and rewrite dependent columns. A
 changed default is replaced by a single `SET DEFAULT`, so no commit boundary
 leaves the column without one.
 
+A foreign key whose actions change (`ON DELETE`, `ON UPDATE`) while its table,
+column and target stay is replaced the same way, by one statement that drops it
+and adds it again `NOT VALID`, followed by `VALIDATE CONSTRAINT`. Each online
+statement commits by itself, so two statements would leave the table without the
+key in between, and a row written then could point at nothing and make the
+second statement fail. A key whose table or column is renamed, or whose column
+changes its type, in the same migration cannot be replaced in place: it is still
+dropped first and added after that change, and `lint` says that the table is
+without the key in between.
+
 For populated tables, introduce nullable columns first, deploy compatible code,
 backfill in bounded batches, then generate a separate validation migration.
 Online execution does not eliminate every lock: constraint attachment and
@@ -7675,12 +7954,13 @@ to `public._symmetria_migrations`, matching the migration runner. Set
 isolated PostgreSQL schema, runs the DDL, binds a pool whose `search_path`
 points at it and drops everything on `close()`.
 
-Extensions the schema needs (`vector` for a search by meaning or a vector
-column, `pg_search` for `bm25()`) are created in the database's default schema
-when they are missing, which needs a role allowed to create them, and their
-schemas follow the test schema on the `search_path`, so their types and
-operators resolve without a `searchPath` option. The extension stays installed
-for later tests.
+Extensions the schema needs (`vector` for a search by meaning or a column
+declared with `vector(n)` or `halfvec(n)`, also without `extensions: ["vector"]`
+in the schema options, and `pg_search` for `bm25()`) are created in the
+database's default schema when they are missing, together with an extension they
+require. That needs a role allowed to create them. Their schemas follow the test
+schema on the `search_path`, so their types and operators resolve without a
+`searchPath` option. The extension stays installed for later tests.
 
 Start-up settings in the URL's `options` parameter (`-c TimeZone=…`,
 `-c statement_timeout=…`) apply to the test pool as well; the test schema's

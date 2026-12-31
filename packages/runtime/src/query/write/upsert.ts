@@ -112,6 +112,11 @@ export const conflictActions = (
     throw new Error("symmetria: duplicate conflict columns");
   }
 
+  // The columns are not checked against the keys the schema declares:
+  // PostgreSQL takes the target for any unique index of the table that fits
+  // it, also one the schema does not declare (a key written with a
+  // collation, a constraint added by hand), and answers 42P10 when none does.
+
   return freeze({
     // Inherited, never own: `merge()`, `ignore()`, `doUpdateSet()`.
     __proto__: foreignConflict,

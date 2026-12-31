@@ -270,9 +270,12 @@ const disposableDatabase = async <Result>(
     // Start-up settings the URL already carries stay; the search_path,
     // written last, is the one in force.
     const given = target.searchParams.getAll("options").at(-1);
+    // Shared extension types (notably public.vector for pg_search) must
+    // resolve after the application's own types in the disposable database.
+    const path = quoteIdentifier(schemaName).replace(/[\\\s]/g, "\\$&");
     target.searchParams.set(
       "options",
-      `${given ? `${given} ` : ""}-c search_path=${quoteIdentifier(schemaName).replace(/[\\\s]/g, "\\$&")}`,
+      `${given ? `${given} ` : ""}-c search_path=${path}${schemaName === "public" ? "" : ",public"}`,
     );
     driver = postgres({
       url: urlText({ url: target, hostless: address.hostless }),
@@ -418,9 +421,19 @@ const readBoundary = async (
     options.ignoreTables,
     options.state.snapshot,
   );
+  // Partitions the schema does not declare are data, as in `drift`: the
+  // replay has none of them.
+  const declaredTables = options.state.snapshot.tables.map(
+    (table) => table.name,
+  );
   const unmanaged = unmanagedObjects(options.unmanaged);
   const actual = await withoutUnmanaged(
-    await readCatalog({ ...options, schemaName, ignoreTables }),
+    await readCatalog({
+      ...options,
+      schemaName,
+      ignoreTables,
+      declaredTables,
+    }),
     unmanaged,
     { execute: options.execute, schemaName },
   );
@@ -440,6 +453,7 @@ const readBoundary = async (
           execute: driver.execute,
           schemaName,
           ignoreTables,
+          declaredTables,
         }),
         unmanaged,
         { execute: driver.execute, schemaName },

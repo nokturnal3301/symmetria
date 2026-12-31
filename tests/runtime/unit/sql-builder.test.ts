@@ -239,6 +239,57 @@ test("write validation catches missing values, unknown columns and generated ide
   ).toThrow(/conflict columns/);
 });
 
+test("onConflict() sends any columns of the table as its target and leaves the key to PostgreSQL", () => {
+  const local = schema(
+    {
+      tasks: table({
+        id: int.auto,
+        slug: text.unique,
+        bucket: text,
+        n: int,
+        title: text,
+        done: bool.default(false),
+      }).indexes((task) => ({
+        place: index(task.bucket, task.n).unique,
+        open: index(task.title).unique.where(task.done.is(false)),
+      })),
+    },
+    { executor: async () => [] },
+  );
+  const row = { slug: "s", bucket: "b", n: 1, title: "t" };
+  const target = (...names: string[]) =>
+    (
+      local.tasks.insert(row).onConflict as (...names: string[]) => {
+        doNothing: () => { toSQL: () => { sql: string } };
+      }
+    )(...names)
+      .doNothing()
+      .toSQL()
+      .sql.split("\n")
+      .at(-1);
+
+  // The primary key, a unique column, a unique index by its columns in any
+  // order, and by its name.
+  expect(target("id")).toBe('ON CONFLICT ("id") DO NOTHING');
+  expect(target("slug")).toBe('ON CONFLICT ("slug") DO NOTHING');
+  expect(target("n", "bucket")).toBe('ON CONFLICT ("n", "bucket") DO NOTHING');
+  expect(target("place")).toBe('ON CONFLICT ("bucket", "n") DO NOTHING');
+  expect(target()).toBe("ON CONFLICT DO NOTHING");
+
+  // Columns that are no key the schema declares are sent too: the database
+  // may hold a unique index the schema does not (one written with a
+  // collation, a constraint added by hand), and PostgreSQL takes it. Where
+  // it has none it answers 42P10; refusing here broke inserts that worked.
+  expect(target("bucket")).toBe('ON CONFLICT ("bucket") DO NOTHING');
+  expect(target("done", "title")).toBe(
+    'ON CONFLICT ("done", "title") DO NOTHING',
+  );
+  expect(target("title")).toBe('ON CONFLICT ("title") DO NOTHING');
+  expect(() => target("missing")).toThrow(
+    'symmetria: unknown conflict column "missing"; the target is columns or the name of a unique key',
+  );
+});
+
 test("explicit aliases, nested relation joins and repeated relations have separate scopes", () => {
   const query = model.posts((posts, { innerJoin, leftJoin }) => {
     const reviewer = innerJoin(model.users.as("reviewer"), (reviewer) =>
@@ -2443,6 +2494,32 @@ test("array columns encode PostgreSQL literals with casts and expose has/contain
     '$1 = ANY("items"."tags") AND "items"."tags" @> $2::text::text[] AND "items"."tags" && $3::text::text[] AND $4 = ANY("items"."scores")',
   );
   expect(filtered.parameters).toEqual(["a", ["a"], ["x", "y"], "5"]);
+  // Asked for null, which the types refuse: `NULL = ANY(array)` is never
+  // true, so the filter would match no row without a word.
+  expect(() =>
+    local.items(({ id }) => ({ id }), {
+      where: (items) => items.tags.has(null as never),
+    }),
+  ).toThrow(
+    "symmetria: has(null) matches no row: PostgreSQL finds no NULL with = ANY(array)",
+  );
+  // An array of jsonb stores a JS null as JSON null, a value like any other.
+  const documents = schema(
+    { notes: { id: int.auto, parts: jsonb<string | null>().array } },
+    { executor: async () => [] },
+  );
+  expect(
+    documents
+      .notes(({ id }) => ({ id }), {
+        where: ({ parts }) => parts.has(null as never),
+      })
+      .toSQL(),
+  ).toMatchObject({
+    sql: expect.stringContaining(
+      'WHERE $1::text::jsonb = ANY("notes"."parts")',
+    ),
+    parameters: ["null"],
+  });
   expect(
     await local.items((items) => ({
       id: items.id,

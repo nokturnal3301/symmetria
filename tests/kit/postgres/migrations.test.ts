@@ -31,7 +31,11 @@ import {
   sql,
   bytea,
 } from "../../../packages/runtime/src";
-import { postgres, testStringMode } from "../../support/postgres";
+import {
+  postgres,
+  testStringMode,
+  transactionPooling,
+} from "../../support/postgres";
 import {
   createSchemaSQL,
   detectDrift,
@@ -711,198 +715,203 @@ describe.skipIf(!databaseUrl)("PostgreSQL migrations", () => {
   });
 
   for (const online of [false, true]) {
-    test(`the reference and junction indexes of an earlier release are replaced with data in place, the wider index first, and back${online ? " (--online)" : ""}`, async () => {
-      // `earlier` declares what releases before the index rules created by
-      // themselves: an index of its own for a reference that a declared index
-      // leads with, and a junction index on the second key alone. Declaring
-      // them is also how a project keeps them.
-      const declare = (earlier: boolean) =>
-        schema(
-          {
-            users: { id: int.auto, name: text },
-            tags: { id: int.auto, label: text },
-            posts: ({ users }) =>
-              table({
-                id: int.auto,
-                author: one(users),
-                title: text,
-                published: bool.default(false),
-              }).indexes((posts) => ({
-                ...(earlier ? { authorId: index(posts.authorId) } : {}),
-                latest: index(
-                  posts.authorId,
-                  posts.published,
-                  posts.id.descending,
-                ),
-              })),
-            postTags: ({ posts, tags }) =>
-              junction({
-                post: posts.onDelete.cascade,
-                tag: tags.onDelete.cascade,
-              }).indexes((link) => ({
-                ...(earlier ? { tagId: index(link.tagId) } : {}),
-              })),
-          },
-          { driver },
-        );
-      const before = declare(true);
-      const after = declare(false);
-      const indexes = async () =>
-        (await catalog()).indexes
-          .filter((row) => !String(row.indexname).endsWith("_pkey"))
-          .map((row) =>
-            String(row.indexdef).replace(
-              / ON \S+\.(\S+) USING btree /,
-              " ON $1 ",
-            ),
+    // --online builds indexes outside a transaction, which a pooler in
+    // transaction mode cannot carry: the migrator refuses it there.
+    test.skipIf(online && transactionPooling)(
+      `the reference and junction indexes of an earlier release are replaced with data in place, the wider index first, and back${online ? " (--online)" : ""}`,
+      async () => {
+        // `earlier` declares what releases before the index rules created by
+        // themselves: an index of its own for a reference that a declared index
+        // leads with, and a junction index on the second key alone. Declaring
+        // them is also how a project keeps them.
+        const declare = (earlier: boolean) =>
+          schema(
+            {
+              users: { id: int.auto, name: text },
+              tags: { id: int.auto, label: text },
+              posts: ({ users }) =>
+                table({
+                  id: int.auto,
+                  author: one(users),
+                  title: text,
+                  published: bool.default(false),
+                }).indexes((posts) => ({
+                  ...(earlier ? { authorId: index(posts.authorId) } : {}),
+                  latest: index(
+                    posts.authorId,
+                    posts.published,
+                    posts.id.descending,
+                  ),
+                })),
+              postTags: ({ posts, tags }) =>
+                junction({
+                  post: posts.onDelete.cascade,
+                  tag: tags.onDelete.cascade,
+                }).indexes((link) => ({
+                  ...(earlier ? { tagId: index(link.tagId) } : {}),
+                })),
+            },
+            { driver },
           );
-      const earlierIndexes = [
-        "CREATE INDEX post_tags_tag_id_idx ON post_tags (tag_id)",
-        "CREATE INDEX posts_author_id_idx ON posts (author_id)",
-        "CREATE INDEX posts_latest_idx ON posts (author_id, published, id DESC)",
-      ];
-      const currentIndexes = [
-        "CREATE INDEX post_tags_tag_id_post_id_idx ON post_tags (tag_id, post_id)",
-        "CREATE INDEX posts_latest_idx ON posts (author_id, published, id DESC)",
-      ];
-      const drift = (model: typeof before) =>
-        detectDrift({
-          execute: driver.execute,
-          snapshot: model.$snapshot(),
-          schemaName: namespace,
-          metadataSchema: namespace,
+        const before = declare(true);
+        const after = declare(false);
+        const indexes = async () =>
+          (await catalog()).indexes
+            .filter((row) => !String(row.indexname).endsWith("_pkey"))
+            .map((row) =>
+              String(row.indexdef).replace(
+                / ON \S+\.(\S+) USING btree /,
+                " ON $1 ",
+              ),
+            );
+        const earlierIndexes = [
+          "CREATE INDEX post_tags_tag_id_idx ON post_tags (tag_id)",
+          "CREATE INDEX posts_author_id_idx ON posts (author_id)",
+          "CREATE INDEX posts_latest_idx ON posts (author_id, published, id DESC)",
+        ];
+        const currentIndexes = [
+          "CREATE INDEX post_tags_tag_id_post_id_idx ON post_tags (tag_id, post_id)",
+          "CREATE INDEX posts_latest_idx ON posts (author_id, published, id DESC)",
+        ];
+        const drift = (model: typeof before) =>
+          detectDrift({
+            execute: driver.execute,
+            snapshot: model.$snapshot(),
+            schemaName: namespace,
+            metadataSchema: namespace,
+          });
+        const rows = async () =>
+          (
+            await execute(
+              "SELECT (SELECT count(*)::int FROM posts) AS posts, (SELECT count(*)::int FROM post_tags) AS links",
+            )
+          )[0];
+
+        await generateMigration({
+          directory,
+          name: "initial",
+          snapshot: before.$snapshot(),
         });
-      const rows = async () =>
-        (
-          await execute(
-            "SELECT (SELECT count(*)::int FROM posts) AS posts, (SELECT count(*)::int FROM post_tags) AS links",
-          )
-        )[0];
+        await runner().migrate();
+        expect(await indexes()).toEqual(earlierIndexes);
+        await execute(
+          "INSERT INTO users (name) SELECT 'user ' || n FROM generate_series(1, 40) n",
+        );
+        await execute(
+          "INSERT INTO tags (label) SELECT 'tag ' || n FROM generate_series(1, 25) n",
+        );
+        await execute(
+          "INSERT INTO posts (author_id, title, published) SELECT 1 + n % 40, 'post ' || n, n % 3 = 0 FROM generate_series(1, 2000) n",
+        );
+        await execute(
+          "INSERT INTO post_tags (post_id, tag_id) SELECT post.id, tag.id FROM posts post JOIN tags tag ON (post.id + tag.id) % 5 = 0",
+        );
+        const held = await rows();
 
-      await generateMigration({
-        directory,
-        name: "initial",
-        snapshot: before.$snapshot(),
-      });
-      await runner().migrate();
-      expect(await indexes()).toEqual(earlierIndexes);
-      await execute(
-        "INSERT INTO users (name) SELECT 'user ' || n FROM generate_series(1, 40) n",
-      );
-      await execute(
-        "INSERT INTO tags (label) SELECT 'tag ' || n FROM generate_series(1, 25) n",
-      );
-      await execute(
-        "INSERT INTO posts (author_id, title, published) SELECT 1 + n % 40, 'post ' || n, n % 3 = 0 FROM generate_series(1, 2000) n",
-      );
-      await execute(
-        "INSERT INTO post_tags (post_id, tag_id) SELECT post.id, tag.id FROM posts post JOIN tags tag ON (post.id + tag.id) % 5 = 0",
-      );
-      const held = await rows();
+        // No --allow-destructive: nothing here loses data.
+        const upgrade = (await generateMigration({
+          directory,
+          name: "indexes",
+          snapshot: after.$snapshot(),
+          ...(online ? { online: true } : {}),
+        }))!;
+        // With --online every index statement is CONCURRENTLY, in the same
+        // order, and commits by itself.
+        const statements = (text: string) => {
+          const lines = text
+            .split("\n")
+            .filter((line) =>
+              /^(?:CREATE|DROP|--\s*symmetria: caution)/.test(line),
+            );
 
-      // No --allow-destructive: nothing here loses data.
-      const upgrade = (await generateMigration({
-        directory,
-        name: "indexes",
-        snapshot: after.$snapshot(),
-        ...(online ? { online: true } : {}),
-      }))!;
-      // With --online every index statement is CONCURRENTLY, in the same
-      // order, and commits by itself.
-      const statements = (text: string) => {
-        const lines = text
-          .split("\n")
-          .filter((line) =>
-            /^(?:CREATE|DROP|--\s*symmetria: caution)/.test(line),
+          expect(
+            lines
+              .filter((line) => /^(?:CREATE|DROP)/.test(line))
+              .map((line) => / INDEX CONCURRENTLY /.test(line)),
+          ).toEqual(
+            lines
+              .filter((line) => /^(?:CREATE|DROP)/.test(line))
+              .map(() => online),
           );
 
+          return lines.map((line) =>
+            line.replace(" INDEX CONCURRENTLY ", " INDEX "),
+          );
+        };
+
+        expect(statements(upgrade.up)).toEqual([
+          '-- symmetria: caution: index "posts_author_id_idx" is no longer declared; dropping it loses no data, and lookups that used it use index "posts_latest_idx", which starts with the same column.',
+          'DROP INDEX "posts_author_id_idx";',
+          // The index on both keys is built before the one it replaces goes.
+          'CREATE INDEX "post_tags_tag_id_post_id_idx" ON "post_tags" USING btree ("tag_id", "post_id");',
+          '-- symmetria: caution: index "post_tags_tag_id_idx" is no longer declared; dropping it loses no data, and lookups that used it use index "post_tags_tag_id_post_id_idx", which starts with the same column.',
+          'DROP INDEX "post_tags_tag_id_idx";',
+        ]);
+        expect(statements(upgrade.down)).toEqual([
+          'CREATE INDEX "post_tags_tag_id_idx" ON "post_tags" USING btree ("tag_id");',
+          'CREATE INDEX "posts_author_id_idx" ON "posts" USING btree ("author_id");',
+          '-- symmetria: caution: index "post_tags_tag_id_post_id_idx" is no longer declared; dropping it loses no data, but queries that used it can get slower.',
+          'DROP INDEX "post_tags_tag_id_post_id_idx";',
+        ]);
+
+        // Before it runs, drift against the schema names the indexes and says
+        // what replaces them.
         expect(
-          lines
-            .filter((line) => /^(?:CREATE|DROP)/.test(line))
-            .map((line) => / INDEX CONCURRENTLY /.test(line)),
-        ).toEqual(
-          lines
-            .filter((line) => /^(?:CREATE|DROP)/.test(line))
-            .map(() => online),
+          (await drift(after)).map(({ kind, expected, actual, note }) => [
+            kind,
+            expected ?? actual,
+            note,
+          ]),
+        ).toEqual([
+          [
+            "missing-index",
+            "post_tags_tag_id_post_id_idx",
+            'the database has index "post_tags_tag_id_idx", on "tag_id" alone, where the schema declares this one; build this one, then drop that one.',
+          ],
+          [
+            "extra-index",
+            "post_tags_tag_id_idx",
+            'the schema declares no index on "tag_id" alone: lookups by it use index "post_tags_tag_id_post_id_idx", which starts with the same column; earlier releases of symmetria created this index as well. Drop it (DROP INDEX "post_tags_tag_id_idx"), or keep it by declaring it: .indexes() on the table, or the indexes option of schema().',
+          ],
+          [
+            "extra-index",
+            "posts_author_id_idx",
+            'the schema declares no index on "author_id" alone: lookups by it use index "posts_latest_idx", which starts with the same column; earlier releases of symmetria created this index as well. Drop it (DROP INDEX "posts_author_id_idx"), or keep it by declaring it: .indexes() on the table, or the indexes option of schema().',
+          ],
+        ]);
+
+        // Replayed from nothing on a scratch database, the chain installs,
+        // upgrades, rolls back and reapplies to the same indexes.
+        expect(
+          await verifyMigrations({ directory, url: databaseUrl! }),
+        ).toMatchObject({ verified: true });
+        expect(formatDriftFindings(await drift(after))).toContain(
+          'extra-index           "posts" (expected nothing, found posts_author_id_idx)\n  the schema declares no index on "author_id" alone: lookups by it use index "posts_latest_idx", which starts with the same column;',
         );
 
-        return lines.map((line) =>
-          line.replace(" INDEX CONCURRENTLY ", " INDEX "),
-        );
-      };
-
-      expect(statements(upgrade.up)).toEqual([
-        '-- symmetria: caution: index "posts_author_id_idx" is no longer declared; dropping it loses no data, and lookups that used it use index "posts_latest_idx", which starts with the same column.',
-        'DROP INDEX "posts_author_id_idx";',
-        // The index on both keys is built before the one it replaces goes.
-        'CREATE INDEX "post_tags_tag_id_post_id_idx" ON "post_tags" USING btree ("tag_id", "post_id");',
-        '-- symmetria: caution: index "post_tags_tag_id_idx" is no longer declared; dropping it loses no data, and lookups that used it use index "post_tags_tag_id_post_id_idx", which starts with the same column.',
-        'DROP INDEX "post_tags_tag_id_idx";',
-      ]);
-      expect(statements(upgrade.down)).toEqual([
-        'CREATE INDEX "post_tags_tag_id_idx" ON "post_tags" USING btree ("tag_id");',
-        'CREATE INDEX "posts_author_id_idx" ON "posts" USING btree ("author_id");',
-        '-- symmetria: caution: index "post_tags_tag_id_post_id_idx" is no longer declared; dropping it loses no data, but queries that used it can get slower.',
-        'DROP INDEX "post_tags_tag_id_post_id_idx";',
-      ]);
-
-      // Before it runs, drift against the schema names the indexes and says
-      // what replaces them.
-      expect(
-        (await drift(after)).map(({ kind, expected, actual, note }) => [
-          kind,
-          expected ?? actual,
-          note,
-        ]),
-      ).toEqual([
-        [
-          "missing-index",
-          "post_tags_tag_id_post_id_idx",
-          'the database has index "post_tags_tag_id_idx", on "tag_id" alone, where the schema declares this one; build this one, then drop that one.',
-        ],
-        [
-          "extra-index",
-          "post_tags_tag_id_idx",
-          'the schema declares no index on "tag_id" alone: lookups by it use index "post_tags_tag_id_post_id_idx", which starts with the same column; earlier releases of symmetria created this index as well. Drop it (DROP INDEX "post_tags_tag_id_idx"), or keep it by declaring it: .indexes() on the table, or the indexes option of schema().',
-        ],
-        [
-          "extra-index",
-          "posts_author_id_idx",
-          'the schema declares no index on "author_id" alone: lookups by it use index "posts_latest_idx", which starts with the same column; earlier releases of symmetria created this index as well. Drop it (DROP INDEX "posts_author_id_idx"), or keep it by declaring it: .indexes() on the table, or the indexes option of schema().',
-        ],
-      ]);
-
-      // Replayed from nothing on a scratch database, the chain installs,
-      // upgrades, rolls back and reapplies to the same indexes.
-      expect(
-        await verifyMigrations({ directory, url: databaseUrl! }),
-      ).toMatchObject({ verified: true });
-      expect(formatDriftFindings(await drift(after))).toContain(
-        'extra-index           "posts" (expected nothing, found posts_author_id_idx)\n  the schema declares no index on "author_id" alone: lookups by it use index "posts_latest_idx", which starts with the same column;',
-      );
-
-      expect(await runner().migrate()).toEqual([upgrade.id]);
-      expect(await indexes()).toEqual(currentIndexes);
-      expect(await drift(after)).toEqual([]);
-      expect(await rows()).toEqual(held);
-      // A label's links in post order, and their count, come from the new index.
-      await execute("ANALYZE post_tags");
-      const plan = (
-        await execute(
-          "EXPLAIN SELECT post_id FROM post_tags WHERE tag_id = 7 ORDER BY post_id LIMIT 10",
+        expect(await runner().migrate()).toEqual([upgrade.id]);
+        expect(await indexes()).toEqual(currentIndexes);
+        expect(await drift(after)).toEqual([]);
+        expect(await rows()).toEqual(held);
+        // A label's links in post order, and their count, come from the new index.
+        await execute("ANALYZE post_tags");
+        const plan = (
+          await execute(
+            "EXPLAIN SELECT post_id FROM post_tags WHERE tag_id = 7 ORDER BY post_id LIMIT 10",
+          )
         )
-      )
-        .map((row) => Object.values(row)[0])
-        .join("\n");
+          .map((row) => Object.values(row)[0])
+          .join("\n");
 
-      expect(plan).toContain("post_tags_tag_id_post_id_idx");
-      expect(plan).not.toContain("Sort");
+        expect(plan).toContain("post_tags_tag_id_post_id_idx");
+        expect(plan).not.toContain("Sort");
 
-      expect(await runner().rollback()).toEqual([upgrade.id]);
-      expect(await indexes()).toEqual(earlierIndexes);
-      expect(await drift(before)).toEqual([]);
-      expect(await rows()).toEqual(held);
-    });
+        expect(await runner().rollback()).toEqual([upgrade.id]);
+        expect(await indexes()).toEqual(earlierIndexes);
+        expect(await drift(before)).toEqual([]);
+        expect(await rows()).toEqual(held);
+      },
+    );
   }
 
   test("same-name enum replacement applies new defaults atomically and narrowing failure rolls back cleanly", async () => {

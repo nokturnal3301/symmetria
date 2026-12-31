@@ -1043,8 +1043,9 @@ export const codecFor = (declared: string): RuntimeCodec | undefined => {
 };
 
 /**
- * JSON.stringify's replacer that refuses NaN and ±Infinity where it writes
- * them: it sees each value as written, after its `toJSON(key)`, under its key.
+ * JSON.stringify's replacer that refuses NaN, ±Infinity and a bigint where
+ * it writes them: it sees each value as written, after its `toJSON(key)`,
+ * under its key.
  */
 const refuseNonFinite = (key: string, value: unknown): unknown => {
   if (value && typeof value === "object") {
@@ -1062,6 +1063,15 @@ const refuseNonFinite = (key: string, value: unknown): unknown => {
   if (typeof value === "number" && !Number.isFinite(value)) {
     throw new Error(
       `symmetria: a json or jsonb value cannot hold NaN or Infinity${key === "" ? "" : ` (at ${JSON.stringify(key)})`}: JSON has neither, and JSON.stringify would write null`,
+    );
+  }
+
+  // JSON.stringify throws a TypeError of its own for a bigint, which names
+  // neither the key nor the column. One with a toJSON() arrives here as what
+  // that returned.
+  if (typeof value === "bigint") {
+    throw new Error(
+      `symmetria: a json or jsonb value cannot hold a bigint${key === "" ? "" : ` (at ${JSON.stringify(key)})`}: JSON.stringify has no form for it; write it as a number or as a string`,
     );
   }
 

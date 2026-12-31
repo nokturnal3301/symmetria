@@ -1,12 +1,20 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { schema, table, int, text } from "../../../packages/runtime/src";
 import {
+  customType,
+  schema,
+  table,
+  int,
+  text,
+} from "../../../packages/runtime/src";
+import {
+  bm25,
   embedder,
   fullText,
 } from "../../../packages/runtime/src/entries/search";
+import { vector } from "../../../packages/runtime/src/entries/vector";
 import { testDatabase } from "../../../packages/kit/src/testing";
-import { postgres } from "../../support/postgres";
+import { postgres, transactionPooling } from "../../support/postgres";
 
 const databaseUrl = process.env.SYMMETRIA_TEST_DATABASE_URL;
 const admin = databaseUrl ? postgres({ url: databaseUrl, max: 1 }) : undefined;
@@ -99,6 +107,134 @@ test.skipIf(!available)(
       ).toEqual([{ home: "public" }]);
     } finally {
       await probe.close();
+    }
+  },
+);
+
+test.skipIf(!available)(
+  "testDatabase() installs vector for a plain vector column, and pg_search together with the vector it requires",
+  async () => {
+    const searchable =
+      rows(
+        await admin!.execute({
+          sql: "SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search'",
+          parameters: [],
+        }),
+      ).length > 0;
+    // template0 has no extension created, whatever the image put into template1.
+    const bare = async (
+      suffix: string,
+      run: (url: string) => Promise<void>,
+    ) => {
+      const database = `${name}_${suffix}`;
+      const target = new URL(databaseUrl!);
+
+      target.pathname = `/${database}`;
+      await admin!.execute({
+        sql: `CREATE DATABASE "${database}" TEMPLATE template0`,
+        parameters: [],
+      });
+
+      try {
+        await run(target.toString());
+      } finally {
+        await admin!.execute({
+          sql: `DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`,
+          parameters: [],
+        });
+      }
+    };
+
+    // The snapshot names `vector` for a search or with the `extensions`
+    // option only; the column's type needs it as much.
+    await bare("plain", async (url) => {
+      const points = table({ id: int.auto, at: vector(2) });
+      const isolated = await testDatabase({
+        url,
+        schema: schema({ points }),
+        prefix: "symmetria_ext",
+      });
+
+      try {
+        await isolated.database.points.insert([{ at: [1, 0] }, { at: [0, 1] }]);
+        expect(
+          await isolated.database.points((point) => ({ id: point.id }), {
+            orderBy: (point) => point.at.cosineDistance([0, 1]).ascending,
+            limit: 1,
+          }),
+        ).toEqual([{ id: 2 }]);
+      } finally {
+        await isolated.close();
+      }
+    });
+
+    // A type of the schema's own that is named `vector` (here a domain) is
+    // no reason to ask for the extension: creating it fails beside such a
+    // type ("type vector already exists"), which failed the test database.
+    await bare("own", async (url) => {
+      const prepare = postgres({ url, max: 1 });
+
+      try {
+        await prepare.execute({
+          sql: "CREATE DOMAIN public.vector AS integer[]",
+          parameters: [],
+        });
+      } finally {
+        await prepare.close();
+      }
+
+      const clock = customType<number[]>("vector", {
+        encode: (value: number[]) => value,
+        decode: (value: unknown) => value as number[],
+      });
+      const isolated = await testDatabase({
+        url,
+        schema: schema({ points: table({ id: int.auto, at: clock.nullable }) }),
+        prefix: "symmetria_ext",
+        searchPath: ["public"],
+      });
+
+      try {
+        await isolated.database.points.insert({ at: [1, 2] });
+        expect(
+          await isolated.database.points((point) => ({ at: point.at })),
+        ).toEqual([{ at: [1, 2] }]);
+      } finally {
+        await isolated.close();
+      }
+    });
+
+    if (!searchable) {
+      return;
+    }
+
+    // pg_search requires vector: by words alone the schema does not name it,
+    // and with a meaning beside them it comes after pg_search in the list.
+    for (const [suffix, about] of [
+      ["words", (note: { body: never }) => ({ words: bm25(note.body) })],
+      [
+        "both",
+        (note: { body: never }) => ({
+          words: bm25(note.body),
+          meaning: lengths(note.body),
+        }),
+      ],
+    ] as const) {
+      await bare(suffix, async (url) => {
+        // A non-public default schema must not take pg_search's vector type.
+        const address = new URL(url);
+        address.searchParams.set("options", "-c search_path=pg_catalog");
+        const indexed = table({ id: int.auto, body: text }).search(
+          (note) => ({ about: about(note as never) }) as never,
+        );
+        const isolated = await testDatabase({
+          url: address.toString(),
+          schema: schema({ indexed }),
+          prefix: "symmetria_ext",
+        });
+
+        await isolated.close();
+      });
     }
   },
 );
@@ -204,7 +340,8 @@ test.skipIf(!databaseUrl)(
   },
 );
 
-test.skipIf(!databaseUrl)(
+// PgBouncer refuses a start-up option it does not track (statement_timeout).
+test.skipIf(!databaseUrl || transactionPooling)(
   "testDatabase keeps the start-up options of its URL and adds the test schema's search_path last",
   async () => {
     const given = new URL(databaseUrl!);

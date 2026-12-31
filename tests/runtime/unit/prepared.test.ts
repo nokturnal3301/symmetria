@@ -9,8 +9,10 @@ import {
   text,
   bigint,
   numeric,
+  smallint,
   jsonb,
   timestamptz,
+  timestamp,
   customType,
   bool,
   date,
@@ -26,6 +28,9 @@ import {
   exists,
   notExists,
   sql,
+  coalesce,
+  dateTrunc,
+  interval,
   type CompiledQuery,
   type Parameter,
 } from "../../../packages/runtime/src";
@@ -251,6 +256,357 @@ test("static prepared queries return detached parameters and use their original 
   compiled.parameters[0] = "modified";
   expect(prepared.toSQL().parameters).toEqual(["Ada"]);
   expect(await prepared.execute()).toEqual([{ id: 1 }]);
+});
+
+test("a parameter tested for null on its own is written with its type", () => {
+  const database = schema({
+    records: { id: int, name: text.nullable, state: oneOf("new", "done") },
+  });
+  const optional = prepare(
+    {
+      id: int.nullable,
+      name: varchar(5).nullable,
+      price: numeric(10, 2).nullable,
+      state: oneOf("new", "done").nullable,
+      meta: jsonb<unknown>().nullable,
+    },
+    (p) =>
+      database.records((record) => ({ id: record.id }), {
+        where: (record) => [
+          or(p.id.is(null), record.id.is(p.id)),
+          p.name.isNot(null),
+          p.price.is(null),
+          p.state.is(null),
+          p.meta.is(null),
+        ],
+      }),
+  );
+
+  // Alone, `$1 IS NULL` gives PostgreSQL nothing to take the type from. The
+  // type is named without its length or scale, an enum is read as text, and
+  // jsonb keeps the cast it is bound with (JSON null counts as NULL there).
+  expect(
+    optional
+      .toSQL({ id: null, name: "Ada", price: null, state: null, meta: null })
+      .sql.split("\nWHERE ")[1],
+  ).toBe(
+    `(($1)::integer IS NULL OR (CASE WHEN ($2)::integer IS NULL THEN "records"."id" IS NULL ELSE "records"."id" = $2 END)) AND ($3)::varchar IS NOT NULL AND ($4)::numeric IS NULL AND ($5)::text IS NULL AND (NULLIF($6::text::jsonb, 'null'::jsonb)) IS NULL`,
+  );
+});
+
+test("a parameter inside an expression is written with its declared type", () => {
+  const database = schema({
+    records: { id: int, at: timestamptz, day: date, price: numeric(10, 2) },
+  });
+  const typed = prepare(
+    {
+      big: bigint,
+      id: int,
+      at: timestamptz,
+      day: date,
+      n: int.nullable,
+      name: text.nullable,
+      span: interval,
+      price: numeric(10, 2),
+    },
+    (p) =>
+      database.records(
+        (record) => ({
+          sum: record.id.plus(p.big),
+          next: p.id.plus(1),
+          n: coalesce(p.n, 0),
+          name: coalesce(p.name, "x"),
+          cost: record.price.plus(p.price),
+          later: record.at.plus(p.span),
+          raw: sql<number>`${p.id} + 1`,
+        }),
+        {
+          where: (record) => [
+            record.at.atLeast(dateTrunc("day", p.at)),
+            record.at.below(p.at.plus("1 day")),
+            record.day.below(p.day.plus("1 month")),
+            p.id.in([record.id, 7]),
+            p.id.in([1, 2]),
+            record.id.is(p.id),
+            record.id.in([p.id, 3]),
+          ],
+        },
+      ),
+  );
+  const { sql: written } = typed.toSQL({
+    big: 1n,
+    id: 1,
+    at: new Date(0),
+    day: "2024-01-01",
+    n: null,
+    name: null,
+    span: "1 day",
+    price: "1.00",
+  });
+
+  // An operand of arithmetic, an argument of a function the library writes,
+  // a value of COALESCE and the value searched for in a list with a column:
+  // bare, PostgreSQL took the type from the neighbour (a bigint beside an
+  // integer column was out of range for integer) or found none (`$1 + $2`,
+  // `date_trunc(unknown, unknown)`). The type has no length or scale. Text
+  // stays untyped, and so does a hand-written template. A number beside a
+  // number as wide (a numeric beside a numeric column) stays bare too: the
+  // column's type is the one it has.
+  expect(written.split("\nFROM ")[0]).toBe(
+    `SELECT ("records"."id" + $1::bigint) AS "sum", ($2::integer + $3) AS "next", COALESCE($4::integer, $5) AS "n", COALESCE($6, $7) AS "name", ("records"."price" + $8) AS "cost", ("records"."at" + $9::interval) AS "later", $10 + 1 AS "raw"`,
+  );
+  // Beside a column in a comparison the parameter stays bare: the column
+  // says what it is, and an index on it is used whatever was declared.
+  expect(written.split("\nWHERE ")[1]).toBe(
+    `"records"."at" >= (date_trunc('day', $11::timestamptz)) AND "records"."at" < ($12::timestamptz + $13::text::interval) AND "records"."day" < ($14::date + $15::text::interval)::date AND $16::integer IN ("records"."id", $17) AND $18::integer IN ($19::integer, $20::integer) AND "records"."id" = $21 AND "records"."id" IN ($22, $23)`,
+  );
+});
+
+test("a time parameter that is moved or cut is converted at UTC beside a column of the other time type", () => {
+  const database = schema({
+    events: { id: int, plain: timestamp, zoned: timestamptz },
+  });
+  const around = prepare({ at: timestamptz, wall: timestamp }, (p) =>
+    database.events((event) => ({ id: event.id }), {
+      where: (event) => [
+        event.plain.below(p.at.plus("1 hour")),
+        event.zoned.below(p.wall.plus("1 hour")),
+        event.zoned.atLeast(dateTrunc("day", p.wall)),
+        event.plain.atLeast(dateTrunc("day", p.at, { timeZone: "UTC" })),
+        // Of its own type, alone beside a column, and a day cut from a
+        // timestamptz in the session's zone: as written.
+        event.zoned.below(p.at.plus("1 hour")),
+        event.plain.below(p.at),
+        event.plain.atLeast(dateTrunc("day", p.at)),
+      ],
+    }),
+  );
+
+  expect(
+    around
+      .toSQL({ at: new Date(0), wall: new Date(0) })
+      .sql.split("\nWHERE ")[1],
+  ).toBe(
+    `"events"."plain" < timezone('UTC', ($1::timestamptz + $2::text::interval)) AND "events"."zoned" < timezone('UTC', ($3::timestamp + $4::text::interval)) AND "events"."zoned" >= timezone('UTC', (date_trunc('day', $5::timestamp))) AND "events"."plain" >= timezone('UTC', (date_trunc('day', $6::timestamptz, $7::text))) AND "events"."zoned" < ($8::timestamptz + $9::text::interval) AND "events"."plain" < $10 AND "events"."plain" >= (date_trunc('day', $11::timestamptz))`,
+  );
+});
+
+test("a parameter stays bare beside a value of another kind than its declared type", () => {
+  const database = schema({
+    records: {
+      id: int,
+      code: text,
+      note: text.nullable,
+      day: date,
+      meta: jsonb<{ n?: number }>(),
+    },
+  });
+  const mixed = prepare(
+    {
+      ip: inet,
+      token: uuid,
+      n: numeric(10, 2),
+      id: int,
+      big: bigint,
+      at: timestamptz,
+    },
+    // Some of these pairs the types refuse; plain JavaScript writes them.
+    (p: any) =>
+      (database as any).records(
+        (record: any) => ({
+          swapped: record.code.replaceAll(p.ip, "#"),
+          joined: record.code.concat("|", p.ip),
+          first: coalesce(p.ip, record.code),
+          number: coalesce(record.note, p.n),
+          wide: coalesce(record.id, p.big),
+        }),
+        {
+          where: (record: any) => [
+            record.code.is(p.ip),
+            p.token.in([record.code]),
+            p.n.notIn([record.code]),
+            p.id.in([record.meta.path("n")]),
+            p.at.in([record.day]),
+            p.big.in([record.id]),
+            p.big.in(database.records((other) => ({ id: other.id })) as never),
+            p.token.in(
+              database.records((other) => ({ code: other.code })) as never,
+            ),
+          ],
+        },
+      ),
+  );
+  const { sql: written } = mixed.toSQL({
+    ip: "10.0.0.1",
+    token: "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+    n: "1.00",
+    id: 1,
+    big: 1n,
+    at: new Date(0),
+  });
+
+  // Beside a text column the parameter is that text, as PostgreSQL reads a
+  // bare one: with its own type `replace(text, inet, …)` and
+  // `COALESCE(text, numeric)` would not run, and an address compared as
+  // text would be spelled `10.0.0.1/32`. Among the values of a COALESCE it
+  // keeps its type only beside one of exactly that type: PostgreSQL gives
+  // the COALESCE the widest type, which would change what the column itself
+  // gives back. Searched for in a list, a number beside a number keeps its
+  // own type, so a bigint is not read as the integer column.
+  expect(written.split("\nFROM ")[0]).toBe(
+    `SELECT replace("records"."code", $1, $2) AS "swapped", ("records"."code" || $3 || $4) AS "joined", COALESCE($5, "records"."code") AS "first", COALESCE("records"."note", $6) AS "number", COALESCE("records"."id", $7) AS "wide"`,
+  );
+  expect(written.split("\nWHERE ")[1]).toBe(
+    `"records"."code" = (($8)::text) AND $9 IN ("records"."code") AND $10 NOT IN ("records"."code") AND $11 IN (("records"."meta" #> ARRAY[E'n'::text])) AND $12 IN ("records"."day") AND $13::bigint IN ("records"."id") AND $14::bigint IN (SELECT "records_2"."id" AS "id"\nFROM "records" AS "records_2") AND (($15)::text) IN (SELECT "records_2"."code" AS "code"\nFROM "records" AS "records_2")`,
+  );
+});
+
+test("a number parameter in arithmetic has its type only where it is a wider whole number than the other operand", () => {
+  const database = schema({
+    records: {
+      id: int,
+      small: smallint,
+      big: bigint,
+      ratio: doublePrecision,
+      price: numeric(10, 2),
+    },
+  });
+  const sums = prepare(
+    {
+      small: smallint,
+      whole: int,
+      big: bigint,
+      exact: numeric,
+      real: doublePrecision,
+    },
+    (p: any) =>
+      (database as any).records((record: any) => ({
+        // No wider than the column: bare, and read as the column. Typed,
+        // `smallint * $1::smallint` overflowed where a driver that sends an
+        // integer did not.
+        same: record.small.multiply(p.small),
+        long: record.big.plus(p.whole),
+        // Wider than the column: typed, or PostgreSQL reads it as the column
+        // and a value the declared type holds is out of range.
+        wide: record.id.plus(p.big),
+        widened: record.small.plus(p.whole),
+        // Another kind of number: the cast that makes the two one type says
+        // what the parameter is, and a fraction given for a whole number
+        // beside a double precision column is still that fraction.
+        fraction: record.ratio.plus(p.whole),
+        cents: record.price.plus(p.whole),
+        decimal: record.id.plus(p.exact),
+        float: record.big.plus(p.real),
+        // Nothing beside it that says a type: typed.
+        alone: p.small.plus(p.whole),
+        literal: p.small.multiply(2),
+      })),
+  );
+
+  expect(
+    sums
+      .toSQL({ small: 1, whole: 1, big: 1n, exact: "1", real: 1 })
+      .sql.split("\nFROM ")[0],
+  ).toBe(
+    `SELECT ("records"."small" * $1) AS "same", ("records"."big" + $2) AS "long", ("records"."id" + $3::bigint) AS "wide", ("records"."small" + $4::integer) AS "widened", ("records"."ratio" + (($5)::double precision)) AS "fraction", ("records"."price" + (($6)::numeric)) AS "cents", ((("records"."id")::numeric) + $7) AS "decimal", ((("records"."big")::double precision) + $8) AS "float", ($9::smallint + $10::integer) AS "alone", ($11 * $12::text::integer) AS "literal"`,
+  );
+});
+
+test("a COALESCE of parameters is read beside what it is compared with or written into", () => {
+  const database = schema({
+    records: {
+      id: int.auto,
+      code: text,
+      note: text.nullable,
+      score: doublePrecision,
+      seen: timestamptz,
+    },
+  });
+  const filtered = prepare(
+    {
+      a: int.nullable,
+      b: int,
+      ip: inet.nullable,
+      other: inet,
+      at: timestamp.nullable,
+      then: timestamp,
+    },
+    (p: any) =>
+      (database as any).records(
+        (record: any) => ({
+          // By itself it has the declared type.
+          alone: coalesce(p.a, p.b),
+          // Inside another COALESCE it is one of its values.
+          nested: coalesce(record.note, coalesce(p.a, p.b)),
+          numbers: coalesce(record.id, coalesce(p.a, p.b)),
+        }),
+        {
+          where: (record: any) => [
+            // Beside a text column it is that text, as a bare parameter is.
+            record.code.is(coalesce(p.a, p.b)),
+            coalesce(p.a, p.b).is(record.code),
+            record.code.in([coalesce(p.a, p.b)]),
+            record.code.between(coalesce(p.a, p.b), "z"),
+            record.code.is(coalesce(p.ip, p.other)),
+            // Beside a column of its own type, or another number, typed:
+            // bare it would be a text, and `integer <= text` does not run.
+            record.id.atMost(coalesce(p.a, p.b)),
+            record.score.atLeast(coalesce(p.a, 0)),
+            // A timestamp meets a timestamptz at UTC. Bare, COALESCE
+            // would give back text, which PostgreSQL cannot compare here.
+            record.seen.below(coalesce(p.at, p.then)),
+          ],
+        },
+      ),
+  );
+  const values = {
+    a: null,
+    b: 1,
+    ip: null,
+    other: "10.0.0.1",
+    at: null,
+    then: new Date(0),
+  };
+  const { sql: written } = filtered.toSQL(values);
+
+  expect(written.split("\nFROM ")[0]).toBe(
+    `SELECT COALESCE($1::integer, $2::integer) AS "alone", COALESCE("records"."note", COALESCE($3, $4)) AS "nested", COALESCE("records"."id", COALESCE($5::integer, $6::integer)) AS "numbers"`,
+  );
+  expect(written.split("\nWHERE ")[1]).toBe(
+    `"records"."code" = COALESCE($7, $8) AND COALESCE($9, $10) = "records"."code" AND "records"."code" IN (COALESCE($11, $12)) AND "records"."code" BETWEEN COALESCE($13, $14) AND $15 AND "records"."code" = ((COALESCE($16, $17))::text) AND "records"."id" <= COALESCE($18::integer, $19::integer) AND "records"."score" >= COALESCE($20::integer, $21) AND "records"."seen" < timezone('UTC', COALESCE($22::timestamp, $23::timestamp))`,
+  );
+
+  const write = prepare(
+    { ip: inet.nullable, other: inet, a: int.nullable, b: int },
+    (p: any) =>
+      (database as any).records
+        .update({
+          // An address written into a text column is the text given, not the
+          // type's own spelling of it (`10.0.0.1/32`).
+          note: coalesce(p.ip, p.other),
+          score: coalesce(p.a, p.b),
+        })
+        .where((record: any) => record.id.is(p.b)),
+  );
+
+  expect(write.toSQL({ ip: null, other: "10.0.0.1", a: null, b: 1 }).sql).toBe(
+    `UPDATE "records" SET "note" = COALESCE($1, $2), "score" = COALESCE($3::integer, $4::integer)\nWHERE "records"."id" = $5`,
+  );
+});
+
+test("a number beside a text parameter in a list stays a number", () => {
+  const database = schema({ records: { id: int, count: int } });
+  // The types refuse it; plain JavaScript writes it. The parameter is bare
+  // and takes its type from the columns of the list, which the literal must
+  // keep meeting: as the text "12" Bun.SQL sent it with a text type, and
+  // PostgreSQL found two types for one parameter.
+  const listed = prepare({ label: text }, (p: any) =>
+    (database as any).records((record: any) => ({ id: record.id }), {
+      where: (record: any) => p.label.in([record.id, record.count, 12]),
+    }),
+  );
+
+  expect(listed.toSQL({ label: "5" }).parameters).toEqual(["5", 12]);
 });
 
 test("prepared subqueries share parameter numbering and reject escaped scopes", () => {

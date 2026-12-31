@@ -140,9 +140,14 @@ export const postgres = (
       (result as { command?: unknown }).command,
     );
 
+    // Bun counts the rows PostgreSQL's completion message counts, which an
+    // EXPLAIN or a SHOW does not: the rows that came are counted then.
     return {
       rows: Array.from(result),
-      affectedRows: (result as { count?: number }).count ?? result.length,
+      affectedRows: Math.max(
+        (result as { count?: number }).count ?? 0,
+        result.length,
+      ),
     };
   };
 

@@ -17,6 +17,11 @@ import {
   smallint,
   real,
   doublePrecision,
+  customType,
+  date,
+  timestamp,
+  timestamptz,
+  time,
   maybe,
   many,
   self,
@@ -33,6 +38,7 @@ import {
   detectDrift,
   discardMigration,
   generateMigration,
+  lintMigrationSQL,
   migrator,
   squashMigrations,
   verifyMigrations,
@@ -269,6 +275,297 @@ describe.skipIf(!url)("migration engine on PostgreSQL", () => {
       expect(await runner().migrate()).toEqual([shorten.id]);
       expect(await runner().rollback()).toEqual([shorten.id]);
       expect(await rows("SELECT name FROM users")).toEqual([{ name: "Alex" }]);
+    }));
+
+  test("a text that becomes an array of limited strings or a rounded number needs --allow-destructive, and the array fails instead of cutting values", () =>
+    sandbox(async ({ directory, rows, runner }) => {
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({
+          items: { id: int.auto, tags: text, price: text },
+        }).$snapshot(),
+      });
+      await runner().migrate();
+      await rows(
+        "INSERT INTO items (tags, price) VALUES ('{Alexandria,ok}', '19.999')",
+      );
+      const typed = schema({
+        items: {
+          id: int.auto,
+          tags: varchar(5).array,
+          price: numeric(10, 2),
+        },
+      });
+
+      await expect(
+        generateMigration({
+          directory,
+          name: "typed",
+          snapshot: typed.$snapshot(),
+        }),
+      ).rejects.toThrow(
+        /items\.tags: Column "tags" narrows from text to varchar\(5\)\[\][^]*items\.price: Column "price" narrows from text to numeric\(10,2\)/,
+      );
+
+      const migration = (await generateMigration({
+        directory,
+        name: "typed",
+        snapshot: typed.$snapshot(),
+        allowDestructive: true,
+      }))!;
+      expect(migration.up).toContain(
+        'ALTER TABLE "items" ALTER COLUMN "tags" TYPE varchar(5)[] USING "tags"::text[];',
+      );
+      // The saved file is rated as generate rated the change.
+      expect(
+        lintMigrationSQL(migration.up).filter(
+          (finding) => finding.level === "destructive",
+        ),
+      ).toHaveLength(2);
+
+      const failure = await runner()
+        .migrate()
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(MigrationExecutionError);
+      expect((failure as MigrationExecutionError).sqlState).toBe("22001");
+      expect(await rows("SELECT tags, price FROM items")).toEqual([
+        { tags: "{Alexandria,ok}", price: "19.999" },
+      ]);
+
+      await rows("UPDATE items SET tags = '{Alex,ok}'");
+      expect(await runner().migrate()).toEqual([migration.id]);
+      expect(await rows("SELECT tags, price FROM items")).toEqual([
+        { tags: ["Alex", "ok"], price: "20.00" },
+      ]);
+    }));
+
+  test("shorter bit strings, intervals and times cannot silently discard data", () =>
+    sandbox(async ({ directory, rows, runner }) => {
+      const type = (name: string) =>
+        customType<string>(name, { encode: String, decode: String });
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({
+          samples: {
+            id: int.auto,
+            mask: text,
+            flags: text,
+            low: int,
+            span: text,
+            rounded: time,
+            local: type("timetz"),
+          },
+        }).$snapshot(),
+      });
+      await runner().migrate();
+      await rows(`INSERT INTO samples (mask, flags, low, span, rounded, local)
+        VALUES ('10111', '{1111,01}', 9, '04:05:36', '04:05:36.789', '12:34:56+03')`);
+      const change = {
+        directory,
+        name: "convert",
+        snapshot: schema({
+          samples: {
+            id: int.auto,
+            mask: type("bit(3)"),
+            flags: type("varbit(3)").array,
+            low: type("bit(3)"),
+            span: type("interval hour to minute"),
+            rounded: type("interval(0)"),
+            local: time,
+          },
+        }).$snapshot(),
+      };
+      await expect(generateMigration(change)).rejects.toThrow(
+        /samples\.mask:[^]*samples\.flags:[^]*samples\.low:[^]*samples\.span:[^]*samples\.rounded:[^]*samples\.local:/,
+      );
+      const migration = (await generateMigration({
+        ...change,
+        allowDestructive: true,
+      }))!;
+      expect(
+        lintMigrationSQL(migration.up).filter(
+          (entry) => entry.level === "destructive",
+        ),
+      ).toHaveLength(6);
+      // With permission, assignment still rejects a bit string that would
+      // be truncated, both in the column and inside the array.
+      await expect(runner().migrate()).rejects.toThrow("bit string length");
+      expect(await rows("SELECT mask FROM samples")).toEqual([
+        { mask: "10111" },
+      ]);
+      await rows("UPDATE samples SET mask = '101'");
+      await expect(runner().migrate()).rejects.toThrow("bit string too long");
+      await rows("UPDATE samples SET flags = '{111,01}'");
+      expect(await runner().migrate()).toEqual([migration.id]);
+      expect(
+        await rows(
+          "SELECT mask::text, flags::text, low::text, span::text, rounded::text, local::text FROM samples",
+        ),
+      ).toEqual([
+        {
+          mask: "101",
+          flags: "{111,01}",
+          low: "001",
+          span: "04:05:00",
+          rounded: "04:05:37",
+          local: "12:34:56",
+        },
+      ]);
+    }));
+
+  test("enum labels and float text are independent of the migrating session, including arrays", () =>
+    sandbox(async ({ directory, rows, runner, address }) => {
+      const label = "2026-01-10 12:34:56";
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({
+          readings: {
+            id: int.auto,
+            at: oneOf(label, "2026-02-01"),
+            value: doublePrecision,
+            list: doublePrecision.array,
+          },
+        }).$snapshot(),
+      });
+      await runner().migrate();
+      const number = "0.12345678901234568";
+      await rows(
+        `INSERT INTO readings (at, value, list) VALUES ($1, $2, ARRAY[$2::double precision])`,
+        [label, number],
+      );
+      await generateMigration({
+        directory,
+        name: "convert",
+        snapshot: schema({
+          readings: {
+            id: int.auto,
+            at: timestamptz,
+            value: text,
+            list: text.array,
+          },
+        }).$snapshot(),
+      });
+      const url = new URL(address);
+      url.searchParams.set(
+        "options",
+        `${url.searchParams.get("options")} -c TimeZone=America/New_York -c extra_float_digits=-3`,
+      );
+      const session = postgres({ url: url.toString(), max: 1 });
+      try {
+        await runner({ driver: session }).migrate();
+      } finally {
+        await session.close();
+      }
+      expect(
+        await rows(
+          `SELECT (at AT TIME ZONE 'UTC')::text AS at, value, list FROM readings`,
+        ),
+      ).toEqual([{ at: label, value: number, list: [number] }]);
+    }));
+
+  test("a float becomes a numeric with every digit it holds, and a text with a time or an offset needs --allow-destructive to become a date or a timestamp", () =>
+    sandbox(async ({ directory, rows, runner, address }) => {
+      await generateMigration({
+        directory,
+        name: "initial",
+        snapshot: schema({
+          readings: {
+            id: int.auto,
+            single: real,
+            exact: doublePrecision,
+            list: doublePrecision.array,
+          },
+          notes: { id: int.auto, day: text, seen: text },
+        }).$snapshot(),
+      });
+      await runner().migrate();
+      await rows(
+        "INSERT INTO readings (single, exact, list) VALUES (123456.79, 0.12345678901234568, '{9007199254740992,0.1}')",
+      );
+      await rows(
+        "INSERT INTO notes (day, seen) VALUES ('2024-03-10 12:34:56', '2024-03-10 12:00+05')",
+      );
+
+      // PostgreSQL's own cast kept 6 digits of a real and 15 of a double
+      // precision: 123457, 0.123456789012346 and 9007199254740990.
+      const widened = (await generateMigration({
+        directory,
+        name: "numbers",
+        snapshot: schema({
+          readings: {
+            id: int.auto,
+            single: numeric,
+            exact: numeric,
+            list: numeric.array,
+          },
+          notes: { id: int.auto, day: text, seen: text },
+        }).$snapshot(),
+      }))!;
+
+      expect(
+        lintMigrationSQL(widened.up).filter(
+          (finding) => finding.level === "destructive",
+        ),
+      ).toEqual([]);
+      // A role or a database may print floats with fewer digits
+      // (extra_float_digits below 1): the conversion reads every digit all
+      // the same, and the session keeps its setting.
+      const lowered = new URL(address);
+      lowered.searchParams.set(
+        "options",
+        `${lowered.searchParams.get("options")} -c extra_float_digits=-3`,
+      );
+      const session = postgres({ url: lowered.toString(), max: 1 });
+
+      try {
+        const printed = async () => {
+          const result = await session.execute({
+            sql: "SELECT 0.12345678901234568::double precision::text AS printed",
+            parameters: [],
+          });
+
+          return (Array.isArray(result) ? result : result.rows)[0]!.printed;
+        };
+        const before = await printed();
+
+        expect(await runner({ driver: session }).migrate()).toEqual([
+          widened.id,
+        ]);
+        expect(await printed()).toBe(before);
+      } finally {
+        await session.close();
+      }
+
+      expect(
+        await rows(
+          "SELECT single::text, exact::text, list::text FROM readings",
+        ),
+      ).toEqual([
+        {
+          single: "123456.79",
+          exact: "0.12345678901234568",
+          list: "{9007199254740992,0.1}",
+        },
+      ]);
+
+      const moments = schema({
+        readings: {
+          id: int.auto,
+          single: numeric,
+          exact: numeric,
+          list: numeric.array,
+        },
+        notes: { id: int.auto, day: date, seen: timestamp },
+      }).$snapshot();
+
+      await expect(
+        generateMigration({ directory, name: "moments", snapshot: moments }),
+      ).rejects.toThrow(
+        /notes\.day: Column "day" narrows from text to date: a time of day written in the values is dropped[^]*notes\.seen: Column "seen" narrows from text to timestamp: a time zone offset written in the values is dropped/,
+      );
     }));
 
   test("a full-text search added to a table with rows stores its document, and follows its columns", () =>
@@ -2994,6 +3291,83 @@ CREATE RULE records_audit AS ON INSERT TO records DO ALSO (
       }
     },
     60000,
+  );
+
+  // A session lock and nontransactional statements need a pinned server.
+  test.skipIf(transactionPooling)(
+    "an online migration that changes a foreign key's action never leaves the table without the key",
+    () =>
+      ownDatabase(async ({ directory, rows, runner }) => {
+        const build = (cascade: boolean) => {
+          const users = table({
+            id: int.auto,
+            score: cascade ? int : int.nullable,
+          });
+
+          return schema({
+            users,
+            posts: table({
+              id: int.auto,
+              author: cascade ? users.onDelete.cascade : users,
+            }),
+          }).$snapshot();
+        };
+
+        await generateMigration({
+          directory,
+          name: "initial",
+          snapshot: build(false),
+        });
+        await runner().migrate();
+        await rows("INSERT INTO users (score) VALUES (NULL)");
+        await rows("INSERT INTO posts (author_id) VALUES (1)");
+        const online = (await generateMigration({
+          directory,
+          name: "cascade",
+          online: true,
+          snapshot: build(true),
+        }))!;
+
+        // One statement drops the key and adds it with the new action.
+        expect(online.up).toContain(
+          'ALTER TABLE "posts" DROP CONSTRAINT "posts_author_id_fkey", ADD CONSTRAINT "posts_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "users" ("id") ON DELETE CASCADE NOT VALID;',
+        );
+
+        const keys = () =>
+          rows(
+            "SELECT confdeltype AS action, convalidated AS valid FROM pg_constraint WHERE conrelid = 'posts'::regclass AND contype = 'f'",
+          );
+
+        // The NULL in users.score stops the migration before the key's turn:
+        // the key is as it was, and still refuses a post without its user.
+        await expect(runner().migrate()).rejects.toThrow();
+        expect(await keys()).toEqual([{ action: "r", valid: true }]);
+        await expect(
+          rows("INSERT INTO posts (author_id) VALUES (999)"),
+        ).rejects.toThrow(/posts_author_id_fkey/);
+
+        // What the stopped migration left is undone by hand before a retry:
+        // the check it validates a NOT NULL through.
+        const [check] = await rows(
+          "SELECT conname AS name FROM pg_constraint WHERE conrelid = 'users'::regclass AND contype = 'c'",
+        );
+        await rows(
+          `ALTER TABLE users DROP CONSTRAINT "${(check as { name: string }).name}"`,
+        );
+        await rows("UPDATE users SET score = 0");
+        await runner().repair({ id: online.id, action: "retry" });
+        expect(await runner().migrate()).toEqual([online.id]);
+        expect(await keys()).toEqual([{ action: "c", valid: true }]);
+        await rows("DELETE FROM users");
+        expect(await rows("SELECT count(*)::int AS posts FROM posts")).toEqual([
+          { posts: 0 },
+        ]);
+
+        // Back to the first action, the same way.
+        expect(await runner().rollback()).toEqual([online.id]);
+        expect(await keys()).toEqual([{ action: "r", valid: true }]);
+      }),
+    40000,
   );
 
   // A session lock and nontransactional statements need a pinned server.

@@ -22,10 +22,12 @@ import { renderSchema } from "../../../packages/kit/src/introspection/render";
 import { interpolate } from "../../../packages/kit/src/introspection/constraints";
 import {
   camelKey,
+  derivedKey,
   escapeTemplate,
   MODULE_HELPERS,
   MODULE_IDENTIFIERS,
   quoteString,
+  referenceKey,
   RESERVED_TABLE_KEYS,
   RUNTIME_IMPORTS,
   SEARCH_IMPORTS,
@@ -40,6 +42,7 @@ import {
   int,
   schema,
   table as declaredTable,
+  snakeCase,
 } from "../../../packages/runtime/src";
 import { withMigrationDirectory } from "../../support/directories";
 
@@ -587,6 +590,42 @@ describe("pull: names", () => {
     expect(camelKey("2fa")).toBeUndefined();
   });
 
+  test("a name in lowercase or caseless letters of any script is its own key", () => {
+    for (const name of ["заказы", "注文", "straße", "हिन्दी", "заказ_id"]) {
+      expect(camelKey(name)).toBe(name);
+      expect(snakeCase(camelKey(name)!)).toBe(name);
+    }
+
+    // An underscore becomes a capital only between ASCII characters, where
+    // snakeCase() puts it back.
+    expect(camelKey("café_name")).toBe("café_name");
+    expect(camelKey("name_café")).toBe("nameCafé");
+    expect(camelKey("цена_per_unit")).toBe("цена_perUnit");
+    expect(camelKey("Заказы")).toBeUndefined();
+    expect(camelKey("мои заказы")).toBeUndefined();
+    expect(camelKey("x²")).toBeUndefined();
+
+    // Any other name gets a key of its letters, which is an identifier.
+    expect(derivedKey("Заказы")).toBe("заказы");
+    expect(derivedKey("Номер Заказа")).toBe("номерЗаказа");
+    expect(derivedKey("ЦенаЗаЕдиницу")).toBe("ценаЗаЕдиницу");
+    expect(derivedKey("x²")).toBe("x");
+    // A letter that no identifier may hold (U+2E2F is one by its class, and
+    // the language leaves it out) parts two words, as a sign does: kept in
+    // the key, it gave a module that did not load.
+    expect(camelKey("aⸯb")).toBeUndefined();
+    expect(derivedKey("aⸯb")).toBe("aB");
+    expect(derivedKey("ⸯ")).toBe("unnamed");
+    expect(derivedKey("😀")).toBe("unnamed");
+    expect(derivedKey("2fa")).toBe("n2fa");
+    expect(derivedKey("_prisma_migrations")).toBe("prismaMigrations");
+    expect(derivedKey("HTTPServer")).toBe("httpServer");
+    expect(referenceKey("заказ_id", "snake_case")).toEqual({ key: "заказ" });
+    expect(referenceKey("заказId", "preserve")).toEqual({ key: "заказ" });
+    expect(referenceKey("author_id", "snake_case")).toEqual({ key: "author" });
+    expect(referenceKey("authorId", "preserve")).toEqual({ key: "author" });
+  });
+
   test("template escaping keeps backticks, interpolations and backslashes literal", () => {
     expect(escapeTemplate("a`b${c}\\d")).toBe("a\\`b\\${c}\\\\d");
     // Written a character at a time outside literals, `$` and `{` still
@@ -862,6 +901,8 @@ describe("pull: names", () => {
             [
               ...sqlNames.map(named),
               ...[...RESERVED_TABLE_KEYS].map(named),
+              named("to_string"),
+              named("value_of"),
               everything,
               // link() where both keys cascade, junction() otherwise.
               junctionOf("pairs", ["link", "junction"], "c"),
@@ -899,6 +940,13 @@ describe("pull: names", () => {
             (name) => model.tables.find((table) => table.sqlName === name)?.key,
           ),
         ).toEqual(["thenValue", "constructorValue", "prototypeValue"]);
+        // schema() accepts these keys, but JavaScript calls them by itself
+        // (`${db}`, JSON.stringify(db)), so pull hands out another.
+        expect(
+          ["to_string", "value_of"].map(
+            (name) => model.tables.find((table) => table.sqlName === name)?.key,
+          ),
+        ).toEqual(["toStringValue", "valueOfValue"]);
 
         const source = renderSchema(model, {
           module: runtime,
@@ -941,6 +989,8 @@ describe("pull: names", () => {
           [
             ...sqlNames,
             ...RESERVED_TABLE_KEYS,
+            "to_string",
+            "value_of",
             "everything",
             "pairs",
             "holds",

@@ -111,11 +111,37 @@ const PIECE_WORDS = 8;
 /** PostgreSQL keeps no longer word in a document, so a question needs none. */
 const LONGEST_WORD = 2047;
 
-/** Text as a quoted operand of the raw query syntax, where it is only ever words. */
-const quotedOperand = (text: string): string =>
-  `' ${text.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
+/**
+ * Text as a quoted operand of the raw query syntax, where it is only ever
+ * words. The space before it has PostgreSQL read it as in the middle of a
+ * document; `first` leaves the space out, for the reading at a document's
+ * very start.
+ */
+const quotedOperand = (text: string, first = false): string =>
+  `'${first ? "" : " "}${text.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
+
+/**
+ * What PostgreSQL's parser reads differently as the very first characters of
+ * a document than anywhere after: there `~`, `./` and `../` begin a file path
+ * (`~/.zshrc`, `./run.sh`, `../README.md`, `~alice`), while after a space, a
+ * line break or another word they are dropped and the path begins at its `/`.
+ * Checked against PostgreSQL 17 and 18 for every run of up to two ASCII
+ * punctuation characters (four of `~ . / - + _ :`) before each kind of word:
+ * no other start differs.
+ */
+const READ_APART_FIRST = /^(?:~|\.\.?\/)/;
 
 const partsOf = (text: string): number => text.match(PART)?.length ?? 0;
+
+/**
+ * A word as two spellings of it are told apart: with A to Z in lowercase and
+ * every other letter as written. PostgreSQL lowercases a document by the
+ * database's own rules, which are not JavaScript's: in the C locale `Über`
+ * and `über` stay two words, and everywhere `ΟΔΟΣ` becomes `οδοσ` where
+ * JavaScript writes the final sigma of `οδος`.
+ */
+const spellingKey = (written: string): string =>
+  written.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 
 /** ASCII characters PostgreSQL's parser drops next to a word and between words, outside a URL. */
 const DROPPED = "!\"#$%&'()*,;<=>?@[\\\\\\]^`{|}";
@@ -192,19 +218,48 @@ const bareWord = (word: string): string | undefined => {
  * piece between spaces are also sent with what surrounds them, read after a
  * space as in the middle of a document (`/etc/hosts`, `-5`, `./run.sh`), and a
  * short piece of several words whole (the address and query of a URL), within
- * the bounds above. A word made of several lexemes (`e-mail`) matches them as
- * a phrase. The first 64 distinct words count.
+ * the bounds above. One that begins as a path does only at a document's very
+ * start (`~/.zshrc`, `./run.sh`) is sent in that reading as well, so the row
+ * whose text begins with it is found. A word made of several lexemes
+ * (`e-mail`) matches them as a phrase. The first 64 distinct words count.
+ *
+ * A database in the C locale lowercases A to Z only, so `ÉCOLE` and `école`
+ * are two words there. After everything above, which is sent as it always
+ * was, comes a word in another letter case beyond A to Z than the one sent
+ * already (`ÉCOLE` after `école`, and `ΟΔΟΣ`, whose last letter PostgreSQL
+ * and JavaScript lowercase differently): the same letters as the word
+ * itself, so a database in any encoding takes them, and in any other locale
+ * the same lexeme.
+ *
+ * Nothing else is added for such a database. It also reads a no-break space
+ * or an emoji as a letter, but a question that asked for those (`prix total`
+ * with a no-break space as one word, `—` or `🚀` alone) failed in a database
+ * whose encoding has no such character, sent a dash that every text holds
+ * ahead of the words, and had no bound on its size.
  */
 const anyWord = (text: string): string => {
   const words = new Map<string, string>();
   const spellings: string[] = [];
+  /** Spellings to send as a document's first characters too. */
+  const firsts: string[] = [];
+  /**
+   * What only a database in the C locale reads as a word of its own, sent
+   * after everything else: a word in another letter case beyond A to Z.
+   */
+  const apart: string[] = [];
+  const fits = (written: string): boolean =>
+    written.length <= OPERAND_LENGTH && partsOf(written) <= OPERAND_PARTS;
   const spell = (written: string): void => {
-    if (
-      written.length <= OPERAND_LENGTH &&
-      partsOf(written) <= OPERAND_PARTS &&
-      !addsNothing(written)
-    ) {
+    if (!fits(written)) {
+      return;
+    }
+
+    if (!addsNothing(written)) {
       spellings.push(written);
+    }
+
+    if (READ_APART_FIRST.test(written)) {
+      firsts.push(written);
     }
   };
 
@@ -213,13 +268,20 @@ const anyWord = (text: string): string => {
 
     for (const [position, match] of found.entries()) {
       const word = match[0].toLowerCase();
+      const known = words.get(word);
 
-      if (!words.has(word)) {
+      if (known === undefined) {
         if (words.size === QUESTION_WORDS) {
           break pieces;
         }
 
         words.set(word, match[0]);
+      } else if (spellingKey(known) !== spellingKey(match[0])) {
+        const bare = bareWord(match[0]);
+
+        if (bare !== undefined) {
+          apart.push(bare);
+        }
       }
 
       const written = piece.slice(
@@ -243,17 +305,25 @@ const anyWord = (text: string): string => {
     }
   }
 
+  // Told apart as JavaScript lowercases them, which is how a question was
+  // always cut down to its operands, and as a database in the C locale tells
+  // spellings apart, for what is sent to it alone.
   const sent = new Set<string>();
+  const exact = new Set<string>();
   const operands: string[] = [];
   let parts = 0;
-  const send = (written: string): void => {
-    const key = written.toLowerCase();
+  const send = (written: string, first = false, alone = false): void => {
+    const mark = first ? "^" : " ";
+    const key = `${mark}${spellingKey(written)}`;
 
-    if (!sent.has(key)) {
-      sent.add(key);
-      parts += partsOf(written);
-      operands.push(quotedOperand(written));
+    if (alone ? exact.has(key) : sent.has(`${mark}${written.toLowerCase()}`)) {
+      return;
     }
+
+    sent.add(`${mark}${written.toLowerCase()}`);
+    exact.add(key);
+    parts += partsOf(written);
+    operands.push(quotedOperand(written, first));
   };
 
   for (const word of words.values()) {
@@ -271,6 +341,26 @@ const anyWord = (text: string): string => {
 
     if (parts + partsOf(written) <= QUESTION_PARTS) {
       send(written);
+    }
+  }
+
+  for (const written of firsts) {
+    if (operands.length >= QUESTION_OPERANDS) {
+      break;
+    }
+
+    if (parts + partsOf(written) <= QUESTION_PARTS) {
+      send(written, true);
+    }
+  }
+
+  for (const written of apart) {
+    if (operands.length >= QUESTION_OPERANDS) {
+      break;
+    }
+
+    if (parts + partsOf(written) <= QUESTION_PARTS) {
+      send(written, false, true);
     }
   }
 
@@ -1468,7 +1558,23 @@ const hasTextSQL = ({ sources, reads }: Embedded, row: Row) => {
   return template(strings, ...values);
 };
 
-const readOptions = (table: TableSnapshot, options: ReindexOptions) => {
+const readOptions = (
+  table: TableSnapshot,
+  options: ReindexOptions,
+  method: "reindex" | "missing" = "reindex",
+) => {
+  // In plain JavaScript anything can arrive: `null` would fail on reading
+  // its `batch`, and a string or a number would pass for no options at all.
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    throw new Error(
+      `symmetria: ${method}() takes an object of options (${method === "reindex" ? "{ where, batch, order }" : "{ where }"}) or nothing, not ${options === null ? "null" : Array.isArray(options) ? "an array" : `a ${typeof options}`}`,
+    );
+  }
+
   const keys = primaryKeyColumns(table);
 
   if (keys.length !== 1) {
@@ -1742,7 +1848,7 @@ export const createMissing =
   async (options: Pick<ReindexOptions, "where"> = {}): Promise<number> => {
     const source = queryTable as Writable;
 
-    const { key } = readOptions(table, options);
+    const { key } = readOptions(table, options, "missing");
     const filtered = searchFilter(source, key, options.where);
 
     let total = 0;

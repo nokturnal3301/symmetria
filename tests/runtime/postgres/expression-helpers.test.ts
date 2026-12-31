@@ -714,7 +714,14 @@ describe.skipIf(!databaseUrl)(
         chained: "PADDEd?",
       });
 
-      // PostgreSQL's case mapping, not JavaScript's: ß has no upper case here.
+      // PostgreSQL's case mapping depends on the locale: C folds only
+      // ASCII, and ICU can expand ß to SS.
+      const expected = rawRows<{ lower: string; upper: string }>(
+        await isolated.driver.execute({
+          sql: "SELECT lower($1::text) AS lower, upper($1::text) AS upper",
+          parameters: ["Ünïcödé Straße"],
+        }),
+      );
       expect(
         await database.notes(
           ({ title }) => ({
@@ -723,13 +730,7 @@ describe.skipIf(!databaseUrl)(
           }),
           { where: ({ title }) => title.startsWith("Ü") },
         ),
-      ).toEqual([
-        {
-          lower: "ünïcödé straße",
-          // "SS" where the database's collation is ICU's.
-          upper: expect.stringMatching(/^ÜNÏCÖDÉ STRA(?:ß|SS)E$/),
-        },
-      ]);
+      ).toEqual(expected);
 
       // NULL text stays NULL through every method.
       expect(
@@ -1286,6 +1287,40 @@ for (const zone of ["America/New_York", "Asia/Tokyo"]) {
         near(selected!.moment);
       });
 
+      test("a timestamp agrees with the transaction clock projected by a subquery or CTE", async () => {
+        await database.events.delete().all();
+        await database.$transaction(async (tx) => {
+          // Insert the server's exact instant, including its microseconds.
+          await tx.events.insert({ label: "clock", at: now() });
+          const clock = tx.events(() => ({ instant: now() }));
+          const shifted = tx.events(() => ({
+            instant: now().plus("0 seconds"),
+          }));
+          expect(
+            await tx
+              .events({
+                where: ({ at }) => [
+                  at.in(clock),
+                  at.in(shifted),
+                  at.is(clock.scalar()),
+                ],
+              })
+              .count(),
+          ).toBe(1);
+          const projected = tx
+            .events(({ at }) => ({ at, instant: now() }))
+            .cte("clock");
+          expect(
+            await projected({
+              where: ({ at, instant }) => at.is(instant),
+            }).count(),
+          ).toBe(1);
+          expect(
+            await tx.events.delete({ where: ({ at }) => at.notIn(clock) }),
+          ).toEqual({ affectedRows: 0 });
+        });
+      });
+
       test("a day, a month and an hour cut from now() are cut in UTC, as the column's are", async () => {
         await database.events.delete().all();
         // Inside a transaction now() stands still, so the rows can be told
@@ -1430,6 +1465,83 @@ for (const zone of ["America/New_York", "Asia/Tokyo"]) {
         expect(
           await labels({ where: ({ at, atZ }) => now().notIn([at, atZ]) }),
         ).toEqual(["open", "not yet", "closed"]);
+      });
+
+      test("a timestamptz column beside a timestamp column is the same moment, compared and copied", async () => {
+        await database.events.delete().all();
+        const moment = new Date("2024-03-10T12:00:00.000Z");
+
+        await database.events.insert([
+          { label: "same", at: moment, atZ: moment },
+          {
+            label: "zoned later",
+            at: moment,
+            atZ: new Date(moment.getTime() + HOUR / 2),
+          },
+          {
+            label: "zoned earlier",
+            at: moment,
+            atZ: new Date(moment.getTime() - HOUR / 2),
+          },
+        ]);
+
+        // PostgreSQL on its own reads the timestamp in the session's zone,
+        // hours away: no row would be the same moment, and every or no row
+        // would be earlier.
+        expect(await labels({ where: ({ at, atZ }) => atZ.is(at) })).toEqual([
+          "same",
+        ]);
+        expect(await labels({ where: ({ at, atZ }) => at.is(atZ) })).toEqual([
+          "same",
+        ]);
+        expect(await labels({ where: ({ at, atZ }) => at.below(atZ) })).toEqual(
+          ["zoned later"],
+        );
+        expect(
+          await labels({
+            where: ({ at, atZ }) => atZ.below(at.minus("10 minutes")),
+          }),
+        ).toEqual(["zoned earlier"]);
+        expect(
+          await labels({
+            where: ({ at, atZ }) =>
+              at.between(atZ.minus("1 minute"), atZ.plus("31 minutes")),
+          }),
+        ).toEqual(["same", "zoned earlier"]);
+        expect(
+          await labels({
+            where: ({ at, atZ }) => atZ.in([at, at.plus("30 minutes")]),
+          }),
+        ).toEqual(["same", "zoned later"]);
+
+        // Copied into the column of the other type, the moment stays.
+        await database.events
+          .update(({ atZ }) => ({ at: atZ }))
+          .where(({ label }) => label.is("zoned later"));
+        await database.events
+          .update(({ at }) => ({ atZ: at }))
+          .where(({ label }) => label.is("zoned earlier"));
+        expect(
+          (await database.events({ orderBy: { id: "asc" } })).map(
+            ({ label, at, atZ }) => [
+              label,
+              at?.toISOString(),
+              atZ?.toISOString(),
+            ],
+          ),
+        ).toEqual([
+          ["same", "2024-03-10T12:00:00.000Z", "2024-03-10T12:00:00.000Z"],
+          [
+            "zoned later",
+            "2024-03-10T12:30:00.000Z",
+            "2024-03-10T12:30:00.000Z",
+          ],
+          [
+            "zoned earlier",
+            "2024-03-10T12:00:00.000Z",
+            "2024-03-10T12:00:00.000Z",
+          ],
+        ]);
       });
 
       test("a CHECK that compares a timestamp column with now() holds for a bound Date", async () => {

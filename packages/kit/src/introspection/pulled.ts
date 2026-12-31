@@ -231,7 +231,7 @@ export type PulledSchema = {
   schemaIndexes: { table: string; binding: string; index: PulledIndex }[];
   /** Enum types the schema declares with oneOf(). */
   enumerations: string[];
-  /** Installed extensions other than plpgsql, declared through the schema options. */
+  /** Extensions the pulled tables depend on, declared through the schema options. */
   extensions: string[];
   skippedTables: { sqlName: string; reason: string }[];
   warnings: PullWarning[];

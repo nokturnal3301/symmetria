@@ -5,6 +5,12 @@ import {
   table,
   customType,
   int,
+  bool,
+  count,
+  sum,
+  average,
+  lag,
+  lead,
   bigint,
   real,
   doublePrecision,
@@ -24,6 +30,8 @@ import {
   not,
   or,
   sql,
+  coalesce,
+  dateTrunc,
 } from "../../../packages/runtime/src";
 import { postgres as pg } from "../../../packages/runtime/src/entries/pg";
 import { testDatabase as isolatedDatabase } from "../../../packages/kit/src/testing";
@@ -410,6 +418,298 @@ describe.skipIf(!databaseUrl)(
       );
       expect(await ids(sized({ size: null }))).toEqual([1, 2]);
       expect(await ids(sized({ size: 3 }))).toEqual([3]);
+    });
+
+    test("a parameter tested for null on its own has a type: the optional filter of a prepared query", async () => {
+      const inserted = await database.entries
+        .insert([
+          { stage: "draft", meta: {} },
+          { stage: null, meta: {} },
+        ])
+        .returning("id");
+      const mine = inserted.map((row) => row.id);
+      const ids = async (rows: PromiseLike<{ id: number }[]>) =>
+        (await rows).map((row) => row.id).sort((a, b) => a - b);
+      // `$1 IS NULL` alone had no type, and PostgreSQL refused the statement
+      // ("could not determine data type of parameter $1").
+      const byId = prepare({ id: int.nullable }, (p) =>
+        database.entries((entry) => ({ id: entry.id }), {
+          where: (entry) => [
+            entry.id.in(mine),
+            or(p.id.is(null), entry.id.is(p.id)),
+          ],
+        }),
+      );
+      // An enum cannot be named in a cast: its null check reads it as text.
+      const byStage = prepare({ stage: stage.nullable }, (p) =>
+        database.entries((entry) => ({ id: entry.id }), {
+          where: (entry) => [
+            entry.id.in(mine),
+            or(p.stage.is(null), entry.stage.is(p.stage)),
+          ],
+        }),
+      );
+      const given = prepare(
+        {
+          note: text.nullable,
+          at: timestamptz.nullable,
+          price: numeric(10, 2).nullable,
+          token: uuid.nullable,
+          code: code.nullable,
+        },
+        (p) =>
+          database.entries((entry) => ({ id: entry.id }), {
+            where: (entry) => [
+              entry.id.in(mine),
+              p.note.isNot(null),
+              p.at.is(null),
+              p.price.isNot(null),
+              p.token.is(null),
+              p.code.isNot(null),
+            ],
+          }),
+      );
+
+      expect(await ids(byId({ id: mine[0]! }))).toEqual([mine[0]!]);
+      expect(await ids(byId({ id: null }))).toEqual(mine);
+      expect(await ids(byStage({ stage: "draft" }))).toEqual([mine[0]!]);
+      expect(await ids(byStage({ stage: null }))).toEqual(mine);
+      expect(
+        await ids(
+          given({
+            note: "x",
+            at: null,
+            price: "1.50",
+            token: null,
+            code: "abc",
+          }),
+        ),
+      ).toEqual(mine);
+      expect(
+        await ids(
+          given({
+            note: null,
+            at: null,
+            price: "1.50",
+            token: null,
+            code: "abc",
+          }),
+        ),
+      ).toEqual([]);
+    });
+
+    test("aggregate and window arguments keep the type of a prepared parameter", async () => {
+      const stats = prepare({ n: int.nullable, value: int }, (p) =>
+        database.things(
+          () => ({
+            present: count(p.n),
+            total: sum(p.value),
+            mean: average(p.value),
+          }),
+          { where: { code: "abcde" } },
+        ),
+      );
+      const [row] = await stats({ n: null, value: 5 });
+      expect(row?.present).toBe(0);
+      expect(row?.total).toBe("5");
+      expect(Number(row?.mean)).toBe(5);
+
+      const flags = prepare({ flag: bool }, (p) =>
+        database.things(
+          (r) => ({
+            before: lag(p.flag, 1, false).over({ orderBy: r.id.ascending }),
+            after: lead(p.flag, 1, true).over({ orderBy: r.id.ascending }),
+            current: lag(p.flag, 0).over({ orderBy: r.id.ascending }),
+          }),
+          { where: { code: "abcde" } },
+        ),
+      );
+      expect(await flags({ flag: false })).toEqual([
+        { before: false, after: true, current: false },
+      ]);
+    });
+
+    test("a parameter inside an expression is read as the type it was declared with", async () => {
+      const [{ id: first }] = (await database.things(({ id }) => ({ id }), {
+        orderBy: { id: "asc" },
+        limit: 1,
+      })) as [{ id: number }];
+      // Bare, PostgreSQL took the type from the neighbour: a bigint beside
+      // an integer column was "out of range for type integer", and a
+      // parameter beside a literal was "operator is not unique: unknown +
+      // unknown" on node-postgres.
+      const sums = prepare({ big: bigint, id: int, n: int.nullable }, (p) =>
+        database.things(
+          (thing) => ({
+            sum: thing.id.plus(p.big),
+            next: p.id.plus(1),
+            back: p.big.minus(1n),
+            n: coalesce(p.n, 5),
+          }),
+          { where: (thing) => thing.id.is(p.id) },
+        ),
+      );
+
+      expect(
+        await sums({ big: 9007199254740993n, id: first, n: null }),
+      ).toEqual([
+        {
+          sum: 9007199254740993n + BigInt(first),
+          next: first + 1,
+          back: 9007199254740992n,
+          n: 5,
+        },
+      ]);
+      expect(await sums({ big: 1n, id: first, n: 7 })).toEqual([
+        { sum: 1n + BigInt(first), next: first + 1, back: 0n, n: 7 },
+      ]);
+
+      // date_trunc(unknown, unknown) "is not unique"; `$1 + interval` was an
+      // interval, which no timestamp is below.
+      const at = new Date("2024-03-10T12:00:00Z");
+
+      await database.instants.upsert({ at, label: "typed" }, { by: "at" });
+
+      const around = prepare({ at: timestamptz, day: date }, (p) =>
+        database.instants(
+          ({ label }) => ({ label, month: p.day.plus("1 month") }),
+          {
+            where: (instant) => [
+              instant.label.is("typed"),
+              instant.at.atLeast(dateTrunc("day", p.at)),
+              instant.at.below(p.at.plus("1 day")),
+            ],
+          },
+        ),
+      );
+
+      expect(await around({ at, day: "2024-03-10" })).toEqual([
+        { label: "typed", month: "2024-04-10" },
+      ]);
+      expect(
+        await around({
+          at: new Date("2024-03-08T12:00:00Z"),
+          day: "2024-03-10",
+        }),
+      ).toEqual([]);
+
+      // Searched for in a list that holds a column, the parameter had one
+      // type from the column and another from the value beside it.
+      const listed = prepare({ id: int }, (p) =>
+        database.things(({ id }) => ({ id }), {
+          where: (thing) => [thing.id.is(first), p.id.in([thing.id, -7])],
+        }),
+      );
+
+      expect(await listed({ id: first })).toEqual([{ id: first }]);
+      expect(await listed({ id: -7 })).toEqual([{ id: first }]);
+      expect(await listed({ id: -8 })).toEqual([]);
+    });
+
+    test("a parameter declared with another type than the text beside it is read as that text", async () => {
+      // A text column that holds an address as it was typed. A parameter
+      // declared as an address, a number or a moment and used with it is
+      // that text: written with its own type, PostgreSQL would refuse
+      // `replace(text, inet, …)` and `COALESCE(text, numeric)`, and would
+      // spell the address `10.9.8.7/32`, which the column does not hold.
+      const label = "10.9.8.7";
+
+      await database.hosts.upsert(
+        { address: "10.9.8.7", label },
+        { by: "address" },
+      );
+
+      const asText = prepare(
+        { ip: inet, n: numeric(10, 2), at: timestamptz },
+        (p) =>
+          database.hosts(
+            (host) => ({
+              swapped: host.label.replaceAll(p.ip, "#"),
+              joined: host.label.concat("|", p.ip),
+              first: coalesce(p.ip, host.label),
+              number: coalesce(host.label, p.n),
+              // @ts-expect-error a Date is no fallback for a string: plain JavaScript writes it
+              moment: coalesce(host.label, p.at),
+            }),
+            {
+              where: (host) => [
+                host.label.is(label),
+                host.label.is(p.ip),
+                p.ip.in([host.label]),
+                // @ts-expect-error a decimal is not searched for among strings: plain JavaScript does it
+                p.n.notIn([host.label]),
+              ],
+            },
+          ),
+      );
+
+      expect(await asText({ ip: label, n: "7.00", at: new Date(0) })).toEqual([
+        {
+          swapped: "#",
+          joined: `${label}|${label}`,
+          first: label,
+          number: label,
+          moment: label,
+        },
+      ]);
+    });
+
+    test("a COALESCE of parameters is read as what it is compared with or written into, and leaves a column's values as they are", async () => {
+      const label = "10.9.8.6";
+
+      await database.hosts.upsert(
+        { address: "10.9.8.6", label },
+        { by: "address" },
+      );
+
+      // Beside the text column the parameters are that text, whatever they
+      // declare: with their own type PostgreSQL spelled the address
+      // `10.9.8.6/32`, which the column does not hold. The types refuse
+      // these pairs; plain JavaScript writes them.
+      const found = prepare({ ip: inet.nullable, other: inet }, (p: any) =>
+        (database as any).hosts((host: any) => ({ label: host.label }), {
+          where: (host: any) => [
+            host.label.is(coalesce(p.ip, p.other)),
+            host.label.in([coalesce(p.ip, p.other)]),
+            host.label.in(
+              database.hosts(() => ({ v: coalesce(p.ip, p.other) }), {
+                limit: 1,
+              }) as never,
+            ),
+          ],
+        }),
+      );
+
+      expect(await found({ ip: null, other: label })).toEqual([{ label }]);
+
+      // Written into the text column, the address is the text given.
+      const write = prepare({ ip: inet.nullable, other: inet }, (p: any) =>
+        (database as any).hosts
+          .update({ label: coalesce(p.ip, p.other) })
+          .where((host: any) => host.address.is("10.9.8.6"))
+          .returning((host: any) => ({ label: host.label })),
+      );
+
+      expect(await write({ ip: null, other: label })).toEqual([{ label }]);
+
+      // Among the values of a COALESCE a parameter has its type only beside
+      // one of exactly that type: as a double precision beside a numeric
+      // column it made the whole COALESCE a double precision, and the
+      // column's own value came back rounded to one (1.01 as 1.01, but
+      // 5.00 as 5 and twenty digits as seventeen).
+      await database.prices.upsert(
+        { amount: "5.00", note: "kept" },
+        { by: "amount" },
+      );
+
+      const kept = prepare({ real: doublePrecision }, (p: any) =>
+        (database as any).prices(
+          (price: any) => ({ amount: coalesce(price.amount, p.real) }),
+          { where: (price: any) => price.note.is("kept") },
+        ),
+      );
+
+      expect(await kept({ real: 0.5 })).toEqual([{ amount: "5.00" }]);
     });
 
     test("a parameter compared with a literal or with another parameter is compared as its type, not as text", async () => {

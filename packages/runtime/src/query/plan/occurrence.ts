@@ -1,4 +1,5 @@
 import { freeze } from "./freeze";
+import { carryMarks } from "./marks";
 import type {
   ExpressionDescription,
   PredicateDescription,
@@ -90,14 +91,22 @@ const rebinder = (
       case "placeholder":
         return original;
       case "raw":
-        return freeze({
-          ...original,
-          parts: freeze(
-            original.parts.map((part) =>
-              typeof part === "string" ? part : value(part),
+        // A constant has no binding to remap. In particular the identity
+        // of now() distinguishes it from the same SQL written by hand.
+        if (original.parts.every((part) => typeof part === "string")) {
+          return original;
+        }
+        return carryMarks(
+          original,
+          freeze({
+            ...original,
+            parts: freeze(
+              original.parts.map((part) =>
+                typeof part === "string" ? part : value(part),
+              ),
             ),
-          ),
-        });
+          }),
+        );
       case "condition":
         return freeze({
           ...original,

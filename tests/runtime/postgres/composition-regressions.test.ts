@@ -528,6 +528,19 @@ test("nested arrays decode JSON elements and preserve numeric array shapes", asy
         ],
       }),
     ).toEqual([{ id: 1 }]);
+    // has(null) asks for that JSON null too (the types refuse it; plain
+    // JavaScript sent SQL NULL, which matched nothing). In an array of
+    // another type there is no such value, and the filter says so.
+    expect(
+      await database.items((item) => ({ id: item.id }), {
+        where: (item) => item.objects.has(null as never),
+      }),
+    ).toEqual([{ id: 1 }]);
+    expect(() =>
+      database.items((item) => ({ id: item.id }), {
+        where: (item) => item.scores.has(null as never),
+      }),
+    ).toThrow("has(null) matches no row");
   } finally {
     await database.$close();
   }

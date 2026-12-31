@@ -1,7 +1,7 @@
 {
   "name": "symmetria-workspace",
   "private": true,
-  "version": "4.3.2",
+  "version": "4.4.0",
   "description": "Type-safe, SQL-first PostgreSQL query builder and ORM alternative for TypeScript: schema, relations, nested reads, migrations. Node.js and Bun.",
   "homepage": "https://symmetria.nokturnal.dev/",
   "repository": {

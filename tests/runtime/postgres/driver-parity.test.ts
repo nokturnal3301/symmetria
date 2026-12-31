@@ -96,6 +96,93 @@ describe.skipIf(!url)(
       return results;
     };
 
+    test("a number, a bigint or a boolean given for a text column is compared as its text by both", async () => {
+      // The types refuse it; plain JavaScript does not. node-postgres sent
+      // every value as text, Bun.SQL with its own type, which PostgreSQL
+      // refused: operator does not exist: text = integer.
+      const results = await both(async ({ database }) => {
+        await database.samples.insert([
+          { id: 1, title: "5" },
+          { id: 2, title: "true" },
+          { id: 3, title: "6" },
+          { id: 4, title: "-0" },
+          { id: 5, title: "0" },
+        ]);
+        const ids = async (where: unknown) =>
+          (
+            await database.samples(({ id }) => ({ id }), {
+              where: where as never,
+              orderBy: { id: "asc" },
+            })
+          ).map(({ id }) => id);
+
+        return {
+          number: await ids({ title: 5 }),
+          bigint: await ids({ title: 5n }),
+          boolean: await ids({ title: true }),
+          listed: await ids((sample: { title: { in: Function } }) =>
+            sample.title.in([5, 6]),
+          ),
+          between: await ids((sample: { title: { between: Function } }) =>
+            sample.title.between(5, 6),
+          ),
+          // Negative zero keeps its sign, as a write of it does.
+          negativeZero: await ids({ title: -0 }),
+          zero: await ids({ title: 0 }),
+        };
+      });
+
+      expect(results["Bun.SQL"]).toEqual(results["node-postgres"]!);
+      expect(results["Bun.SQL"]).toEqual({
+        number: [1],
+        bigint: [1],
+        boolean: [2],
+        listed: [1, 3],
+        between: [1, 3],
+        negativeZero: [4],
+        zero: [5],
+      });
+    });
+
+    test("the rows of a statement are counted alike, also where PostgreSQL's completion message counts none", async () => {
+      // Bun.SQL reported 0 rows for an EXPLAIN that returned its plan, which
+      // the profiler showed.
+      const counted = async ({ driver }: Fixture, sql: string) => {
+        const result = await driver.execute({ sql, parameters: [] });
+
+        return Array.isArray(result)
+          ? [result.length, result.length]
+          : [result.rows.length, result.affectedRows];
+      };
+      const results = await both(async (fixture) => ({
+        inserted: await counted(
+          fixture,
+          "INSERT INTO samples (id) VALUES (1), (2), (3)",
+        ),
+        returned: await counted(
+          fixture,
+          "UPDATE samples SET id = id + 10 WHERE id < 3 RETURNING id",
+        ),
+        selected: await counted(fixture, "SELECT id FROM samples"),
+        explained: await counted(
+          fixture,
+          "EXPLAIN (COSTS OFF) SELECT id FROM samples",
+        ),
+        shown: await counted(fixture, "SHOW server_version_num"),
+        deleted: await counted(fixture, "DELETE FROM samples"),
+      }));
+
+      expect(results["Bun.SQL"]).toEqual(results["node-postgres"]!);
+      expect(results["Bun.SQL"]).toEqual({
+        inserted: [0, 3],
+        returned: [2, 2],
+        selected: [3, 3],
+        explained: [1, 1],
+        shown: [1, 1],
+        deleted: [0, 3],
+      });
+    });
+
     test("integer[] and real[] read back from parameterized queries and RETURNING", async () => {
       const results = await both(async ({ database }) => ({
         returned: await database.samples
@@ -391,158 +478,172 @@ describe.skipIf(!url)(
 );
 
 describe.skipIf(!url)("named prepared statements on node-postgres", () => {
-  test("one read or write without values is prepared as well; any other text is sent as before", async () => {
-    const prepared = async (prepare: boolean) => {
-      const driver = pg({ url: url!, max: 1, prepare });
-      const run = async (sql: string) => {
-        const result = await driver.execute({ sql, parameters: [] });
+  // Named statements need a pooler that tracks them; the pooling run uses
+  // one that does not (max_prepared_statements = 0), where `prepare: true`
+  // is documented not to work.
+  test.skipIf(transactionPooling)(
+    "one read or write without values is prepared as well; any other text is sent as before",
+    async () => {
+      const prepared = async (prepare: boolean) => {
+        const driver = pg({ url: url!, max: 1, prepare });
+        const run = async (sql: string) => {
+          const result = await driver.execute({ sql, parameters: [] });
+
+          return Array.isArray(result) ? result : result.rows;
+        };
+
+        try {
+          // One command and no values: prepared once, answered alike every time.
+          for (const _ of [1, 2, 3]) {
+            expect(
+              await run("SELECT 20 AS size, now() <= now() AS live"),
+            ).toEqual([{ size: 20, live: true }]);
+          }
+
+          // Several commands: the simple protocol takes them, a statement not.
+          expect(await run("SELECT 1 AS a; SELECT 2 AS a")).toEqual([
+            { a: 1 },
+            { a: 2 },
+          ]);
+          // A `;` anywhere keeps a text unnamed: a quoted one, or the last.
+          expect(await run("SELECT ';' AS quoted")).toEqual([{ quoted: ";" }]);
+          expect(await run("SELECT 3 AS last;")).toEqual([{ last: 3 }]);
+
+          // A parameter without its value is the statement's own error, as it
+          // was, and the connection stays in use.
+          const missing = await run("SELECT $1::int AS value").catch(
+            (error: unknown) => error,
+          );
+
+          expect(missing).toBeInstanceOf(QueryError);
+          expect(missing).not.toBeInstanceOf(ConnectionError);
+          expect((missing as Error).message).toContain(
+            "there is no parameter $1",
+          );
+          // Not a read or a write: never prepared.
+          await run("SHOW server_version_num");
+
+          return (
+            await run(
+              "SELECT name, statement FROM pg_prepared_statements ORDER BY name;",
+            )
+          ).map((row) => `${row.name}: ${row.statement}`);
+        } finally {
+          await driver.close();
+        }
+      };
+
+      expect(await prepared(true)).toEqual([
+        "symmetria_0: SELECT 20 AS size, now() <= now() AS live",
+      ]);
+      expect(await prepared(false)).toEqual([]);
+    },
+  );
+
+  test.skipIf(transactionPooling)(
+    "one-off statements stay within the limit on names, and a statement that comes again is prepared after them",
+    async () => {
+      const driver = pg({ url: url!, max: 1, prepare: true });
+      const run = async (sql: string, parameters: unknown[] = []) => {
+        const result = await driver.execute({ sql, parameters });
 
         return Array.isArray(result) ? result : result.rows;
       };
+      // The `;` keeps the question itself unnamed and out of its own answer.
+      const prepared = async () =>
+        (
+          await run(
+            "SELECT count(*)::int AS names, count(*) FILTER (WHERE statement LIKE '%$1%')::int AS lookups FROM pg_prepared_statements;",
+          )
+        )[0];
+      const oneOff = (limit: number) =>
+        run(`SELECT 1 AS one FROM generate_series(1, 3) LIMIT ${limit}`);
 
       try {
-        // One command and no values: prepared once, answered alike every time.
-        for (const _ of [1, 2, 3]) {
-          expect(
-            await run("SELECT 20 AS size, now() <= now() AS live"),
-          ).toEqual([{ size: 20, live: true }]);
+        // Every text is another statement: a literal LIMIT of every length,
+        // with no values. The texts beyond the limit run unnamed.
+        for (let limit = 1; limit <= 520; limit++) {
+          expect(await oneOff(limit)).toHaveLength(Math.min(limit, 3));
         }
 
-        // Several commands: the simple protocol takes them, a statement not.
-        expect(await run("SELECT 1 AS a; SELECT 2 AS a")).toEqual([
-          { a: 1 },
-          { a: 2 },
-        ]);
-        // A `;` anywhere keeps a text unnamed: a quoted one, or the last.
-        expect(await run("SELECT ';' AS quoted")).toEqual([{ quoted: ";" }]);
-        expect(await run("SELECT 3 AS last;")).toEqual([{ last: 3 }]);
+        expect(await prepared()).toEqual({ names: 500, lookups: 0 });
 
-        // A parameter without its value is the statement's own error, as it
-        // was, and the connection stays in use.
-        const missing = await run("SELECT $1::int AS value").catch(
-          (error: unknown) => error,
-        );
+        // A statement that is new after them runs unnamed once. When it comes
+        // again it is prepared, and the server has closed the oldest of the
+        // others for it: still 500.
+        for (const value of [1, 2, 3]) {
+          expect(await run("SELECT $1::int AS value", [value])).toEqual([
+            { value },
+          ]);
+        }
 
-        expect(missing).toBeInstanceOf(QueryError);
-        expect(missing).not.toBeInstanceOf(ConnectionError);
-        expect((missing as Error).message).toContain(
-          "there is no parameter $1",
-        );
-        // Not a read or a write: never prepared.
-        await run("SHOW server_version_num");
-
-        return (
+        expect(await prepared()).toEqual({ names: 500, lookups: 1 });
+        expect(
           await run(
-            "SELECT name, statement FROM pg_prepared_statements ORDER BY name;",
-          )
-        ).map((row) => `${row.name}: ${row.statement}`);
+            "SELECT name FROM pg_prepared_statements WHERE statement LIKE '% LIMIT 1';",
+          ),
+        ).toEqual([]);
+
+        // One-off texts go on passing, and the statement keeps its name.
+        for (let limit = 521; limit <= 1100; limit++) {
+          await oneOff(limit);
+        }
+
+        expect(await run("SELECT $1::int AS value", [4])).toEqual([
+          { value: 4 },
+        ]);
+        expect(await prepared()).toEqual({ names: 500, lookups: 1 });
       } finally {
         await driver.close();
       }
-    };
+    },
+  );
 
-    expect(await prepared(true)).toEqual([
-      "symmetria_0: SELECT 20 AS size, now() <= now() AS live",
-    ]);
-    expect(await prepared(false)).toEqual([]);
-  });
+  test.skipIf(transactionPooling)(
+    "a statement prepared before its column changed type is prepared again",
+    async () => {
+      const before = schema({ items: { id: int, n: int } });
+      const fixture = await testDatabase({
+        url: url!,
+        schema: before,
+        driver: (options) => pg({ ...options, prepare: true }),
+        max: 2,
+        prefix: "symmetria_prepared",
+      });
+      const read = (database: typeof fixture.database) =>
+        database.items((item) => ({ n: item.n }), {
+          where: (item) => item.id.is(1),
+        });
 
-  test("one-off statements stay within the limit on names, and a statement that comes again is prepared after them", async () => {
-    const driver = pg({ url: url!, max: 1, prepare: true });
-    const run = async (sql: string, parameters: unknown[] = []) => {
-      const result = await driver.execute({ sql, parameters });
-
-      return Array.isArray(result) ? result : result.rows;
-    };
-    // The `;` keeps the question itself unnamed and out of its own answer.
-    const prepared = async () =>
-      (
-        await run(
-          "SELECT count(*)::int AS names, count(*) FILTER (WHERE statement LIKE '%$1%')::int AS lookups FROM pg_prepared_statements;",
-        )
-      )[0];
-    const oneOff = (limit: number) =>
-      run(`SELECT 1 AS one FROM generate_series(1, 3) LIMIT ${limit}`);
-
-    try {
-      // Every text is another statement: a literal LIMIT of every length,
-      // with no values. The texts beyond the limit run unnamed.
-      for (let limit = 1; limit <= 520; limit++) {
-        expect(await oneOff(limit)).toHaveLength(Math.min(limit, 3));
-      }
-
-      expect(await prepared()).toEqual({ names: 500, lookups: 0 });
-
-      // A statement that is new after them runs unnamed once. When it comes
-      // again it is prepared, and the server has closed the oldest of the
-      // others for it: still 500.
-      for (const value of [1, 2, 3]) {
-        expect(await run("SELECT $1::int AS value", [value])).toEqual([
-          { value },
+      try {
+        await fixture.database.items.insert([
+          { id: 1, n: 1 },
+          { id: 2, n: 2 },
         ]);
+        // Both connections prepare the statement.
+        await Promise.all(
+          Array.from({ length: 6 }, () => read(fixture.database)),
+        );
+        await fixture.driver.execute({
+          sql: "ALTER TABLE items ALTER COLUMN n TYPE bigint",
+          parameters: [],
+        });
+
+        // PostgreSQL refuses the old plan ("cached plan must not change result
+        // type"); outside a transaction the call runs again under a new name.
+        const migrated = createDatabase({
+          schema: schema({ items: { id: int, n: bigint } }),
+          driver: fixture.driver,
+        });
+
+        for (let call = 0; call < 6; call += 1) {
+          expect(await read(migrated as never)).toEqual([{ n: 1n }] as never);
+        }
+      } finally {
+        await fixture.close();
       }
-
-      expect(await prepared()).toEqual({ names: 500, lookups: 1 });
-      expect(
-        await run(
-          "SELECT name FROM pg_prepared_statements WHERE statement LIKE '% LIMIT 1';",
-        ),
-      ).toEqual([]);
-
-      // One-off texts go on passing, and the statement keeps its name.
-      for (let limit = 521; limit <= 1100; limit++) {
-        await oneOff(limit);
-      }
-
-      expect(await run("SELECT $1::int AS value", [4])).toEqual([{ value: 4 }]);
-      expect(await prepared()).toEqual({ names: 500, lookups: 1 });
-    } finally {
-      await driver.close();
-    }
-  });
-
-  test("a statement prepared before its column changed type is prepared again", async () => {
-    const before = schema({ items: { id: int, n: int } });
-    const fixture = await testDatabase({
-      url: url!,
-      schema: before,
-      driver: (options) => pg({ ...options, prepare: true }),
-      max: 2,
-      prefix: "symmetria_prepared",
-    });
-    const read = (database: typeof fixture.database) =>
-      database.items((item) => ({ n: item.n }), {
-        where: (item) => item.id.is(1),
-      });
-
-    try {
-      await fixture.database.items.insert([
-        { id: 1, n: 1 },
-        { id: 2, n: 2 },
-      ]);
-      // Both connections prepare the statement.
-      await Promise.all(
-        Array.from({ length: 6 }, () => read(fixture.database)),
-      );
-      await fixture.driver.execute({
-        sql: "ALTER TABLE items ALTER COLUMN n TYPE bigint",
-        parameters: [],
-      });
-
-      // PostgreSQL refuses the old plan ("cached plan must not change result
-      // type"); outside a transaction the call runs again under a new name.
-      const migrated = createDatabase({
-        schema: schema({ items: { id: int, n: bigint } }),
-        driver: fixture.driver,
-      });
-
-      for (let call = 0; call < 6; call += 1) {
-        expect(await read(migrated as never)).toEqual([{ n: 1n }] as never);
-      }
-    } finally {
-      await fixture.close();
-    }
-  });
+    },
+  );
 
   /** The pool, a transaction or a session: whatever runs a statement. */
   type Executor = {

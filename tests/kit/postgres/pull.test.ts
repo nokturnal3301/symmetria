@@ -1322,7 +1322,7 @@ describe.skipIf(!url)("pull", () => {
 
 /**
  * A schema written with the DSL: checks and predicates of every shape `pull`
- * reads back. It declares the extensions the server has, which `pull` declares.
+ * reads back. None of the tables needs a database extension.
  */
 const handWritten = (extensions: string[]) =>
   schema(
@@ -1412,16 +1412,10 @@ describe.skipIf(!url)("pull round trip", () => {
     "a DSL schema, migrated and pulled back, needs no migration and pulls again unchanged",
     () =>
       sandbox(async ({ driver, directory, namespace, run }) => {
-        const extensions = normalizeResult(
-          await driver.execute({
-            sql: "SELECT extname AS name FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY extname",
-            parameters: [],
-          }),
-        ).rows.map((row) => String(row.name));
         await generateMigration({
           directory,
           name: "initial",
-          snapshot: handWritten(extensions).$snapshot(),
+          snapshot: handWritten([]).$snapshot(),
         });
         await migrator({
           driver,
@@ -1435,6 +1429,7 @@ describe.skipIf(!url)("pull round trip", () => {
           module: runtime,
         });
         expect(pulled.warnings).toEqual([]);
+        expect(pulled.extensions).toEqual([]);
 
         // Conditions come back as predicates; only the function call stays SQL.
         for (const line of [
@@ -2363,6 +2358,139 @@ describe.skipIf(!url)("pull round trip", () => {
       expect(
         await detectDrift({ execute: context.driver.execute, snapshot }),
       ).toEqual([]);
+    }));
+
+  test("tables, columns, a reference and an index named beyond ASCII pull back as declared", () =>
+    sandbox(async (context) => {
+      // Before, only ASCII names became keys: these tables came back as
+      // `unnamed`, and the foreign key and the index as unmanaged objects,
+      // which a database built from the pulled schema lacked.
+      const заказы = table({ id: int.auto, номер: text.unique, позиции: many });
+      const declared = schema({
+        заказы,
+        позиции: table({
+          id: int.auto,
+          заказ: one(заказы.позиции).cascade,
+          товар: text,
+          café_name: text.nullable,
+        }).indexes(({ товар }) => ({ поТовару: index(товар) })),
+        注文: table({ id: int.auto, 名前: text, straße: text.nullable }),
+      });
+      const { pulled, tables, snapshot } = await roundTrip(
+        context,
+        declared,
+        "scripts",
+      );
+
+      expect(pulled.warnings).toEqual([]);
+      expect(pulled.source).toContain("заказ: one(заказы).cascade");
+      expect(pulled.source).toContain("потовару: index(позиции.товар)");
+      expect(pulled.source).not.toContain(".named(");
+      expect(pulled.source).not.toContain("unmanaged");
+      expect(diffSchemas(declared.$snapshot(), tables).up).toEqual([]);
+      expect(diffSchemas(tables, declared.$snapshot()).up).toEqual([]);
+      expect(
+        await detectDrift({ execute: context.driver.execute, snapshot }),
+      ).toEqual([]);
+      expect(await typeErrors({ "scripts.ts": pulled.source })).toBe("");
+    }));
+
+  test("names in capitals, with spaces or with signs beyond ASCII get a key of their own letters and keep the name", () =>
+    sandbox(async (context) => {
+      for (const statement of [
+        `CREATE TABLE "Заказы" (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "Номер Заказа" text NOT NULL, "İstanbul" text, "हिन्दी" text, "😀" text, "x²" text)`,
+        `CREATE TABLE "мои заказы" (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "заказ_id" integer NOT NULL REFERENCES "Заказы"(id))`,
+        `CREATE INDEX "мои заказы_заказ_id_idx" ON "мои заказы" ("заказ_id")`,
+      ]) {
+        await context.run(statement);
+      }
+
+      const pulled = await pullSchema({
+        execute: context.driver.execute,
+        module: runtime,
+      });
+      const path = join(context.directory, "capitals.ts");
+
+      await writeFile(path, pulled.source);
+
+      const { appSchema } = await import(pathToFileURL(path).href);
+
+      expect(pulled.warnings).toEqual([]);
+
+      for (const line of [
+        `номерЗаказа: text.named("Номер Заказа"),`,
+        `i̇stanbul: text.named("İstanbul").nullable,`,
+        "हिन्दी: text.nullable,",
+        `unnamed: text.named("😀").nullable,`,
+        `x: text.named("x²").nullable,`,
+        "заказ: one(заказы).onDelete.noAction,",
+        `.named("мои заказы")`,
+      ]) {
+        expect(pulled.source).toContain(line);
+      }
+
+      expect(
+        await detectDrift({
+          execute: context.driver.execute,
+          snapshot: appSchema.$snapshot(),
+        }),
+      ).toEqual([]);
+      expect(await typeErrors({ "capitals.ts": pulled.source })).toBe("");
+    }));
+
+  test("a letter no identifier may hold, and two foreign keys that read as one relation, pull to a module that loads", () =>
+    sandbox(async (context) => {
+      for (const statement of [
+        `CREATE TABLE "заказы" (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "aⸯb" text)`,
+        `CREATE TABLE "позиции" (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "Заказ_id" integer REFERENCES "заказы"(id), "заказ_id" integer NOT NULL REFERENCES "заказы"(id))`,
+        `CREATE INDEX "позиции_заказ_id_idx" ON "позиции" ("заказ_id")`,
+        `CREATE TABLE orders (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY)`,
+        `CREATE TABLE items (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "Order_id" integer REFERENCES orders(id), order_id integer NOT NULL REFERENCES orders(id))`,
+        `CREATE INDEX items_order_id_idx ON items (order_id)`,
+      ]) {
+        await context.run(statement);
+      }
+
+      const pulled = await pullSchema({
+        execute: context.driver.execute,
+        module: runtime,
+      });
+      const path = join(context.directory, "letters.ts");
+
+      await writeFile(path, pulled.source);
+
+      // U+2E2F is a letter by its class and no part of an identifier: as a
+      // key it gave `aⸯb: text`, which no parser reads. `Order_id` and
+      // `order_id` both read as the relation `order`, which the module
+      // declared twice; one has it, and the other stays a plain column.
+      const { appSchema, unmanaged } = await import(pathToFileURL(path).href);
+
+      for (const line of [
+        `aB: text.named("aⸯb").nullable,`,
+        `заказ: maybe(заказы.column("Заказ_id")).noIndex.onDelete.noAction,`,
+        "заказ_id: int.index,",
+        `order: maybe(orders.column("Order_id")).noIndex.onDelete.noAction,`,
+        `orderId2: int.named("order_id").index,`,
+      ]) {
+        expect(pulled.source).toContain(line);
+      }
+
+      expect(pulled.warnings.map((warning) => warning.message)).toEqual([
+        expect.stringContaining(
+          'foreign key "items_order_id_fkey" is kept as a plain column: a column already uses the key "orderId"',
+        ),
+        expect.stringContaining(
+          'foreign key "позиции_заказ_id_fkey" is kept as a plain column: a column already uses the key "заказId"',
+        ),
+      ]);
+      expect(
+        await detectDrift({
+          execute: context.driver.execute,
+          snapshot: appSchema.$snapshot(),
+          unmanaged,
+        }),
+      ).toEqual([]);
+      expect(await typeErrors({ "letters.ts": pulled.source })).toBe("");
     }));
 
   test("tables, columns and CHECK literals PostgreSQL spells its own way pull back to no migration", () =>

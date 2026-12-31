@@ -937,8 +937,10 @@ test("now() that meets a timestamp without time zone is the UTC time", () => {
 
   // What meets a timestamptz, or nothing, is sent as it is written: the same
   // coalesce() beside the timestamptz column, a moment beside a moment, an
-  // expression with a timestamptz of its own or a zone of its own, SQL
-  // written by hand, a selected field and an ordering.
+  // expression with a timestamptz of its own, SQL written by hand, a
+  // selected field and an ordering. A day cut in a zone of its own is a
+  // moment, a timestamptz: beside the timestamp column it is converted at
+  // UTC as a timestamptz column is (see the next test).
   expect(
     noteWhere({
       where: ({ seenAt, createdAt }) => [
@@ -955,7 +957,7 @@ test("now() that meets a timestamp without time zone is the UTC time", () => {
       ],
     }).sql,
   ).toBe(
-    `"notes"."created_at" < now() AND (now() - $1::text::interval) < "notes"."created_at" AND "notes"."created_at" < COALESCE("notes"."seen_at", now()) AND COALESCE("notes"."created_at", now()) < now() AND now() > (now() - $2::text::interval) AND (date_trunc('day', "notes"."created_at")) = (date_trunc('day', now())) AND "notes"."seen_at" < COALESCE("notes"."created_at", now()) AND "notes"."seen_at" >= (date_trunc('day', now(), $3::text)) AND "notes"."seen_at" < (now()) AND "notes"."seen_at" < (now())`,
+    `"notes"."created_at" < now() AND (now() - $1::text::interval) < "notes"."created_at" AND "notes"."created_at" < COALESCE("notes"."seen_at", now()) AND COALESCE("notes"."created_at", now()) < now() AND now() > (now() - $2::text::interval) AND (date_trunc('day', "notes"."created_at")) = (date_trunc('day', now())) AND "notes"."seen_at" < COALESCE("notes"."created_at", now()) AND "notes"."seen_at" >= timezone('UTC', (date_trunc('day', now(), $3::text))) AND "notes"."seen_at" < (now()) AND "notes"."seen_at" < (now())`,
   );
   expect(
     library
@@ -1054,7 +1056,7 @@ test("now() that meets a timestamp without time zone is the UTC time", () => {
       ],
     }).sql,
   ).toBe(
-    `(${utc} >= "notes"."seen_at" AND now() <= "notes"."created_at") AND (${utc} = "notes"."seen_at" OR now() = "notes"."created_at") AND (${utc} <> "notes"."seen_at" AND now() <> "notes"."created_at") AND "notes"."seen_at" BETWEEN "notes"."created_at" AND ${utc}`,
+    `(${utc} >= "notes"."seen_at" AND now() <= "notes"."created_at") AND (${utc} = "notes"."seen_at" OR now() = "notes"."created_at") AND (${utc} <> "notes"."seen_at" AND now() <> "notes"."created_at") AND "notes"."seen_at" BETWEEN timezone('UTC', "notes"."created_at") AND ${utc}`,
   );
 
   // A date column: the types refuse now() there and offer today(); past
@@ -1077,6 +1079,173 @@ test("now() that meets a timestamp without time zone is the UTC time", () => {
       .all()
       .toSQL().sql,
   ).toBe(`UPDATE "notes" SET "due_on" = now()`);
+});
+
+test("a timestamptz beside a timestamp without time zone is converted at UTC, on whichever side", () => {
+  // seenAt is a timestamp, which holds UTC; createdAt is a timestamptz.
+  // PostgreSQL would read the timestamp in the session's time zone: under
+  // America/New_York one moment stored in both is not equal to itself. The
+  // value is converted, and the subject stays as written for its index.
+  expect(
+    noteWhere({
+      where: ({ seenAt, createdAt }) => [
+        createdAt.is(seenAt),
+        seenAt.below(createdAt),
+        seenAt.minus("1 hour").below(createdAt),
+        createdAt.atLeast(seenAt.plus("1 day")),
+        seenAt.in([createdAt, createdAt.minus("1 day")]),
+        createdAt.between(seenAt, seenAt.plus("1 day")),
+        createdAt.atLeast(dateTrunc("day", seenAt)),
+        seenAt.atLeast(
+          dateTrunc("day", createdAt, { timeZone: "Europe/Berlin" }),
+        ),
+        seenAt.isNot(coalesce(createdAt, createdAt.plus("1 day"))),
+      ],
+    }).sql,
+  ).toBe(
+    `"notes"."created_at" = timezone('UTC', "notes"."seen_at") AND "notes"."seen_at" < timezone('UTC', "notes"."created_at") AND ("notes"."seen_at" - $1::text::interval) < timezone('UTC', "notes"."created_at") AND "notes"."created_at" >= timezone('UTC', ("notes"."seen_at" + $2::text::interval)) AND "notes"."seen_at" IN (timezone('UTC', "notes"."created_at"), timezone('UTC', ("notes"."created_at" - $3::text::interval))) AND "notes"."created_at" BETWEEN timezone('UTC', "notes"."seen_at") AND timezone('UTC', ("notes"."seen_at" + $4::text::interval)) AND "notes"."created_at" >= timezone('UTC', (date_trunc('day', "notes"."seen_at"))) AND "notes"."seen_at" >= timezone('UTC', (date_trunc('day', "notes"."created_at", $5::text))) AND "notes"."seen_at" <> timezone('UTC', COALESCE("notes"."created_at", ("notes"."created_at" + $6::text::interval)))`,
+  );
+
+  // Two of one type, a bound value (sent as UTC text already), a value of
+  // both types, a date and SQL written by hand are sent as they are. So is
+  // a day cut from a timestamptz or from a date without a zone of its own:
+  // PostgreSQL made that moment in the session's time zone, and reading it
+  // at UTC would move it (a day cut from a date and written into a
+  // timestamp column was stored hours off).
+  expect(
+    noteWhere({
+      where: ({ seenAt, createdAt, dueOn }) => [
+        seenAt.below(seenAt.plus("1 day")),
+        createdAt.below(createdAt.plus("1 day")),
+        seenAt.below(new Date(0)),
+        seenAt.below(coalesce(seenAt, createdAt)),
+        createdAt.below(dueOn as never),
+        seenAt.below(sql.of(timestamptz)`${createdAt}`),
+        sql.of(timestamp)`${seenAt}`.below(createdAt),
+        seenAt.atLeast(dateTrunc("day", createdAt)),
+        seenAt.atLeast(dateTrunc("day", dueOn)),
+        dateTrunc("day", seenAt).is(dateTrunc("day", createdAt)),
+        dateTrunc("day", createdAt).is(dateTrunc("day", seenAt)),
+      ],
+    }).sql,
+  ).toBe(
+    `"notes"."seen_at" < ("notes"."seen_at" + $1::text::interval) AND "notes"."created_at" < ("notes"."created_at" + $2::text::interval) AND "notes"."seen_at" < $3 AND "notes"."seen_at" < COALESCE("notes"."seen_at", "notes"."created_at") AND "notes"."created_at" < "notes"."due_on" AND "notes"."seen_at" < ("notes"."created_at") AND ("notes"."seen_at") < "notes"."created_at" AND "notes"."seen_at" >= (date_trunc('day', "notes"."created_at")) AND "notes"."seen_at" >= (date_trunc('day', "notes"."due_on")) AND (date_trunc('day', "notes"."seen_at")) = (date_trunc('day', "notes"."created_at")) AND (date_trunc('day', "notes"."created_at")) = (date_trunc('day', "notes"."seen_at"))`,
+  );
+
+  // A column of a CTE is what the CTE computes: one made of both types is
+  // sent as it is, like the same expression written in place, and a day
+  // cut from a timestamp, or in a zone of its own, is still that there.
+  const mixed = library
+    .notes(({ id, seenAt, createdAt }) => ({
+      id,
+      either: coalesce(seenAt, createdAt),
+      plain: seenAt,
+      cut: dateTrunc("day", seenAt),
+      zoned: dateTrunc("day", createdAt, { timeZone: "Asia/Tokyo" }),
+    }))
+    .cte("mixed");
+
+  expect(
+    mixed(({ id }) => ({ id }), {
+      where: ({ either, plain, cut, zoned }, { innerJoin }) => {
+        const note = innerJoin(library.notes, (joined) => joined.id.is(1));
+
+        return [
+          note.createdAt.is(either),
+          note.createdAt.is(plain),
+          note.createdAt.atLeast(cut),
+          note.seenAt.atLeast(zoned),
+          cut.below(zoned),
+        ];
+      },
+    })
+      .toSQL()
+      .sql.split("\nWHERE ")[1],
+  ).toBe(
+    `"notes"."created_at" = "mixed"."either" AND "notes"."created_at" = timezone('UTC', "mixed"."plain") AND "notes"."created_at" >= timezone('UTC', "mixed"."cut") AND "notes"."seen_at" >= timezone('UTC', "mixed"."zoned") AND "mixed"."cut" < timezone('UTC', "mixed"."zoned")`,
+  );
+
+  // The one column of a subquery, written into a column of the other type.
+  expect(
+    library.notes
+      .update(() => ({
+        seenAt: library
+          .notes(
+            ({ createdAt }) => ({
+              day: dateTrunc("day", createdAt, { timeZone: "Asia/Tokyo" }),
+            }),
+            { limit: 1 },
+          )
+          .scalar(),
+      }))
+      .all()
+      .toSQL().sql,
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = timezone('UTC', (SELECT date_trunc('day', "notes_2"."created_at", $1::text) AS "day"\nFROM "notes" AS "notes_2"\nLIMIT 1))`,
+  );
+
+  // Written into a column of the other type, by an update and an upsert.
+  expect(
+    library.notes
+      .update(({ createdAt, seenAt }) => ({
+        seenAt: createdAt,
+        createdAt: coalesce(seenAt.plus("1 hour"), new Date(0)),
+      }))
+      .all()
+      .toSQL().sql,
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = timezone('UTC', "notes"."created_at"), "created_at" = timezone('UTC', COALESCE(("notes"."seen_at" + $1::text::interval), $2))`,
+  );
+  expect(
+    library.notes
+      .update(({ createdAt, seenAt }) => ({
+        seenAt: seenAt.plus("1 hour"),
+        createdAt: createdAt.plus("1 hour"),
+      }))
+      .all()
+      .toSQL().sql,
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = ("notes"."seen_at" + $1::text::interval), "created_at" = ("notes"."created_at" + $2::text::interval)`,
+  );
+  // A day cut from a date is the session's midnight already: written as it
+  // is, where converting it at UTC stored a time hours off.
+  expect(
+    library.notes
+      .update(({ dueOn, createdAt }) => ({
+        seenAt: dateTrunc("day", dueOn),
+        createdAt: dateTrunc("day", createdAt),
+      }))
+      .all()
+      .toSQL().sql,
+  ).toBe(
+    `UPDATE "notes" SET "seen_at" = date_trunc('day', "notes"."due_on"), "created_at" = date_trunc('day', "notes"."created_at")`,
+  );
+});
+
+test("coalesce() takes a value and one fallback, and says so", () => {
+  // The types take two. From plain JavaScript a third was dropped without a
+  // word: COALESCE(a, b), and NULL where the last fallback belonged.
+  const loose = coalesce as (...values: unknown[]) => unknown;
+
+  expect(() =>
+    noteWhere({
+      where: ({ body, code }) => [
+        (loose(body, code, "") as typeof body).is("x"),
+      ],
+    }),
+  ).toThrow(
+    "symmetria: coalesce() takes a value and one fallback, coalesce(value, fallback), not 3 arguments; for more, nest them: coalesce(a, coalesce(b, 0))",
+  );
+  expect(() =>
+    noteWhere({ where: ({ body }) => [loose(body)] as never }),
+  ).toThrow(
+    "coalesce() takes a value and one fallback, coalesce(value, fallback), not 1 arguments",
+  );
+  expect(
+    noteWhere({
+      where: ({ body, code }) => [coalesce(body, coalesce(code, "")).is("x")],
+    }).sql,
+  ).toBe(`COALESCE("notes"."body", COALESCE("notes"."code", $1)) = $2`);
 });
 
 test("a boolean column or expression is a condition wherever one is expected", () => {
